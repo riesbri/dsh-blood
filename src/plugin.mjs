@@ -546,7 +546,7 @@ function serve(ctx, ownFolder) {
     const word = { running: 'running', stopping: 'stopping', completed: 'completed', killed: 'stopped' }[job.status] ?? 'failed'
     const gone = !live(job)
     const row = {
-      key: String(job.id), section, depth: 0, state: `job-${word}`, kind: `${job.kind} job`, name: job.label || job.kind, job: true, counted: true, stop: 'stop',
+      key: String(job.id), section, depth: 0, state: `job-${word}`, kind: `${job.kind} job`, name: job.description || job.label || job.kind, job: true, counted: true, stop: 'stop',
       doing: [job.kind, !gone && job.progress, word !== 'running' && word !== 'completed' && word].filter(Boolean).join(' · '),
       clock: gone ? 'ago' : 'up', at: gone ? job.finishedAt : job.startedAt, texts: [],
       why: gone ? 'It has already ended.' : word === 'stopping' ? 'That job is already stopping.' : '',
@@ -559,6 +559,7 @@ function serve(ctx, ownFolder) {
     if (job.owner === undefined) fact('started by', 'no session')
     if (job.progress) fact('progress', job.progress)
     if (job.detail) fact('detail', job.detail)
+    if (job.description && job.label && job.description !== job.label) row.texts.push(['Command', job.label])
     return row
   }
 
