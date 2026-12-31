@@ -53,6 +53,7 @@ Click a run, call or thought to expand it. Drag to select and copy, or double-cl
 | `Ctrl+S` in `/sessions` | Switch between the session list and the selected session’s subagents. |
 | `Enter` / `Esc` in the subagent list | Open a conversation or return to the main agent. |
 | `x` twice in `/work` | Stop a task or delete a schedule. `p` pauses or resumes a schedule. |
+| `Enter` / `Space` in `/mcp` | Turn the selected MCP server on or off. `t` tests it, `r` restarts it and `x` removes it. |
 | `Ctrl+Z` | Suspend the interface. Harness keeps running; use `fg` to return. |
 | `Esc` twice while idle | Clear the draft. |
 | `Ctrl+C` | Stop running work or clear the draft. On an empty, idle prompt, press twice to quit. |

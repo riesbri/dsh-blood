@@ -562,9 +562,9 @@ pub fn App.click_kid(mut app: App, row: u64, id: u64, mut acts: Vec<Act>) {
 }
 
 /// Commands that work with a subagent on screen; the others are about the main agent.
-priv const BESIDE: [str; 22] = [
+priv const BESIDE: [str; 23] = [
     "/help", "/history", "/find", "/view", "/diffs", "/steps", "/thinking", "/enter", "/theme", "/settings", "/model", "/models", "/reasoning", "/skills",
-    "/session", "/usage", "/context", "/cache", "/todos", "/work", "/quit", "/exit",
+    "/session", "/usage", "/context", "/cache", "/todos", "/work", "/mcp", "/quit", "/exit",
 ]
 
 /// Why what was written cannot go to the subagent on screen; empty if it can.

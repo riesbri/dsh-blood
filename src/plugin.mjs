@@ -22,6 +22,8 @@ const CREW_MS = 100           // between two reports of what the subagents do
 const LINGER = 35_000         // ms one that ended is still reported
 const CREW = 300              // remembered
 const BOARD_MS = 250          // between two looks at what `/work` shows
+const MCP_MS = 80             // between two reports of the MCP servers
+const MCP_WAIT = 8000         // for a new MCP server's first connection
 const JOBS = 20               // finished ones that are listed
 const OLD = 50                // subagents from before this process
 const LONG = 2048             // characters of a task or an answer
@@ -1188,15 +1190,20 @@ function serve(ctx, ownFolder) {
   // Asks the user, and resolves with the answer: a text, or the id of a choice. `signal` withdraws the question.
   let asked = 0
   const answers = new Map()
-  const ask = (question, signal) => new Promise((resolve, reject) => {
-    signal?.throwIfAborted()
-    const id = ++asked
-    const end = () => { signal?.removeEventListener('abort', gone); return answers.delete(id) }
-    const gone = () => { if (end()) { send('live/ask', { id, gone: true }); reject(new Error('withdrawn')) } }
-    answers.set(id, { yes: value => { if (end()) resolve(value) }, no: () => { if (end()) reject(new Error('cancelled')) } })
-    signal?.addEventListener('abort', gone, { once: true })
-    send('live/ask', { id, ...question })
-  })
+  const ask = (question, signal) => {
+    let id
+    const promise = new Promise((resolve, reject) => {
+      signal?.throwIfAborted()
+      id = ++asked
+      const end = () => { signal?.removeEventListener('abort', gone); return answers.delete(id) }
+      const gone = () => { if (end()) { send('live/ask', { id, gone: true }); reject(new Error('withdrawn')) } }
+      answers.set(id, { yes: value => { if (end()) resolve(value) }, no: () => { if (end()) reject(new Error('cancelled')) } })
+      signal?.addEventListener('abort', gone, { once: true })
+      send('live/ask', { id, ...question })
+    })
+    promise.questionId = id
+    return promise
+  }
 
   const announce = text => send('live/said', { text })
   // A sign-in error without the provider's reply, which can hold tokens and is quoted in many ways:
@@ -1797,6 +1804,475 @@ function serve(ctx, ownFolder) {
       editing = false
       send('live/ask', { id: asked, gone: true })
       after()
+    }
+  }
+
+  // `/mcp`: Harness's MCP manager. The profile keeps servers and credential references; keys stay in Harness's store.
+  const MCP_NS = 'mcp-manager'
+  const MCP_NAME = /^[A-Za-z0-9_-]{1,32}$/u
+  const MCP_ENV = /^[A-Za-z_][A-Za-z0-9_]*$/u
+  const MCP_HEADER = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u
+  const MCP_HAS_REF = /\$\{credential:([A-Za-z_][A-Za-z0-9_]*)\}/gu
+  const MCP_TOKEN_ONLY = /^\$\{credential:[A-Za-z_][A-Za-z0-9_]*\}$/u
+  const MCP_BEARER_ONLY = /^Bearer \$\{credential:[A-Za-z_][A-Za-z0-9_]*\}$/u
+  const MCP_OAUTH_HINT = 'Browser sign-in is not available from the sdk profile · use a header credential, or authorize it in another DSH client with the same home if that server supports it.'
+  const mcpText = value => stripVTControlCharacters(String(value ?? '')).replace(/[\u0000-\u001f\u007f-\u009f]/gu, ' ').replace(/\s+/gu, ' ').trim()
+  const mcpClip = (value, most = 1000) => {
+    const chars = [...mcpText(value)]
+    return chars.length > most ? `${chars.slice(0, most - 1).join('')}…` : chars.join('')
+  }
+  const mcpDelay = ms => new Promise(resolve => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
+  const mcpClean = text => text.toUpperCase().replace(/[^A-Z0-9]+/gu, '_').replace(/^_+|_+$/gu, '')
+  const mcpWords = input => {
+    const out = []
+    let word = '', any = false, quote = ''
+    for (let i = 0; i < input.length; i += 1) {
+      const ch = input[i]
+      if (quote === "'") {
+        if (ch === "'") quote = ''
+        else { word += ch; any = true }
+        continue
+      }
+      if (quote === '"') {
+        if (ch === '"') { quote = ''; continue }
+        if (ch === '\\' && i + 1 < input.length && '"\\$`'.includes(input[i + 1])) { i += 1; word += input[i]; any = true; continue }
+        word += ch; any = true; continue
+      }
+      if (ch === "'" || ch === '"') { quote = ch; any = true; continue }
+      if (ch === '\\' && i + 1 < input.length) { i += 1; word += input[i]; any = true; continue }
+      if (/\s/u.test(ch)) { if (any) { out.push(word); word = ''; any = false } continue }
+      word += ch; any = true
+    }
+    if (quote) throw new Error('Close the quote in /mcp add.')
+    if (any) out.push(word)
+    return out
+  }
+  const mcpParse = raw => {
+    const words = mcpWords(raw)
+    const split = words.indexOf('--')
+    const front = split < 0 ? words : words.slice(0, split)
+    const tail = split < 0 ? [] : words.slice(split + 1)
+    const positionals = []
+    const env = []
+    const headers = []
+    let transport, scope
+    for (let i = 0; i < front.length; i += 1) {
+      let word = front[i]
+      if (!word.startsWith('-') || word === '-') { positionals.push(word); continue }
+      let value
+      const eq = /^--([a-z-]+)=(.*)$/su.exec(word)
+      if (eq) { word = `--${eq[1]}`; value = eq[2] }
+      const take = () => {
+        if (value !== undefined) return value
+        if (i + 1 >= front.length) throw new Error(`${word} needs a value.`)
+        i += 1
+        return front[i]
+      }
+      if (word === '--env' || word === '-e') env.push(take())
+      else if (word === '--header' || word === '-H') headers.push(take())
+      else if (word === '--transport' || word === '-t') transport = take().toLowerCase()
+      else if (word === '--scope') scope = take().toLowerCase()
+      else if (word === '--client-secret' || word === '--callback-port' || word === '--oauth') {
+        throw new Error('OAuth sign-in is not available from the sdk profile; pass a header credential with --header instead.')
+      } else throw new Error(`Unknown option ${word} · put command arguments after --.`)
+    }
+    if (scope !== undefined && scope !== 'user') {
+      throw new Error(`--scope ${scope} is not supported · dsh-blood writes the shared Harness profile, so use --scope user or omit it.`)
+    }
+    if (transport !== undefined) {
+      if (transport === 'streamable-http' || transport === 'http') transport = 'http'
+      else if (transport === 'stdio') transport = 'stdio'
+      else if (transport === 'sse') throw new Error('Harness supports stdio and streamable HTTP; SSE is not available here.')
+      else throw new Error(`Unknown transport "${transport}" · use stdio or http.`)
+    }
+    if (positionals.length === 0) throw new Error('Usage: /mcp add [--env KEY[=value]] [--header "Name[: value]"] <name> <command-or-url> [args...]')
+    const name = positionals[0]
+    if (!MCP_NAME.test(name)) throw new Error('Server names use letters, digits, "_" and "-", up to 32 characters.')
+    let kind, command = '', args = [], url = ''
+    if (split >= 0) {
+      if (positionals.length !== 1) throw new Error('Put the server name before -- and the command after it.')
+      if (tail.length === 0) throw new Error('Put the program after --.')
+      kind = 'stdio'; command = tail[0]; args = tail.slice(1)
+    } else {
+      if (positionals.length < 2) throw new Error('Usage: /mcp add [--env KEY[=value]] [--header "Name[: value]"] <name> <command-or-url> [args...]')
+      const target = positionals[1]
+      if (/^https?:\/\//iu.test(target)) {
+        if (positionals.length > 2) throw new Error('A URL server takes no arguments; use --header for headers.')
+        kind = 'http'; url = target
+      } else { kind = 'stdio'; command = target; args = positionals.slice(2) }
+    }
+    if (transport === 'http' && kind !== 'http') throw new Error('HTTP transport needs a URL.')
+    if (transport === 'stdio' && kind !== 'stdio') throw new Error('stdio transport needs a command, not a URL.')
+    if (kind === 'http') {
+      let parsed
+      try { parsed = new URL(url) } catch { throw new Error('The server URL is not valid.') }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('The server URL begins with http:// or https://.')
+      if (parsed.username || parsed.password) throw new Error('Put credentials in --header instead of the URL so they stay out of the profile.')
+    }
+    if (kind === 'stdio' && command === '') throw new Error('A stdio server needs a program.')
+    const envMap = new Map()
+    for (const item of env) {
+      const at = item.indexOf('=')
+      const key = at < 0 ? item : item.slice(0, at), value = at < 0 ? '' : item.slice(at + 1)
+      if (!MCP_ENV.test(key)) throw new Error(`Environment name "${key}" uses letters, digits and "_", starting with a letter or "_".`)
+      envMap.set(key, value)
+    }
+    const headerMap = new Map()
+    for (const item of headers) {
+      const colon = item.indexOf(':'), equal = item.indexOf('=')
+      const at = colon >= 0 ? colon : equal
+      const key = (at < 0 ? item : item.slice(0, at)).trim(), value = at < 0 ? '' : item.slice(at + 1).trim()
+      if (!MCP_HEADER.test(key)) throw new Error(`Header name "${key}" is not valid.`)
+      headerMap.set(key.toLowerCase(), [key, value])
+    }
+    if (kind === 'http' && envMap.size > 0) throw new Error('Environment variables are only for stdio servers; use --header for an HTTP server.')
+    if (kind === 'stdio' && headerMap.size > 0) throw new Error('Headers are only for HTTP servers; add a URL target or use --env for a stdio server.')
+    return { name, kind, command, args, url, env: envMap, headers: headerMap }
+  }
+  const mcpRefsIn = value => {
+    if (typeof value === 'string') return [...value.matchAll(MCP_HAS_REF)].map(one => one[1])
+    if (Array.isArray(value)) return value.flatMap(mcpRefsIn)
+    if (value !== null && typeof value === 'object') return Object.values(value).flatMap(mcpRefsIn)
+    return []
+  }
+  const mcpSettings = () => {
+    try {
+      const section = ctx.get('settings')?.describe({ redactSecrets: true }).find(one => one.ns === MCP_NS)
+      return section && {
+        section, servers: section.value?.servers ?? {}, base: section.base?.servers ?? {}, user: section.user?.servers ?? {},
+      }
+    } catch { return undefined }
+  }
+  const mcpDiagnostic = (status, transport) => {
+    const error = status.state === 'closed'
+      ? (status.result?.cleanupError ?? (status.result?.closeConfirmed === false ? 'connection closure was not confirmed' : ''))
+      : status.state === 'failed' && status.reason === 'cleanup'
+        ? (status.result?.cleanupError ?? (status.result?.closeConfirmed === false ? 'connection closure was not confirmed' : ''))
+        : (status.lastError ?? '')
+    const oauth = status.state === 'waiting-authorization' || (transport !== 'stdio' && /oauth|unauthori[sz]ed|\b40[13]\b/iu.test(error)) ? MCP_OAUTH_HINT : ''
+    if (status.state === 'connected') return { state: 'connected', status: 'connected', tools: status.toolCount }
+    if (status.state === 'connecting') return { state: 'connecting', status: status.attempt === 0 ? 'connecting' : `connecting · attempt ${status.attempt + 1}` }
+    if (status.state === 'reconnecting') return { state: 'reconnecting', status: `reconnecting ${status.attempt}/${status.maxAttempts}`, error }
+    if (status.state === 'disabled') return { state: 'disabled', status: 'off' }
+    if (status.state === 'waiting-credentials') return { state: 'waiting-credentials', status: 'waiting for credentials', error }
+    if (status.state === 'waiting-authorization') return { state: 'waiting-authorization', status: 'needs browser sign-in', error, hint: MCP_OAUTH_HINT }
+    if (status.state === 'failed') {
+      const why = { 'gave-up': 'gave up reconnecting', 'reconnect-disabled': 'reconnect is off', 'unclosed-generation': 'previous connection did not close', load: 'could not load', cleanup: 'cleanup incomplete' }[status.reason] ?? status.reason ?? 'failed'
+      return { state: 'failed', status: `failed · ${why}`, error, ...(oauth ? { hint: oauth } : {}) }
+    }
+    if (status.state === 'closed') return { state: 'closed', status: 'closed', error }
+    return { state: 'failed', status: String(status.state ?? 'unknown'), error }
+  }
+  const mcpRows = () => {
+    const manager = ctx.get('mcpManager')
+    if (!manager) return { rows: [], trouble: 'This Harness profile has no MCP manager.' }
+    const found = mcpSettings()
+    const rows = manager.list().map(view => {
+      const entry = found?.servers[view.name]
+      const inConfig = entry !== undefined
+      const removed = !view.configured
+      const canToggle = Boolean(found && inConfig && !removed)
+      const canRemove = canToggle && !Object.hasOwn(found.base, view.name)
+      let why = ''
+      if (!found) why = 'Harness settings are unavailable; test or restart it here.'
+      else if (removed) why = view.status.state === 'failed'
+        ? 'Harness could not finish cleaning up this removed server; restart the Host.'
+        : 'Harness is still cleaning up this removed server.'
+      else if (!inConfig) why = 'Registered by a plugin; test or restart it here.'
+      else if (!canRemove) why = 'Declared by an inherited configuration layer; switch it off instead.'
+      let diag = mcpDiagnostic(view.status, entry?.transport ?? '')
+      if (removed) diag = { ...diag, state: 'removed', status: view.status.state === 'failed' ? 'removed · cleanup failed' : 'removed · finishing cleanup' }
+      return {
+        name: view.name, ...diag, error: diag.error ? mcpClip(diag.error, 1000) : '', hint: diag.hint ?? '',
+        canToggle, canRemove, why,
+      }
+    })
+    return { rows, trouble: '' }
+  }
+  let mcpOpen = false
+  let mcpTimer
+  let mcpSeen = ''
+  const tellMcp = ({ force = false, done = false, notice, bad = false } = {}) => {
+    if (!mcpOpen) return
+    clearTimeout(mcpTimer)
+    mcpTimer = undefined
+    let snapshot
+    try { snapshot = mcpRows() } catch (error) { snapshot = { rows: [], trouble: mcpClip(short(error), 500) } }
+    const text = JSON.stringify([snapshot.rows, snapshot.trouble])
+    if (!force && notice === undefined && text === mcpSeen) return
+    mcpSeen = text
+    send('live/mcp', {
+      rows: snapshot.rows, trouble: snapshot.trouble,
+      ...(done ? { done: true } : {}),
+      ...(notice === undefined ? {} : { notice }),
+      ...(bad ? { bad: true } : {}),
+    })
+  }
+  const mcpChanged = () => {
+    if (!mcpOpen || mcpTimer !== undefined) return
+    mcpTimer = setTimeout(() => { mcpTimer = undefined; try { tellMcp() } catch {} }, MCP_MS)
+    mcpTimer.unref?.()
+  }
+  const mcpDone = (text, bad = false) => {
+    if (mcpOpen) tellMcp({ force: true, done: true, notice: text, bad })
+    else announce(text)
+  }
+  ctx.on('mcp-manager/status', () => mcpChanged())
+  ctx.on('settings/document-updated', ns => { if (ns === undefined || ns === MCP_NS) mcpChanged() })
+  const mcpToolWord = n => `${n} ${n === 1 ? 'tool' : 'tools'}`
+  const mcpQuote = text => /^[A-Za-z0-9_@%+=:,./-]+$/u.test(text) ? text : `'${text.replace(/'/gu, "'\\''")}'`
+  const mcpCommandLine = (command, args) => [command, ...args].map(mcpQuote).join(' ')
+  const mcpAllocate = async (base, taken) => {
+    const credentials = ctx.get('credentials')
+    for (let i = 1; i <= 99; i += 1) {
+      const ref = i === 1 ? base : `${base}_${i}`
+      if (taken.has(ref)) continue
+      let info
+      try { info = await credentials.describe(ref) } catch { throw new Error('Harness could not read its credential store.') }
+      if (!info?.configured) return ref
+    }
+    throw new Error('Could not find a free credential name.')
+  }
+  const mcpCredentialPlan = async (spec, found) => {
+    const passes = (kind, value) => {
+      if (value === '') return false
+      if (MCP_TOKEN_ONLY.test(value) || (kind === 'header' && MCP_BEARER_ONLY.test(value))) return true
+      if (value.includes('${credential:')) {
+        throw new Error(kind === 'header'
+          ? 'A header template must be ${credential:REF} or "Bearer ${credential:REF}"; use --header Name without a value to store a literal header securely.'
+          : 'An env template must be the whole value: ${credential:REF}; use --env NAME without a value to store it securely.')
+      }
+      return false
+    }
+    const needs = []
+    for (const [key, value] of spec.env) if (!passes('env', value)) needs.push({ kind: 'env', key, value: value === '' ? undefined : value })
+    for (const [lower, [header, value]] of spec.headers) if (!passes('header', value)) needs.push({ kind: 'header', key: lower, header, value: value === '' ? undefined : value })
+    if (needs.length === 0) return { plan: [] }
+    if (!ctx.get('credentials')) throw new Error('This Harness profile has no credential store; keys cannot be kept out of the profile.')
+    const taken = new Set()
+    for (const entry of Object.values(found.servers)) for (const ref of mcpRefsIn(entry)) taken.add(ref)
+    const plan = []
+    for (const need of needs) {
+      const label = need.kind === 'env' ? `ENV_${mcpClean(need.key)}` : `HEADER_${mcpClean(need.header)}`
+      const ref = await mcpAllocate(`MCP_${mcpClean(spec.name)}_${mcpClean(label)}`, taken)
+      taken.add(ref)
+      plan.push({ ...need, ref })
+    }
+    return { plan }
+  }
+  const mcpEntryOf = (spec, credentials) => {
+    const env = {}
+    for (const [key, value] of spec.env) {
+      const need = credentials.plan.find(one => one.kind === 'env' && one.key === key)
+      env[key] = need ? `\${credential:${need.ref}}` : value
+    }
+    const headers = {}
+    for (const [lower, [header, value]] of spec.headers) {
+      const need = credentials.plan.find(one => one.kind === 'header' && one.key === lower)
+      headers[header] = need ? `\${credential:${need.ref}}` : value
+    }
+    return spec.kind === 'stdio'
+      ? { transport: 'stdio', command: spec.command, ...(spec.args.length ? { args: spec.args } : {}), ...(Object.keys(env).length ? { env } : {}) }
+      : { transport: 'streamable-http', url: spec.url, ...(Object.keys(headers).length ? { headers } : {}) }
+  }
+  const mcpWait = async name => {
+    const end = Date.now() + MCP_WAIT
+    for (;;) {
+      let snapshot
+      try { snapshot = mcpRows() } catch { snapshot = { rows: [] } }
+      const row = snapshot.rows.find(one => one.name === name)
+      if (row && !(row.state === 'connecting' && row.status === 'connecting')) return row
+      if (Date.now() >= end) return row
+      await mcpDelay(50)
+    }
+  }
+  const mcpAddResult = (name, row) => {
+    if (!row) return `${name}: Saved · still starting`
+    if (row.state === 'connected') return `${name}: Connected · ${mcpToolWord(row.tools ?? 0)}`
+    if (row.state === 'connecting') return `${name}: Saved · still connecting`
+    const why = [row.status, row.error ? short(row.error) : '', row.hint].filter(Boolean).join(' · ')
+    return `${name}: Saved · ${why}`
+  }
+  const mcpFind = name => {
+    const manager = ctx.get('mcpManager')
+    if (!manager) throw new Error('This Harness profile has no MCP manager.')
+    if (typeof name !== 'string' || name === '') throw new Error('An MCP server name is required.')
+    const snapshot = mcpRows()
+    const row = snapshot.rows.find(one => one.name === name)
+    if (!row) throw new Error(`Harness lists no MCP server ${name}.`)
+    return { manager, row, settings: mcpSettings() }
+  }
+  const mcpWhy = error => error?.code === 'SETTINGS_CONFLICT' || String(error?.message ?? error).includes('changed since')
+    ? 'settings changed elsewhere; try again'
+    : mcpClip(short(error), 240)
+  const mcpAdd = async raw => {
+    if (!raw || !raw.trim()) return announce('Usage: /mcp add [--env KEY[=value]] [--header "Name[: value]"] <name> <command-or-url> [args...]')
+    let spec
+    try { spec = mcpParse(raw) } catch (error) { return announce(mcpClip(short(error), 300)) }
+    const manager = ctx.get('mcpManager')
+    if (!manager) return announce('This Harness profile has no MCP manager.')
+    const found = mcpSettings()
+    if (!found) return announce('Harness settings are unavailable; MCP servers cannot be added here.')
+    try {
+      if (manager.list().some(one => one.name === spec.name) || Object.hasOwn(found.servers, spec.name)) {
+        return announce(`An MCP server named ${spec.name} already exists.`)
+      }
+    } catch (error) { return announce(`Could not read MCP servers: ${mcpClip(short(error), 240)}`) }
+    let credentials
+    try { credentials = await mcpCredentialPlan(spec, found) } catch (error) { return announce(mcpClip(short(error), 300)) }
+    const entry = mcpEntryOf(spec, credentials)
+    const lines = spec.kind === 'stdio'
+      ? [`Command: ${mcpCommandLine(spec.command, spec.args)}`, 'It runs as a local process with your permissions.']
+      : [`URL: ${spec.url}`, 'Servers that need browser sign-in cannot be signed in from the sdk profile.']
+    if (spec.kind === 'http') {
+      try { if (new URL(spec.url).search) lines.push('Query parameters stay in the profile; pass secrets with --header instead.') } catch {}
+    }
+    for (const [key, value] of spec.env) {
+      const one = credentials.plan.find(need => need.kind === 'env' && need.key === key)
+      lines.push(one
+        ? `Environment ${key}: stored as credential ${one.ref}${one.value === undefined ? ' · asked privately next' : ''}`
+        : `Environment ${key}: ${value}`)
+    }
+    for (const [, [header, value]] of spec.headers) {
+      const one = credentials.plan.find(need => need.kind === 'header' && need.header === header)
+      lines.push(one
+        ? `Header ${header}: stored as credential ${one.ref}${one.value === undefined ? ' · asked privately next' : ''}`
+        : `Header ${header}: ${value}`)
+    }
+    const question = ask({
+      title: `Add MCP server · ${spec.name}`, text: lines.join('\n'),
+      options: [{ id: '', label: 'Cancel' }, { id: 'add', label: 'Add and connect' }], more: true,
+    })
+    let answer
+    try { answer = await question } catch {
+      send('live/ask', { id: question.questionId, gone: true })
+      return announce('MCP server not added.')
+    }
+    if (answer !== 'add') {
+      send('live/ask', { id: question.questionId, gone: true })
+      return announce('MCP server not added.')
+    }
+    const created = []
+    let written = false
+    try {
+      for (const one of credentials.plan) {
+        if (one.value !== undefined) continue
+        const label = one.kind === 'env' ? `Environment ${one.key}` : `Header ${one.header}`
+        let typed
+        try {
+          typed = await ask({
+            title: `MCP credential · ${spec.name}`,
+            text: `${label} for ${spec.name}, stored as ${one.ref}. It goes only to Harness's credential store.`,
+            typed: true, secret: true,
+          })
+        } catch { throw new Error(`no value was given for ${one.kind === 'env' ? one.key : one.header}`) }
+        const value = String(typed ?? '').trim()
+        if (value === '') throw new Error(`no value was given for ${one.kind === 'env' ? one.key : one.header}`)
+        one.value = value
+      }
+      const now = mcpSettings()
+      if (!now) throw new Error('Harness settings are unavailable; the server was not added.')
+      if (Object.hasOwn(now.servers, spec.name)) throw new Error(`An MCP server named ${spec.name} already exists.`)
+      const store = ctx.get('credentials')
+      for (const one of credentials.plan) {
+        if (!store) throw new Error('This Harness profile has no credential store.')
+        let info
+        try { info = await store.describe(one.ref) } catch { throw new Error('Harness could not read its credential store.') }
+        if (info?.configured) throw new Error(`Credential ${one.ref} changed meanwhile; try /mcp add again.`)
+      }
+      for (const one of credentials.plan) {
+        await store.set(one.ref, one.value)
+        created.push(one.ref)
+      }
+      await ctx.get('settings').mutate(MCP_NS, [{ op: 'set', path: ['servers', spec.name], value: entry }], now.section.revision)
+      written = true
+      announce(mcpAddResult(spec.name, await mcpWait(spec.name)))
+    } catch (error) {
+      if (!written) for (const ref of created) await ctx.get('credentials')?.unset(ref).catch(() => {})
+      const why = error?.code === 'SETTINGS_CONFLICT' || String(error?.message ?? error).includes('changed since')
+        ? 'Settings changed elsewhere meanwhile; try /mcp add again.'
+        : scrub(error, ...credentials.plan.map(one => one.value))
+      announce(`${spec.name}: ${written ? 'added, but' : 'not added'} · ${mcpClip(short(why), 240)}`)
+    } finally {
+      send('live/ask', { id: question.questionId, gone: true })
+    }
+  }
+  const mcpToggle = async name => {
+    try {
+      const { row, settings } = mcpFind(name)
+      if (!row.canToggle) return mcpDone(`${name}: ${row.why || 'cannot be switched off here'}`, true)
+      if (!settings) return mcpDone(`${name}: Harness settings are unavailable.`, true)
+      const enabled = settings.servers[name]?.enabled === false
+      await ctx.get('settings').mutate(MCP_NS, [{ op: 'set', path: ['servers', name, 'enabled'], value: enabled }], settings.section.revision)
+      mcpDone(`${name}: ${enabled ? 'on' : 'off'}`, false)
+    } catch (error) { mcpDone(`${name}: ${mcpWhy(error)}`, true) }
+  }
+  const mcpTest = async name => {
+    try {
+      const { manager, row } = mcpFind(name)
+      if (row.state === 'removed') return mcpDone(`${name}: ${row.why}`, true)
+      const result = await manager.probe(name)
+      const cleanup = !result.closeConfirmed ? ' · cleanup not confirmed' : result.cleanupError ? ` · cleanup: ${mcpClip(result.cleanupError, 200)}` : ''
+      if (!result.ok) {
+        const oauth = /oauth|unauthori[sz]ed|\b40[13]\b/iu.test(result.message) ? ` · ${MCP_OAUTH_HINT}` : ''
+        return mcpDone(`${name}: test failed at ${result.stage} · ${mcpClip(result.message, 500)} · ${result.durationMs} ms${oauth}`, true)
+      }
+      const count = result.toolNames.length + (result.truncated ? '+' : '')
+      const label = `${count} ${result.toolNames.length === 1 && !result.truncated ? 'tool' : 'tools'}`
+      const names = result.toolNames.slice(0, 5).map(tool => mcpClip(tool, 100)).filter(Boolean).join(', ') + (result.toolNames.length > 5 || result.truncated ? '…' : '')
+      const server = result.serverInfo ? ` · ${mcpClip(result.serverInfo.name, 120)} ${mcpClip(result.serverInfo.version, 60)}` : ''
+      mcpDone(`${name}: Connected · ${label}${server}${names ? ` (${names})` : ''} · ${result.durationMs} ms${cleanup}`, false)
+    } catch (error) { mcpDone(`${name}: test failed · ${mcpClip(short(error), 300)}`, true) }
+  }
+  const mcpRestart = async name => {
+    try {
+      const { manager, row } = mcpFind(name)
+      if (row.state === 'removed') return mcpDone(`${name}: ${row.why}`, true)
+      if (row.state === 'disabled') return mcpDone(`${name}: off · turn it on to connect`, false)
+      await manager.restart(name)
+      mcpDone(`${name}: restarting`, false)
+    } catch (error) { mcpDone(`${name}: could not restart · ${mcpClip(short(error), 300)}`, true) }
+  }
+  const mcpRemove = async name => {
+    let question
+    try {
+      const { row, settings } = mcpFind(name)
+      if (!row.canRemove) return mcpDone(`${name}: ${row.why || 'cannot be removed here'}`, true)
+      if (!settings) return mcpDone(`${name}: Harness settings are unavailable.`, true)
+      const refs = [...new Set(mcpRefsIn(settings.servers[name]))]
+      let keptCount = 0
+      const store = ctx.get('credentials')
+      if (store) {
+        for (const ref of refs) if ((await store.describe(ref).catch(() => undefined))?.configured) keptCount += 1
+        const grant = settings.servers[name]?.oauth?.credentialKey
+        if (typeof grant === 'string' && grant !== '' && (await store.describeRecord(grant).catch(() => undefined))?.configured) keptCount += 1
+      }
+      const kept = keptCount
+        ? ` · ${keptCount} stored credential${keptCount === 1 ? '' : 's'} kept in Harness's store`
+        : ''
+      question = ask({
+        title: `Remove MCP server · ${name}`,
+        text: `Remove ${name} from Harness's profile?${keptCount ? ` Its ${keptCount} stored credential${keptCount === 1 ? '' : 's'} will stay in Harness's store.` : ''}`,
+        options: [{ id: '', label: 'Keep' }, { id: 'remove', label: 'Remove' }], more: true,
+      })
+      let answer
+      try { answer = await question } catch { return mcpDone(`${name}: kept`, false) }
+      if (answer !== 'remove') {
+        send('live/ask', { id: question.questionId, gone: true })
+        return mcpDone(`${name}: kept`, false)
+      }
+      const now = mcpFind(name)
+      if (!now.row.canRemove) return mcpDone(`${name}: ${now.row.why || 'cannot be removed here'}`, true)
+      if (!now.settings) throw new Error('Harness settings are unavailable.')
+      await ctx.get('settings').mutate(MCP_NS, [{ op: 'unset', path: ['servers', name] }], now.settings.section.revision)
+      mcpDone(`${name}: removed from the profile${kept}`, false)
+    } catch (error) {
+      mcpDone(`${name}: could not remove · ${mcpWhy(error)}`, true)
+    } finally {
+      if (question?.questionId !== undefined) send('live/ask', { id: question.questionId, gone: true })
     }
   }
 
@@ -2461,6 +2937,27 @@ function serve(ctx, ownFolder) {
       await runAction(row, key ? what : act, sessionId)
     },
 
+    // `/mcp` is on screen, or `/mcp add` asks to add one. Harness keeps the servers in its own profile.
+    'live/mcp': async ({ open, add, act, name }) => {
+      if (open !== undefined) {
+        mcpOpen = Boolean(open)
+        clearTimeout(mcpTimer)
+        mcpTimer = undefined
+        mcpSeen = ''
+        if (mcpOpen) tellMcp({ force: true })
+        return
+      }
+      if (typeof add === 'string') return mcpAdd(add)
+      if (['toggle', 'test', 'restart', 'remove'].includes(act) && (typeof name !== 'string' || name === '')) {
+        throw new Error('An MCP server name is required.')
+      }
+      if (act === 'toggle') return mcpToggle(name)
+      if (act === 'test') return mcpTest(name)
+      if (act === 'restart') return mcpRestart(name)
+      if (act === 'remove') return mcpRemove(name)
+      throw new Error(`Unknown MCP action "${String(act ?? '')}".`)
+    },
+
     // `left`: the user did not wait for the question that follows the answer.
     'live/answer': ({ id, value, left }) => {
       if (left) {
@@ -2724,6 +3221,7 @@ function serve(ctx, ownFolder) {
   ctx.effect(() => () => {
     for (const stop of shells.values()) stop.abort()
     signing?.abort()
+    clearTimeout(mcpTimer)
     // The recorder ends when its file is gone, below.
     speaking?.stop?.(true)
     // That waits; this does not.

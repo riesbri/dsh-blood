@@ -60,6 +60,30 @@ Running subagents appear below the prompt. Press `↓` to focus the list and `En
 
 Open `/work` to inspect subagents, background job output and schedules, including completed work. Press `x` twice to stop the selected task or delete a schedule. Use `p` to pause or resume a schedule. Hiding the list below the prompt in `/settings` doesn’t hide work from `/work`.
 
+## MCP servers
+
+`/mcp` lists the servers Harness’s MCP manager runs, with each one’s status, tool count and last error. The selected server’s full error and controls are shown below the list. Press `Enter` or `Space` to turn it on or off, `t` to test the connection, `r` to restart it, `x` to remove it, and `Esc` to close the panel.
+
+Add a server with the part after `claude mcp add`:
+
+```text
+/mcp add bloodline -- /path/to/Bloodline mcp
+/mcp add docs https://example.com/mcp
+/mcp add --transport stdio --env API_KEY github -- npx -y @modelcontextprotocol/server-github
+/mcp add --transport http --header "Authorization: Bearer ${credential:GITHUB_TOKEN}" github https://api.githubcopilot.com/mcp/
+```
+
+stdio servers run a local program with your permissions. dsh-blood shows the exact command, or the URL, and asks before it writes the entry or starts anything. After adding, it reports `Connected · 2 tools`, or why the server could not connect; a missing program is still saved and shown as reconnecting with its error.
+
+Options before `--` follow `claude mcp add`: `--transport stdio|http`, `--env KEY=value` / `-e`, `--header "Name: value"` / `-H`, and `--scope user` (the other scopes are refused because dsh-blood writes the shared Harness profile). `--header Name` or `-e KEY` without a value asks for the value in a masked prompt, so it never appears in the command line. Literal values given on the command line are stored in Harness’s credential store, and the profile keeps only a `${credential:MCP_…}` reference; a value already written as `${credential:REF}` (or `Bearer ${credential:REF}` for a header) is kept as that reference. The command line with a literal value is still saved in dsh-blood’s local prompt history. Avoid secrets in URL query parameters; pass them with `--header`.
+
+Limits:
+
+- Project `.mcp.json` files are never started automatically. Add servers explicitly so a cloned repository cannot run programs on your machine.
+- Servers that need browser OAuth sign-in cannot be signed in from dsh-blood’s `sdk` profile. `/mcp` says so; pass a header credential instead, or authorize the server in another DSH client with the same Harness home if that server supports it.
+- Only servers managed by Harness’s `mcp-manager` row appear in `/mcp`. Hand-written `dsh-mcp-client` entries in YAML are not listed or edited here.
+- Removing a server removes its profile entry; stored credential references are kept in Harness’s credential store.
+
 ## Return to a conversation
 
 | Command | Result |

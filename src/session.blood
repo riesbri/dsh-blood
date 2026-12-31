@@ -363,6 +363,17 @@ priv fn Session.command(mut s: Session, mut app: App, text: str) -> Option<bool>
         s.live(app, "providers", ",\"id\":${quoted(id)},\"act\":${quoted(act)}")
         return .Some(false)
     }
+    if name == "/mcp" {
+        let cut = std.bytes.find_byte(rest, 0, rest.len(), 32)
+        let (sub, tail) = (rest[0..cut].clone(), rest[cut..rest.len()].trim().clone())
+        if sub == "add" {
+            s.live(app, "mcp", ",\"add\":${quoted(tail)}")
+            return .Some(false)
+        }
+        if sub.len() == 0 || (sub == "list" && tail.len() == 0) { app.open_mcp(); return .Some(false) }
+        app.say("Usage: /mcp [add <name> <command-or-url> ...]", WARN)
+        return .Some(false)
+    }
     if app.command(name, rest) { return .Some(false) }
     if rest.len() > 0 { return .None }
     if name == "/quit" || name == "/exit" { return .Some(true) }
@@ -460,6 +471,7 @@ priv fn Session.enter(mut s: Session, mut app: App, id: str, cwd: str) {
     app.next_permission = false
     app.panel = .None
     app.files = Files.new()
+    app.mcp = Mcp.new()
     app.forget_skills()
     app.cwd = short_path(cwd, s.home)
     app.session = id.clone()
@@ -645,6 +657,7 @@ priv fn Session.lose(mut s: Session, mut app: App, why: str) {
     app.crew = Crew.new()
     app.board = Board.new()
     app.setup = Setup.new()
+    app.mcp = Mcp.new()
     app.review = Review.new()
     app.whale.hide()
     app.forget_reading()
@@ -1108,6 +1121,8 @@ priv fn Session.failed(mut s: Session, mut app: App, params: std.json.Cursor) fa
     } else if about == "live/providers" {
         if app.list.kind == .Providers || app.list.kind == .Models { app.list.close() }
         app.log.error("Harness could not do that for the provider. $why")
+    } else if about == "live/mcp" {
+        app.mcp_failed(why)
     } else if about == "live/sessions" {
         if app.list.kind == .Sessions { app.list.close() }
         app.log.error("Cannot list the sessions. $why")
@@ -1247,6 +1262,7 @@ priv fn Session.take_line(mut s: Session, mut app: App, line: [u8]) fails { std.
         app.list.search(query)
         return
     }
+    if method == "live/mcp" { app.read_mcp(params)?; return }
     if method == "live/review" { app.got_leaf(params)?; return }
     if method == "live/whale" { app.got_whale(params)?; return }
     if method == "live/voice" {

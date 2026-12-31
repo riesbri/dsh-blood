@@ -25,6 +25,14 @@ Choose **Fetch available models** if the server supports discovery, or **+ Add m
 
 Check the destination before confirming a request to send a saved key or headers to a changed address. Fetching models contacts the server even before you save the form.
 
+## MCP servers
+
+`/mcp` manages Harness’s MCP manager servers. Add one with `/mcp add <name> -- <command> [args...]` or `/mcp add <name> <url>`; see the [guide](guide.md#mcp-servers) for the options and keys.
+
+Harness writes the entry to the active profile’s `cordis.patch.yml` under `mcp-manager`. Literal values passed with `--env` or `--header` are stored in Harness’s credential store (`.credentials.yaml` in the Harness home), not in the profile; the profile holds only `${credential:MCP_…}` references. Values already written as `${credential:REF}` (or `Bearer ${credential:REF}` for a header) are passed through as references. Use `--env KEY` or `--header Name` without a value to enter the secret in a masked prompt. Removing a server keeps its stored credentials.
+
+MCP servers that need browser OAuth sign-in cannot be authorized from the `sdk` profile; `/mcp` marks them as needing browser sign-in. Use a header credential, or authorize the server in another DSH client with the same Harness home if it supports that. Avoid putting secrets in URL query parameters because the URL is saved in the profile. Project `.mcp.json` files are not loaded automatically, and plain `dsh-mcp-client` rows added by hand to YAML are not shown by `/mcp`.
+
 ## Model catalog
 
 The model picker can only use models that the active providers and installed adapter understand. To check for newer Pi AI data on npm:

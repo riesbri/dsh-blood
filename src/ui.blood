@@ -223,6 +223,7 @@ pub fn App.key(mut app: App, code: u32, mods: u8, now: u64, mut acts: Vec<Act>) 
         },
         .Work => app.board_key(code, mods, now, mut acts),
         .Setup => app.setup_key(code, mods),
+        .Mcp => app.mcp_key(code, mods),
         .Review => app.review_key(code, mods, mut acts),
         .Ask => app.asked_key(code, mods, mut acts),
         _ => {
@@ -257,6 +258,7 @@ priv fn App.wheel(mut app: App, down: bool, x: u64, y: u64, now: u64) {
         .Panel => app.scroll_panel(down, 3),
         .Work => app.wheel_board(down, x),
         .Setup => app.setup_step(down, 1),
+        .Mcp => app.wheel_mcp(down),
         .Review => app.step_review(down, 1),
         .Ask => app.wheel_asked(down),
         .List => app.list.step(down, 1),
@@ -370,7 +372,7 @@ priv fn Ui.events(mut ui: Ui, mut app: App, got: u64) -> Vec<Act> {
             },
             .Paste { span } => {
                 let surface = app.surface()
-                if surface == .Approval || surface == .Help || surface == .Panel || surface == .Work || surface == .Setup { continue }
+                if surface == .Approval || surface == .Help || surface == .Panel || surface == .Work || surface == .Setup || surface == .Mcp { continue }
                 if surface == .Review { app.review_paste(clean_paste(ui.screen.rx.view_of(), span.off.to_u64(), span.len.to_u64())); ui.changed = true; continue }
                 if surface == .List && !app.list.kind.completes() { continue }
                 let clean = clean_paste(ui.screen.rx.view_of(), span.off.to_u64(), span.len.to_u64())
