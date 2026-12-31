@@ -70,6 +70,8 @@ pub struct App {
     /// The composer lights up until then, to show that Shift+Tab changed the level.
     flash_until: u64
     cycling: bool
+    /// Ctrl+P or Ctrl+N stepped through history last, so the next one keeps stepping.
+    stepping: bool
     sent: Vec<Sent>
     facts: Facts
     /// The id of the session on screen.
@@ -142,7 +144,7 @@ pub fn App.new(cwd: str) -> App {
         log: Transcript.new(cwd), view: Viewport.new(), hold: .None, jump: .None, mouse: Mouse.new(), seen: (0, 0), display_before: .Normal, listed: 0, draft: Composer.new(), draft_cols: 80, draft_win: Window.none(), draft_top: .None,
         kills: KillRing.new(), history: History.new(), pastes: [], files: Files.new(), shell: ShellQueue.new(), clear_until: 0, quit_until: 0, steers: true, route: Route { model: "demo/scripted-model", effort: "" }, efforts: [],
         cwd: cwd.clone(), tokens_in: 0, tokens_out: 0, phase: .Ready, turn: .Idle, help: false,
-        since: 0, act: Activity.new(), toast: .None, flash_until: 0, cycling: false, sent: [],
+        since: 0, act: Activity.new(), toast: .None, flash_until: 0, cycling: false, stepping: false, sent: [],
         facts: Facts.new(), session: "", model_window: 0, show_context: true, show_cache: true, theme: 0, colourless: false, saving: [], panel: .None, find: .None, compacting: false, next_permission: false, catalog_ask: .None,
         asks: [], inquiries: [], list: Picker.new(), commands: [], commands_known: false, skills: [], skills_asked: false, skills_are: .Unread, doubted: "", sessions: [], listing: "", before: "", crew: Crew.new(), board: Board.new(), setup: Setup.new(), asked: .None, attached: Attachments.new(), whale: Whale.new(), review: Review.new(), voice: Voice.new(), help_top: 0, help_rows: 0, gone: "", pointer: .On, wheel_rows: 1, lists_crew: true, jobs: 0, schedules: 0, post: [], kid: .None, desks: [],
     }

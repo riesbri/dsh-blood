@@ -39,6 +39,9 @@ pub fn on_key(mut app: App, code: u32, mods: u8, now: u64) -> Option<Act> {
     }
     if ctrl && code == 's' && app.list.kind == .Sessions { app.flip_sessions(); return .None }
     if ctrl && code == 'c' && app.list.kind != .Closed && !app.list.kind.completes() { app.list.close(); return .None }
+    // Anything that stays in the prompt ends stepped history this key; Ctrl+P keeps it on purpose.
+    let stepping = app.stepping
+    app.stepping = false
     // Not every terminal sends Option as Alt.
     let chord = mods == terminal.MOD_ALT || mods == (terminal.MOD_CTRL | terminal.MOD_SHIFT)
     let modes = chord && (code == 'g' || code == 'G' || code == 'p' || code == 'P')
@@ -88,8 +91,19 @@ pub fn on_key(mut app: App, code: u32, mods: u8, now: u64) -> Option<Act> {
     if ctrl && code == terminal.KEY_END { app.view.to_end(now); return .None }
     if ctrl && code == 'v' { app.attach("paste", "", ""); return .None }
     if ctrl && code == 'g' { return .Some(.Edit) }
-    if ctrl && code == 'p' && !app.recalled() && app.open_paste() { return .None }
-    if ctrl && (code == 'p' || code == 'n') { return app.edit_draft(if code == 'p' { terminal.KEY_UP } else { terminal.KEY_DOWN }, 0) }
+    if ctrl && code == 'p' {
+        // A block opens in the panel unless Ctrl+P is already stepping through history.
+        if (stepping && app.recalled()) || app.draft.folds.len() == 0 {
+            app.stepping = true
+            return app.edit_draft(terminal.KEY_UP, 0)
+        }
+        let _ = app.open_paste()
+        return .None
+    }
+    if ctrl && code == 'n' {
+        app.stepping = true
+        return app.edit_draft(terminal.KEY_DOWN, 0)
+    }
     if code == terminal.KEY_ENTER && !soft && !ctrl {
         if app.shell_draft() { return app.submit_shell() }
         if !app.is_command(app.draft.text) {
