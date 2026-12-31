@@ -1,0 +1,31 @@
+namespace dshblood
+
+priv fn ctrl_p(mut app: App) { let _ = on_key(mut app, 'p', terminal.MOD_CTRL, 1) }
+priv fn ctrl_n(mut app: App) { let _ = on_key(mut app, 'n', terminal.MOD_CTRL, 1) }
+
+test "Ctrl+P opens a recalled paste, unless it is already stepping through history" {
+    let app = App.new("~")
+    app.phase = .Ready
+    for text in ["older", "a\nb\nc\nd\ne", "newest"] {
+        let prompt = Composer.new()
+        let _ = prompt.paste(text)
+        app.history.add(Prompt.of(prompt))
+    }
+    app.draft.insert("draft")
+    // Stepping past a recalled block keeps stepping, and does not open it.
+    for expected in ["newest", "a\nb\nc\nd\ne", "older"] {
+        ctrl_p(mut app)
+        assert app.draft.text == expected && app.surface() == .Composer
+    }
+    for expected in ["a\nb\nc\nd\ne", "newest", "draft"] {
+        ctrl_n(mut app)
+        assert app.draft.text == expected && app.surface() == .Composer
+    }
+    ctrl_p(mut app)
+    ctrl_p(mut app)
+    assert app.draft.text == "a\nb\nc\nd\ne" && app.recalled()
+    // After another key it opens the block.
+    let _ = on_key(mut app, terminal.KEY_LEFT, 0, 1)
+    ctrl_p(mut app)
+    assert app.surface() == .Paste && app.pastes[0].original == "a\nb\nc\nd\ne"
+}
