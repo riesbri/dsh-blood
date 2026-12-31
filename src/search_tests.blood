@@ -37,7 +37,13 @@ test "files are found by name first, and folders before files" {
         assert seek(mut f, root, "", false) == "docs/ src/ Notable notes.md"
         assert seek(mut f, root, "src/", false) == "src/ui/ src/main.blood"
         assert seek(mut f, root, "src/m", false) == "src/main.blood"
+        assert seek(mut f, root, "src/s", false) == ""
         assert seek(mut f, root, "node_modules/", false) == "" && seek(mut f, root, "../", false) == "" && seek(mut f, root, "/", false) == ""
+        // Backslashes, absolute paths inside the project, and `..` that stays inside.
+        assert seek(mut f, root, "src\\main", false) == "src/main.blood"
+        assert seek(mut f, root, "$root/src/main", false) == "$root/src/main.blood"
+        assert seek(mut f, root, "src/../src/main", false) == "src/../src/main.blood"
+        assert seek(mut f, root, "src/../../", false) == ""
         // A new file is seen by the next `@`.
         std.sys.Fs.write("$root/zzz", std.bytes.of_str("x"))?
         assert seek(mut f, root, "zzz", false) == "" && seek(mut f, root, "zzz", true) == "zzz"

@@ -9,7 +9,6 @@ import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
-import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
 
 export const name = 'dsh-blood-link'
@@ -103,12 +102,26 @@ const versionOf = () => {
 
 // A Harness without these services would leave dshblood waiting without a word, so after a while it is told.
 export function apply(ctx, ownFolder) {
-  const late = setTimeout(() => {
-    const params = { harness: versionOf() }
-    process.dshBloodLink?.write(JSON.stringify({ jsonrpc: '2.0', method: 'live/waiting', params }) + '\n')
-  }, LATE_MS)
-  ctx.effect(() => () => clearTimeout(late), 'dsh-blood-link.late')
-  ctx.inject(['agents', 'sdkSessionActivation'], scope => { clearTimeout(late); serve(scope, ownFolder) })
+  let late
+  const arm = () => {
+    late = setTimeout(() => {
+      const socket = process.dshBloodLink
+      // Harness opens the link only when its SDK server starts, which can be several seconds after us.
+      if (socket === undefined) { arm(); return }
+      if (socket.destroyed) return
+      const params = { harness: versionOf() }
+      socket.write(JSON.stringify({ jsonrpc: '2.0', method: 'live/waiting', params }) + '\n')
+    }, LATE_MS)
+    late.unref?.()              // the made-up timers of the tests have none
+  }
+  ctx.effect(() => {
+    arm()
+    return () => clearTimeout(late)
+  }, 'dsh-blood-link.late')
+  ctx.inject(['agents', 'sdkSessionActivation'], scope => {
+    serve(scope, ownFolder)
+    clearTimeout(late)
+  })
 }
 
 function serve(ctx, ownFolder) {

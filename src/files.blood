@@ -100,6 +100,7 @@ pub fn App.sync_files(mut app: App) {
     let found = if app.recalled() { Option<Mention>.None } else { app.file_word() }
     let .Some(m) = found else {
         if app.list.kind == .Files { app.list.close() }
+        app.files.pending = .None
         if app.files.answered.is_some() || app.files.dismissed.is_some() {
             app.files.found = []
             app.files.answered = .None
@@ -133,11 +134,17 @@ pub fn App.search(mut app: App, mut finder: Finder, folder: str) -> bool needs {
     app.face()
     let done = false
     if app.files.pending.clone() is .Some(query) {
-        if !(finder.query is .Some(q) && q == query) { finder.ask(folder, query, app.files.answered.is_none()) }
-        if finder.step() is .Some(found) {
-            app.found_files(found.files, found.problem)
-            if app.want_files() is .Some(next) { finder.ask(folder, next, false) }
-            done = true
+        // The folder of a resumed session comes a little later. Until then there is nothing to read.
+        if folder.len() == 0 { finder.query = .None }
+        else {
+            if !(finder.query is .Some(q) && q == query && finder.root == folder) {
+                finder.ask(folder, query, app.files.answered.is_none())
+            }
+            if finder.step() is .Some(found) {
+                app.found_files(found.files, found.problem)
+                if app.want_files() is .Some(next) { finder.ask(folder, next, false) }
+                done = true
+            }
         }
     } else {
         // Nobody waits for it any more.
@@ -171,5 +178,6 @@ pub fn App.insert_file(mut app: App, text: str) {
 pub fn App.dismiss_files(mut app: App) {
     app.list.close()
     app.files.shell = .None
+    app.files.pending = .None
     if app.draft.mention() is .Some(m) { app.files.dismissed = .Some(m.from) }
 }

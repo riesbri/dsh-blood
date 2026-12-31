@@ -81,6 +81,61 @@ test "Esc closes the list for that mention only, and a problem is told once" {
     assert app.files.warned && app.list.kind == .Closed
 }
 
+test "a file search runs before Harness is ready, and follows a new folder" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = std.test.TempDir.with_prefix("dshblood-files")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        std.sys.Fs.make_dir_all("$root/one")?
+        std.sys.Fs.make_dir_all("$root/two")?
+        std.sys.Fs.write("$root/one/needle-one.txt", std.bytes.of_str("x"))?
+        std.sys.Fs.write("$root/two/needle-two.txt", std.bytes.of_str("x"))?
+        let app = App.new("~")
+        app.phase = .Starting
+        app.draft.insert("see @needle")
+        app.sync_menu()
+        assert app.want_files() == .Some("needle")
+        let finder = Finder.new()
+        // A search begun in another folder is asked again where the session is now.
+        finder.ask("$root/one", "needle", true)
+        let answered = false
+        for _ in 0..1000 {
+            if app.search(mut finder, "$root/two") { answered = true; break }
+        }
+        assert answered && app.phase == .Starting
+        assert app.files.answered == .Some("needle")
+        assert app.files.found.len() == 1 && app.files.found[0].path == "needle-two.txt"
+        assert finder.root == "$root/two"
+    }
+}
+
+test "a mention that goes away stops its search, and an empty folder is never read" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = std.test.TempDir.with_prefix("dshblood-cancel")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        std.sys.Fs.write("$root/needle", std.bytes.of_str("x"))?
+        let app = App.new("~")
+        app.phase = .Starting
+        app.draft.insert("see @needle")
+        app.sync_menu()
+        let _ = app.want_files()
+        let finder = Finder.new()
+        let done = false
+        for _ in 0..5 { if app.search(mut finder, "") { done = true } }
+        assert !done && app.files.pending == .Some("needle") && !finder.busy() && finder.root.len() == 0
+        finder.ask(root, "needle", true)
+        assert !app.search(mut finder, "") && !finder.busy()
+        finder.ask(root, "needle", true)
+        app.draft.replace("")
+        app.sync_menu()
+        done = false
+        for _ in 0..5 { if app.search(mut finder, root) { done = true } }
+        assert !done && app.files.pending.is_none() && app.files.answered.is_none()
+        assert finder.query.is_none() && finder.known.len() == 0 && finder.root.len() == 0
+    }
+}
+
 test "an edit from outside keeps the folds it did not touch" {
     let c = Composer.new()
     c.insert("top ")

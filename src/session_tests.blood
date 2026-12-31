@@ -33,7 +33,7 @@ test "a prompt written while Harness starts is sent once it is ready" {
 }
 
 test "another Harness than the tested one is mentioned, and still used" {
-    for (version, told) in [("0.2.0-rc.1", true), ("0.4.0-rc.2", false), ("", false)] {
+    for (version, told) in [("0.2.0-rc.1", true), ("$HARNESS", false), ("", false)] {
         let app = App.new("~")
         let s = Session.new("s", "", Folders { cwd: "/w", home: "/h" })
         app.phase = .Starting
@@ -44,11 +44,13 @@ test "another Harness than the tested one is mentioned, and still used" {
 }
 
 test "a Harness that lacks what is needed is named while it is waited for" {
-    let app = App.new("~")
-    let s = Session.new("s", "", Folders { cwd: "/w", home: "/h" })
-    app.phase = .Starting
-    hear(mut s, mut app, "{\"method\":\"live/waiting\",\"params\":{\"harness\":\"0.2.0-rc.1\"}}")
-    assert last(app).kind == .Error && last(app).text.contains("0.2.0-rc.1") && app.phase == .Starting
+    for (harness, named) in [("0.2.0-rc.1", "Harness 0.2.0-rc.1"), ("", "This Harness")] {
+        let app = App.new("~")
+        let s = Session.new("s", "", Folders { cwd: "/w", home: "/h" })
+        app.phase = .Starting
+        hear(mut s, mut app, "{\"method\":\"live/waiting\",\"params\":{\"harness\":\"$harness\"}}")
+        assert last(app).kind == .Error && last(app).text.contains(named) && app.phase == .Starting
+    }
 }
 
 /// The event for a message of the user's.

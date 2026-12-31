@@ -2,7 +2,9 @@
 // Runs the plugin with a Harness that is only made up here. `node --test tests/test_plugin.mjs`
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { apply } from '../src/plugin.mjs'
 
@@ -33,6 +35,7 @@ const start = ({ inherited, providers = inherited ? undefined : {}, keys = {}, s
   const world = { section, keys, sent: [], failing: false, outside: {}, unreadable: false }
   const hidden = value => JSON.parse(JSON.stringify(value, (key, one) => key === 'token' ? '[redacted]' : one))
   const all = {
+    sdkSessionActivation: {},
     settings: {
       describe: ({ redactSecrets } = {}) => [{ ...section, ...Object.fromEntries(['value', 'user', 'base'].map(one => [one, (redactSecrets ? hidden : structuredClone)(section[one])])) }],
       mutate: async (ns, ops, revision) => {
@@ -68,7 +71,11 @@ const start = ({ inherited, providers = inherited ? undefined : {}, keys = {}, s
     ...services,
   }
   process.dshBloodLink = socket
-  apply({ agents, get: name => all[name], on: (name, does) => events.on(name, does), effect() {}, inject(names, does) { if (names.includes('agents')) does(this) } }, '/nonexistent/dsh-blood-test')
+  apply({
+    agents, get: name => all[name], on: (name, does) => events.on(name, does),
+    effect(execute) { return execute() },
+    inject(names, does) { if (names.every(one => one === 'agents' || one in all)) does(this) },
+  }, '/nonexistent/dsh-blood-test')
   const tell = (method, params) => socket.emit('data', Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', method: `live/${method}`, params: { sessionId: 's', ...params } })}\n`))
   // The next message of this kind.
   const next = async (method, fits = () => true) => {
@@ -546,10 +553,40 @@ test('a Harness that never offers its services is reported', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const said = []
   process.dshBloodLink = { write: line => said.push(JSON.parse(line)) }
-  apply({ effect() {}, inject() {} }, '/nonexistent/dsh-blood-test')
+  apply({ effect(execute) { execute() }, inject() {} }, '/nonexistent/dsh-blood-test')
   t.mock.timers.tick(5000)
   assert.deepEqual(said.map(({ method }) => method), ['live/waiting'])
 })
+
+// Runs `does` as if by a Harness of version 9.8.7-test.
+const asHarness = does => {
+  const folder = mkdtempSync(join(tmpdir(), 'dsh-blood-version-'))
+  const pkg = join(folder, 'node_modules/@deepseek-ai/dsh-sdk-jsonrpc-server')
+  mkdirSync(pkg, { recursive: true })
+  writeFileSync(join(folder, 'entry.js'), '')
+  writeFileSync(join(pkg, 'package.json'), '{"version":"9.8.7-test"}')
+  const before = process.argv[1]
+  try { process.argv[1] = join(folder, 'entry.js'); does() } finally {
+    process.argv[1] = before
+    rmSync(folder, { recursive: true, force: true })
+  }
+}
+
+test('the warning waits for the link, and names the Harness version', t => asHarness(() => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  delete process.dshBloodLink
+  apply({ effect(execute) { execute() }, inject() {} }, '/nonexistent/dsh-blood-test')
+  t.mock.timers.tick(5000)
+  const said = []
+  process.dshBloodLink = { write: line => said.push(JSON.parse(line)) }
+  t.mock.timers.tick(5000)
+  assert.deepEqual(said.map(({ method, params }) => [method, params.harness]), [['live/waiting', '9.8.7-test']])
+}))
+
+test('live/ready names the Harness version', () => asHarness(() => {
+  const { socket } = start()
+  assert.equal(socket.said.find(({ method }) => method === 'live/ready').params.harness, '9.8.7-test')
+}))
 
 test('the tested Harness is the one CI installs and the guide names', () => {
   const [, tested] = /const HARNESS: str = "([^"]+)"/.exec(readFileSync(new URL('../src/session.blood', import.meta.url), 'utf8'))

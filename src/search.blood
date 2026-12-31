@@ -1,5 +1,6 @@
 /// Finds the files and folders of a project for `@`. It reads folders in small slices between frames, so
-/// even a large project never holds up the keyboard. The rules and the order are those of Harness's own search.
+/// even a large project never holds up the keyboard. The rules and the order are those of Harness's own search,
+/// except that inside a folder only the name counts.
 namespace dshblood
 
 /// Folders that are never read: other people's code and what builds leave.
@@ -45,11 +46,12 @@ pub fn Finder.rest(mut f: Finder) { if f.query.is_none() && f.root.len() > 0 { f
 /// Goes on reading for a moment. The answer comes once all is read.
 pub fn Finder.step(mut f: Finder) -> Option<FoundFiles> needs { std.sys.Fs } {
     let .Some(query) = f.query.clone() else { return .None }
-    let slash = last_slash(query)
-    if query.len() == 0 || slash.is_some() {
+    let search = query.replace("\\", "/")
+    let slash = last_slash(search)
+    if search.len() == 0 || slash.is_some() {
         f.query = .None
         let start = if slash is .Some(i) { i + 1 } else { 0 }
-        return .Some(FoundFiles { query: query.clone(), files: f.inside(query[0..start], query[start..query.len()]), problem: "" })
+        return .Some(FoundFiles { query: query.clone(), files: f.inside(search[0..start], search[start..search.len()]), problem: "" })
     }
     let until = std.perf.now_ns() + SLICE_NS
     while f.at < f.folders.len() && f.known.len() < MOST_PATHS {
@@ -78,9 +80,9 @@ pub fn Finder.step(mut f: Finder) -> Option<FoundFiles> needs { std.sys.Fs } {
         if std.perf.now_ns() >= until { return .None }
     }
     f.query = .None
-    let hidden = query.starts_with(".")
+    let hidden = search.starts_with(".")
     let best = Best { files: [] }
-    let want = query.lower()
+    let want = search.lower()
     for one in f.known {
         if !hidden && (one.path.starts_with(".") || one.path.contains("/.")) { continue }
         if score(one.low, want, one.folder) is .Some(points) { best.add(one.path, one.folder, points) }
@@ -91,11 +93,14 @@ pub fn Finder.step(mut f: Finder) -> Option<FoundFiles> needs { std.sys.Fs } {
 /// What is in `folder`, which is empty or ends with a slash, and matches `part`. Nothing outside the project,
 /// and no way through a link.
 priv fn Finder.inside(f: Finder, folder: str, part: str) -> Vec<FileMatch> needs { std.sys.Fs } {
-    if folder.starts_with("/") { return [] }
+    let top = path_names(f.root)
+    let all = path_names(if folder.starts_with("/") { folder.clone() } else { "${f.root}/$folder" })
+    if all.len() < top.len() { return [] }
+    for i in 0..top.len() { if all[i] != top[i] { return [] } }
     let path = f.root.clone()
-    for name in folder.split("/") {
-        if name.len() == 0 || name == "." { continue }
-        if name == ".." || one_of(name, SKIPPED) { return [] }
+    for i in top.len()..all.len() {
+        let name = all[i].clone()
+        if one_of(name, SKIPPED) { return [] }
         path = "$path/$name"
         let there: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
         if !(there is .Ok(s) && s.kind is .Dir) { return [] }
@@ -106,9 +111,24 @@ priv fn Finder.inside(f: Finder, folder: str, part: str) -> Vec<FileMatch> needs
         let is_folder = one.kind is .Dir
         if (!is_folder && !(one.kind is .File)) || (is_folder && one_of(one.name, SKIPPED)) { continue }
         if one.name.starts_with(".") && !part.starts_with(".") { continue }
+        // Harness scores the folder too, so there `src/s` offers all of `src`.
         if score(one.name.lower(), want, is_folder) is .Some(points) { best.add("$folder${one.name}", is_folder, points) }
     }
     best.matches()
+}
+
+/// The names of a path after `.` and `..` are resolved.
+priv fn path_names(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in path.split("/") {
+        if name.len() == 0 || name == "." { continue }
+        if name == ".." {
+            if out.len() > 0 { out.truncate(out.len() - 1) }
+            continue
+        }
+        out.push(name.clone())
+    }
+    out
 }
 
 /// The best matches so far, the best first.

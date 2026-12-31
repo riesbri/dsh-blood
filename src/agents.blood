@@ -474,7 +474,7 @@ pub fn App.draw_crew(mut app: App, mut g: terminal.Grid, mut spots: Spots, y: u6
         let ink = pointer(here)
         ink.push(row.guide, terminal.Style { fg: CHROME, ..back })
         if state is .Some((sign, color)) { ink.push("$sign ", terminal.Style { fg: if color == ACCENT && !lit { MUTED } else { color }, ..back }) }
-        let quiet = if state is .Some((sign, _)) { sign == "○" || sign == "◇" } else { true }
+        let quiet = if state is .Some((sign, _)) { sign == "○" } else { true }
         let name = terminal.Style { fg: if shown { ACCENT } else if quiet { SUBDUED } else { TEXT }, ..back }
         ink.push(truncate(title, less(names + 2, ink.width())), if shown || here { bold(name) } else { name })
         ink.push(spaces(less(names + 2, ink.width())), back)
