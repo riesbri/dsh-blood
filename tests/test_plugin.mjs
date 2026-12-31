@@ -493,6 +493,24 @@ test('a subagent shows what it writes, and the first byte of a job is kept', asy
   assert.deepEqual((await next('output')).parts, [['', 'a']])
 })
 
+test('a job shows its description, its label in the details, or its kind', async () => {
+  const jobs = {
+    list: () => [
+      { id: 'described', kind: 'bash', label: 'sleep 9', description: 'Watch the build\nsecond line', status: 'running', startedAt: 1 },
+      { id: 'labelled', kind: 'bash', label: 'make test', status: 'running', startedAt: 2 },
+      { id: 'bare', kind: 'bash', status: 'running', startedAt: 3 },
+    ],
+  }
+  const { tell, next } = start({ services: { jobs } })
+  tell('work', { open: true, show: '' })
+  const { rows } = await next('board')
+  const byKey = Object.fromEntries(rows.filter(({ job }) => job).map(row => [row.key, row]))
+  assert.deepEqual([byKey.described.name, byKey.labelled.name, byKey.bare.name], ['Watch the build\nsecond line', 'make test', 'bash'])
+  assert.deepEqual(byKey.described.texts, [['Command', 'sleep 9']])
+  assert.deepEqual(byKey.labelled.texts, [])
+  assert.deepEqual(byKey.bare.texts, [])
+})
+
 test('a subagent that is opened while it writes shows each block, and stored thoughts keep their times', async () => {
   const stream = [{ type: 'reasoning-chunks', index: 0, time0: 5, dt: [1, 2], texts: ['a', 'b', 'c'] }, { type: 'text-chunks', index: 1, time0: 9, dt: [], texts: ['d'] }]
   const agent = { status: 'running', model: { current: () => ({}) }, session: { id: 'kid', seq: 1, readEvents: async () => [{ seq: 0, type: 'assistant/message', data: { message: { content: [] }, stream } }, { seq: 1, type: 'assistant/message', data: { message: { content: [] }, stream: [null, { type: 'reasoning-chunks', index: 0, time0: 5, dt: 7 }] } }] } }

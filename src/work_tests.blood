@@ -43,6 +43,16 @@ test "rows say what they are, for how long, and when" {
     for part in ["Running 1", "▌ • sleep 9", "5s", "Scheduled 1", "○ Look", "in 1m", "1 running · 1 of 8 slots", "bash job", "x stop"] { assert seen.contains(part) }
 }
 
+test "a multi-line job description stays on one row, and its command is in the details" {
+    let rows = "{\"key\":\"j\",\"kind\":\"bash job\",\"name\":\"Watch the\\nbuild\",\"doing\":\"bash\",\"state\":\"job-running\",\"section\":0,\"counted\":true,\"clock\":\"up\",\"at\":95000,\"job\":true,\"stop\":\"stop\",\"facts\":[{\"k\":\"state\",\"v\":\"running\"}],\"texts\":[[\"Command\",\"sleep 9 && echo done\"]]}"
+    let (app, g) = boarded(120)?
+    hear_board(mut app, rows)?
+    app.draw(mut g, NOW)
+    let seen = on_screen(g)
+    assert seen.contains("Watch the build") && !seen.contains("Watch the\nbuild")
+    assert seen.contains("Command") && seen.contains("sleep 9 && echo done")
+}
+
 test "the output of the selected job is read, and only that" {
     let (app, _) = boarded(120)?
     assert tap(mut app, terminal.KEY_DOWN, NOW) == "work,\"open\":true,\"show\":\"\""
