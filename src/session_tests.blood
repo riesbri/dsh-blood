@@ -33,7 +33,7 @@ test "a prompt written while Harness starts is sent once it is ready" {
 }
 
 test "another Harness than the tested one is mentioned, and still used" {
-    for (version, told) in [("0.2.0-rc.1", true), ("0.3.0-rc.5", false), ("", false)] {
+    for (version, told) in [("0.2.0-rc.1", true), ("0.4.0-rc.2", false), ("", false)] {
         let app = App.new("~")
         let s = Session.new("s", "", Folders { cwd: "/w", home: "/h" })
         app.phase = .Starting
@@ -1296,34 +1296,6 @@ test "/enter chooses between steering and queueing" {
     assert !app.steers
     let _ = s.submit(mut app, "/enter steer")
     assert app.steers
-}
-
-priv fn files_answer(id: u64, path: str) -> str { "{\"method\":\"live/files\",\"params\":{\"id\":\"$id\",\"files\":[{\"path\":\"$path\"}]}}" }
-
-test "only the answer to the last question about files counts" {
-    let app = App.new("~")
-    let s = ready(mut app)
-    app.draft.insert("@a")
-    assert app.want_files().is_some()
-    s.files(app, "a")
-    let first = s.finding
-    // Another session began meanwhile, and asked the same.
-    app.files = Files.new()
-    s.finding = 0
-    hear(mut s, mut app, files_answer(first, "abc"))
-    assert app.files.answered.is_none() && app.files.found.len() == 0
-    assert app.want_files().is_some()
-    s.files(app, "a")
-    hear(mut s, mut app, files_answer(first, "abc"))
-    assert app.files.pending.is_some() && app.files.found.len() == 0
-    hear(mut s, mut app, files_answer(s.finding, "abd"))
-    assert app.files.pending.is_none() && app.files.found[0].path == "abd"
-    // One that cannot be read does not end the search for good.
-    app.draft.insert("b")
-    assert app.want_files().is_some()
-    s.files(app, "ab")
-    hear(mut s, mut app, "{\"method\":\"live/files\",\"params\":{\"id\":\"${s.finding}\",\"files\":[{\"path\":7}]}}")
-    assert app.files.pending.is_none() && app.files.warned
 }
 
 test "a list of models takes only the answer to its own question" {

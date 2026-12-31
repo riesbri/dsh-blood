@@ -1,4 +1,4 @@
-/// `@` completion: files and folders that Harness finds for the word at the cursor.
+/// `@` completion: files and folders of the project for the word at the cursor.
 namespace dshblood
 
 /// An `@path` or `@"path with spaces` that ends at the cursor, as Harness reads it.
@@ -119,16 +119,36 @@ pub fn App.sync_files(mut app: App) {
     if rows.len() > 0 { app.list.open(.Files, move rows, "") } else if app.list.kind == .Files { app.list.close() }
 }
 
-/// What to ask Harness for, if the list needs it. One question at a time.
+/// What to search for, if the list needs it. One question at a time.
 pub fn App.want_files(mut app: App) -> Option<str> {
-    if app.phase != .Ready || app.files.pending.is_some() || app.files.dismissed.is_some() || app.recalled() { return .None }
+    if app.files.pending.is_some() || app.files.dismissed.is_some() || app.recalled() { return .None }
     let .Some(m) = app.file_word() else { return .None }
     if app.files.answered is .Some(q) && q == m.query { return .None }
     app.files.pending = .Some(m.query.clone())
     .Some(m.query.clone())
 }
 
-/// Harness's answer, or why there is none.
+/// Goes on with the search that the page in front waits for. Returns whether an answer came.
+pub fn App.search(mut app: App, mut finder: Finder, folder: str) -> bool needs { std.sys.Fs } {
+    app.face()
+    let done = false
+    if app.files.pending.clone() is .Some(query) {
+        if !(finder.query is .Some(q) && q == query) { finder.ask(folder, query, app.files.answered.is_none()) }
+        if finder.step() is .Some(found) {
+            app.found_files(found.files, found.problem)
+            if app.want_files() is .Some(next) { finder.ask(folder, next, false) }
+            done = true
+        }
+    } else {
+        // Nobody waits for it any more.
+        finder.query = .None
+        if app.files.answered.is_none() { finder.rest() }
+    }
+    app.turn_page(false)
+    done
+}
+
+/// The answer, or why there is none.
 pub fn App.found_files(mut app: App, move found: Vec<FileMatch>, problem: str) {
     app.files.answered = std.mem.take(mut app.files.pending)
     app.files.found = move found

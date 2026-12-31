@@ -42,13 +42,13 @@ http.createServer((req, res) => {
       for (const [index, who] of ['scout', 'critic'].entries()) ev({ tool_calls: [{ index, id: `spawn_${index}`, type: 'function', function: { name: 'subagent', arguments: JSON.stringify({ description: who, prompt: `ROLE:${who} Look at the plan.` }) } }] })
       ev({}, 'tool_calls')
     }
-    // PLAN: a background job, a schedule and a background workflow.
+    // PLAN: a background job, a schedule and a subagent.
     else if (plan >= 0 && !messages.slice(plan).some(m => m.role === 'tool')) {
       const start = new Date(Date.now() + 3600e3).toISOString().replace(/[-:]|\.\d+/g, '')
       const calls = [
         ['bash', { description: 'Watch the build', command: 'echo started; printf "\\033[31moops\\033[0m\\n" >&2; sleep 60', run_in_background: true }],
         ['schedule_create', { title: 'Watch both PRs', prompt: 'Check the two pull requests.', target: 'this_session', rrule: `DTSTART:${start}\nRRULE:FREQ=MINUTELY;INTERVAL=5;COUNT=24` }],
-        ['workflow', { script: "phase('Look'); await agent('ROLE:scout Look.', { label: 'looker' }); return 'ok'", meta: { name: 'audit', description: 'Audits it' }, run_in_background: true }],
+        ['subagent', { description: 'looker', prompt: 'ROLE:scout Look.' }],
       ]
       for (const [index, [name, args]] of calls.entries()) ev({ tool_calls: [{ index, id: `plan_${index}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }] })
       ev({}, 'tool_calls')

@@ -11,7 +11,7 @@ priv fn hit(mut app: App, code: u32) -> str {
     let acts: Vec<Act> = []
     app.key(code, 0, SECOND_NS, mut acts)
     let out = ""
-    for act in acts { match act { .Shell(command) => out.push("run $command"), .Send(text) => out.push("send $text"), .Files(query) => out.push("files $query"), .Stop => out.push("stop"), _ => () } }
+    for act in acts { match act { .Shell(command) => out.push("run $command"), .Send(text) => out.push("send $text"), .Stop => out.push("stop"), _ => () } }
     out
 }
 
@@ -99,11 +99,11 @@ test "tab completes from history, or a path" {
     let _ = hit(mut app, terminal.KEY_TAB)
     assert app.draft.text == "!git status"
     app.draft.replace("!cat my\\ f")
-    assert hit(mut app, terminal.KEY_TAB) == "files my f"
+    assert hit(mut app, terminal.KEY_TAB) == "" && app.files.pending == .Some("my f")
     app.found_files([FileMatch { path: "my file (1).txt", folder: false }], "")
     assert app.draft.text == "!cat my\\ file\\ \\(1\\).txt "
     app.draft.replace("!ls s")
-    assert hit(mut app, terminal.KEY_TAB) == "files s"
+    assert hit(mut app, terminal.KEY_TAB) == "" && app.files.pending == .Some("s")
     app.found_files([FileMatch { path: "src", folder: true }, FileMatch { path: "sub", folder: true }], "")
     assert app.list.kind == .Files && app.draft.text == "!ls s"
     let _ = hit(mut app, terminal.KEY_ENTER)

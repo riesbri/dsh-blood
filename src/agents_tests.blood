@@ -120,9 +120,7 @@ test "an answer for the page in front does not turn what follows to it" {
     let kid = app.log.items.len()
     for line in [
         "{\"method\":\"live/skills\",\"params\":{\"skills\":[]}}",
-        "{\"method\":\"live/files\",\"params\":{\"files\":[]}}",
         "{\"method\":\"live/attached\",\"params\":{\"n\":9}}",
-        "{\"method\":\"live/files\",\"params\":{\"files\":7}}",
         "{\"method\":\"live/text\",\"params\":{\"sessionId\":\"s\",\"text\":\"main\"}}",
     ] { hear(mut s, mut app, line); assert !app.viewing() }
     assert last(app).text == "main"

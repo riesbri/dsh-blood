@@ -50,7 +50,7 @@ priv const WHEEL_MOST: u64 = 3
 priv const OWN: [(str, str, str); 4] = [
     ("mouse", "Mouse", "On: click, hover, drag to copy and scroll. Scroll only: just the wheel. Off: the terminal keeps the mouse for its own selection; its wheel may then act as ↑↓."),
     ("scroll_rows", "Scroll speed", "Transcript and composer rows per wheel report. Most terminals already send several reports per notch."),
-    ("subagent_list", "Subagent list", "List running subagents and workflows below the prompt. /work shows them either way."),
+    ("subagent_list", "Subagent list", "List running subagents below the prompt. /work shows them either way."),
     ("whale", "Welcome whale", "Show the whale once on an empty launch or /new, never on resume."),
 ]
 

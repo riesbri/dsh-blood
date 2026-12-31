@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  HARNESS: 0.3.0-rc.5 # the version in DeepSeek Harness Desktop
+  HARNESS: 0.4.0-rc.2 # the version in DeepSeek Harness Desktop
 
 jobs:
   test:

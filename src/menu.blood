@@ -24,7 +24,7 @@ priv const MENU: [(str, str); 41] = [
     ("/find", "Find text in the recent transcript (/find [query])"),
     ("/older", "Browse saved transcript pages; the live session stays"),
     ("/turns", "Inspect turn previews, changed files and diffs"),
-    ("/work", "Inspect subagents, workflows, jobs and schedules"),
+    ("/work", "Inspect subagents, jobs and schedules"),
     ("/goal", "Harness · work toward a goal: /goal <objective>"),
     ("/skills", "Browse skills you can invoke with /name"),
     ("/queue", "Send a prompt after the running turn: /queue <text>"),

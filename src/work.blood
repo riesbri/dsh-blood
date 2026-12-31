@@ -8,7 +8,7 @@ priv enum Clock { Still, Up, Ago, In, Took, Count }
 
 priv struct Fact { key: str, text: str, clock: Clock, at: u64 }
 
-/// A job, a subagent, a workflow or a schedule.
+/// A job, a subagent or a schedule.
 priv struct WorkRow {
     key: str
     kind: str
@@ -25,13 +25,10 @@ priv struct WorkRow {
     facts: Vec<Fact>
     /// Headings and what is under them.
     texts: Vec<(str, str)>
-    /// The step, the state and the name of a workflow's agents.
-    agents: Vec<(str, str, str)>
     note: str
     /// The subagent whose conversation Enter opens.
     open: str
-    /// What Enter does to a workflow's agents, and what `p` does to a schedule.
-    fold: str
+    /// What `p` does to a schedule.
     change: str
     /// What `x` does, or why it cannot.
     stop: str
@@ -126,17 +123,12 @@ priv fn WorkRow.read(one: std.json.Cursor, then: u64, now: u64) -> WorkRow fails
             facts.push(Fact { key: f.str_or("k", "")?, text: flat(f.str_or("v", "")?), clock: how, at: when })
         }
     }
-    let agents: Vec<(str, str, str)> = []
-    if one.get_field("agents")? is .Some(found) {
-        let all = found
-        while all.next_elem()? is .Some(a) { agents.push((a.str_or("step", "")?, a.str_or("state", "")?, flat(a.str_or("name", "")?))) }
-    }
     let revision = if one.opt_str("revision")? is .Some(said) { quoted(said) } else { "null" }
     WorkRow {
         key: one.str_or("key", "")?, kind: one.str_or("kind", "")?, name: flat(one.str_or("name", "")?), doing: flat(one.str_or("doing", "")?),
         state: one.str_or("state", "")?, section: std.num.min<u64>(one.u64_or("section", 0)?, 2), depth: std.num.min<u64>(one.u64_or("depth", 0)?, 4),
         counted: one.bool_or("counted", false)?, clock, at, word: one.str_or("word", "")?, facts: move facts, texts: pairs(one, "texts")?,
-        agents: move agents, note: one.str_or("note", "")?, open: one.str_or("open", "")?, fold: one.str_or("fold", "")?,
+        note: one.str_or("note", "")?, open: one.str_or("open", "")?,
         change: one.str_or("change", "")?, stop: one.str_or("stop", "")?, why: one.str_or("why", "")?, revision,
         job: one.bool_or("job", false)?, tokens: sane(one.u64_or("tokens", 0)?),
     }
@@ -281,7 +273,7 @@ pub fn App.board_key(mut app: App, code: u32, mods: u8, now: u64, mut acts: Vec<
     else if key == 'p' { app.change_work() }
 }
 
-/// Enter: a subagent's conversation, a workflow's agents, or the details if they are not on screen.
+/// Enter: a subagent's conversation, or the details if they are not on screen.
 priv fn App.open_work(mut app: App, mut acts: Vec<Act>) {
     let .Some(i) = app.board.index() else { return }
     if app.board.swapped() { return }
@@ -291,9 +283,6 @@ priv fn App.open_work(mut app: App, mut acts: Vec<Act>) {
         if app.viewed() == id { return }
         app.open_kid(id, name)
         acts.push(.Watch(id))
-    } else if app.board.rows[i].fold.len() > 0 {
-        let key = quoted(app.board.at)
-        app.ask_for("fold", ",\"key\":$key")
     } else if app.board.rows[i].kind.ends_with("agent") {
         app.board.tell("It runs outside Harness, without a conversation.", ACCENT)
     } else { app.board.reading = !app.board.wide }
@@ -353,11 +342,11 @@ pub fn Board.tick(b: Board, now: u64) -> u64 {
     if b.notice is .Some(t) { if t.until > now { earlier(due, t.until) } else { due } } else { due }
 }
 
-priv fn work_sign(state: str, flow: bool) -> (str, terminal.Color) {
+priv fn work_sign(state: str) -> (str, terminal.Color) {
     match state {
-        "busy" => (if flow { "◆" } else { "●" }, ACCENT),
-        "resting" => (if flow { "◆" } else { "●" }, MUTED),
-        "waiting" => (if flow { "◇" } else { "○" }, MUTED),
+        "busy" => ("●", ACCENT),
+        "resting" => ("●", MUTED),
+        "waiting" => ("○", MUTED),
         "unknown" => ("○", MUTED),
         "done" | "job-completed" => ("✓", GOOD),
         "stopped" | "job-stopped" => ("⊘", WARN),
@@ -377,7 +366,7 @@ priv fn Board.totals(b: Board) -> str {
     let used: u64 = 0
     for r in b.rows {
         if r.section == 0 && r.counted { running += 1 }
-        if work_sign(r.state, false).0 == "✕" { failed += 1 }
+        if work_sign(r.state).0 == "✕" { failed += 1 }
         used += r.tokens
     }
     let out: Vec<str> = []
@@ -392,7 +381,7 @@ priv fn Board.totals(b: Board) -> str {
 priv fn WorkRow.line(r: WorkRow, here: bool, width: u64, names: u64, now: u64) -> Ink {
     let back = if here { on(plain(), BAND) } else { plain() }
     let quiet = terminal.Style { fg: if here { SUBDUED } else { MUTED }, ..back }
-    let (sign, color) = work_sign(r.state, r.fold.len() > 0)
+    let (sign, color) = work_sign(r.state)
     let ink = pointer(here)
     ink.push(spaces(r.depth * 2), back)
     ink.push("$sign ", terminal.Style { fg: color, ..back })
@@ -467,15 +456,6 @@ priv fn Board.details(b: Board, r: WorkRow, width: u64, now: u64) -> Block {
         section_head(mut out, heading)
         for line in text.trim().split("\n") { let _ = wrap(mut out, Ink.of(line, fg(SUBDUED)), width, none, none) }
     }
-    let step = ""
-    for i in 0..r.agents.len() {
-        let (part, state, name) = r.agents[i]
-        if i == 0 || part != step { section_head(mut out, part); step = part.clone() }
-        let (sign, color) = work_sign(state, false)
-        out.put("$sign ", fg(color))
-        out.put(truncate(name, less(width, 2)), fg(SUBDUED))
-        out.end_row()
-    }
     if r.job && b.heard { b.printed(mut out, r.section > 0, width) }
     out
 }
@@ -524,7 +504,7 @@ priv fn Board.draw_message(b: Board, mut g: terminal.Grid, mut spots: Spots, now
     let out = Block.new()
     let none = Ink.new()
     if b.notice is .Some(t) { let _ = wrap(mut out, Ink.of(t.text, fg(t.color)), w - 6, none, none) }
-    let said = if b.known { "No subagents, workflows, jobs or schedules yet." } else { "${spinner(b.since, now)}  Reading Harness work…" }
+    let said = if b.known { "No subagents, jobs or schedules yet." } else { "${spinner(b.since, now)}  Reading Harness work…" }
     let _ = wrap(mut out, Ink.of(said, fg(MUTED)), w - 6, none, none)
     let h = std.num.min<u64>(out.height() + 2, g.rows)
     let (x, y) = ((g.cols - w) / 2, (g.rows - h) / 3)
@@ -579,9 +559,7 @@ priv fn Board.draw_rows(mut b: Board, mut g: terminal.Grid, mut spots: Spots, no
 /// The keys that do something now.
 priv fn Board.keys(b: Board, r: WorkRow, now: u64) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = [("↑↓", if b.reading { " scroll" } else { " select" })]
-    if r.fold == "open" { out.push(("enter", " all agents")) }
-    else if r.fold.len() > 0 { out.push(("enter", " fold")) }
-    else if r.open.len() > 0 { out.push(("enter", " open")) }
+    if r.open.len() > 0 { out.push(("enter", " open")) }
     if !b.wide && !b.reading { out.push(("i", " details")) }
     if r.why.len() == 0 {
         if r.change.len() > 0 { out.push(("p", " ${r.change}")) }

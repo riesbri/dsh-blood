@@ -465,18 +465,14 @@ test('only what belongs to the session is stopped, and /work is read only while 
   assert.equal(socket.said.some(one => one.method === 'live/board'), false)
 })
 
-test('an agent that outlives its workflow still runs, and the first byte of a job is kept', async () => {
+test('a subagent shows what it writes, and the first byte of a job is kept', async () => {
   let text = ''
   const jobs = {
-    list: () => [{ id: 'j', kind: 'bash', label: 'x', status: 'running', startedAt: 1 }],
+    list: () => [{ id: 'j', kind: 'bash', label: 'x', status: 'running', startedAt: 1 }, { id: 'waited-for', kind: 'bash', label: 'y', status: 'running', startedAt: 1, attached: true }],
     readAt: (id, from) => ({ chunks: from < text.length ? [{ text: text.slice(from) }] : [], next: text.length }),
   }
   const { events, tell, next } = start({ services: { jobs, subagents: { listDescendants: async () => [], capacityOf: () => ({ running: 1, limit: 8 }) } } })
-  const main = { id: 's' }
-  events.emit('session/event', main, { type: 'tool-workflow/run-start', data: { runId: 'f', name: 'audit' } })
   events.emit('subagent/start', { runId: 'r', id: 'kid', parentSessionId: 's', local: true })
-  events.emit('session/event', main, { type: 'tool-workflow/agent-start', data: { runId: 'f', childId: 'kid', label: 'looker' } })
-  events.emit('session/event', main, { type: 'tool-workflow/run-end', data: { runId: 'f', stopReason: 'cancelled' } })
   // It is writing: a thought, and two blocks of text.
   for (const [type, index, text] of [['text', 0, 'Soon'], ['reasoning', 1, 'Hm'], ['text', 2, 'Do'], ['text', 2, 'ne']]) {
     events.emit('agent/assistant-stream', { agent: { session: { id: 'kid' } }, frame: { type: 'chunk', chunk: { type: `${type}-delta`, index, text } } })
@@ -484,7 +480,7 @@ test('an agent that outlives its workflow still runs, and the first byte of a jo
   tell('work', { open: true, show: 'j' })
   const { rows } = await next('board')
   assert.deepEqual(rows.find(({ key }) => key === 'kid').texts.at(-1), ['Latest', 'Soon\nDone'])
-  assert.deepEqual(rows.map(({ key, section }) => [key, section]).sort(), [['f', 1], ['j', 0], ['kid', 0]])
+  assert.deepEqual(rows.map(({ key, section }) => [key, section]).sort(), [['j', 0], ['kid', 0]])
   assert.deepEqual((await next('output')).parts, [])
   text = 'a'
   assert.deepEqual((await next('output')).parts, [['', 'a']])
