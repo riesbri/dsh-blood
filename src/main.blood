@@ -200,7 +200,7 @@ priv fn recorded(o: Options, mut app: App, mut ui: Ui, mut host: terminal.Host, 
             match act {
                 .Quit => return "",
                 .Send(text) => app.log.user(text),
-                .Nothing | .Shell(_) | .Open(_) | .Stop | .Recall | .Edit | .Suspend | .Files(_) | .Watch(_) | .Halt(_) | .Answer { .. } => (),
+                .Nothing | .Shell(_) | .Open(_) | .Stop | .Recall | .Edit | .Suspend | .Watch(_) | .Halt(_) | .Answer { .. } => (),
                 .Copy(text) => copy_out(mut app, mut host, ui.screen.caps.mux, text),
                 .Browse(url) => open_link(mut app, mut host, ui.screen.caps.mux, url),
             }
@@ -335,6 +335,7 @@ priv fn live(mut o: Options, cwd: str, mut app: App, mut ui: Ui, mut host: termi
     }
     let held = app.pointer != .Off
     let catalog = CatalogJob.none()
+    let finder = Finder.new()
     while going {
         if catalog.done() is .Some(report) {
             if report.ok { app.log.note(report.text) } else { app.log.error("Catalog: ${report.text}") }
@@ -359,13 +360,14 @@ priv fn live(mut o: Options, cwd: str, mut app: App, mut ui: Ui, mut host: termi
             // What arrived may ask for more, and nothing else would wake the loop to send it.
             session.post(mut app)
         }
+        if app.search(mut finder, session.folder) { ui.changed = true }
         // One of dshrs's that Harness refused would stop the next start.
         if guessed && !session.optional { guessed = false; o.model = "" }
         if herdr.behind(session) { herdr.follow(session.id, resume_argv(o.launch, o.model, session.id)) }
         let now = std.perf.now_ns()
         herdr.tell(app, mut host, now)
         let due = if app.phase == .Lost { 0 }
-            else if session.out.len() > 0 { now }
+            else if session.out.len() > 0 || finder.busy() { now }
             else if link.sending() { now + SENDING_NS }
             else if app.phase == .Starting { now + STARTING_NS }
             else { 0 }
@@ -378,7 +380,6 @@ priv fn live(mut o: Options, cwd: str, mut app: App, mut ui: Ui, mut host: termi
                 .Open(id) => session.open(mut app, id),
                 .Stop => session.stop(mut app),
                 .Recall => session.recall(app, .Edit),
-                .Files(query) => session.files(app, query),
                 .Watch(kid) => session.watch(app, kid),
                 .Halt(kid) => session.halt(app, kid),
                 .Suspend => { away(mut app, mut host); herdr.again(); ui = Ui.new(host) },

@@ -2,6 +2,9 @@
 // Runs the plugin with a Harness that is only made up here. `node --test tests/test_plugin.mjs`
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { apply } from '../src/plugin.mjs'
 
@@ -32,6 +35,7 @@ const start = ({ inherited, providers = inherited ? undefined : {}, keys = {}, s
   const world = { section, keys, sent: [], failing: false, outside: {}, unreadable: false }
   const hidden = value => JSON.parse(JSON.stringify(value, (key, one) => key === 'token' ? '[redacted]' : one))
   const all = {
+    sdkSessionActivation: {},
     settings: {
       describe: ({ redactSecrets } = {}) => [{ ...section, ...Object.fromEntries(['value', 'user', 'base'].map(one => [one, (redactSecrets ? hidden : structuredClone)(section[one])])) }],
       mutate: async (ns, ops, revision) => {
@@ -67,7 +71,11 @@ const start = ({ inherited, providers = inherited ? undefined : {}, keys = {}, s
     ...services,
   }
   process.dshBloodLink = socket
-  apply({ agents, get: name => all[name], on: (name, does) => events.on(name, does), effect() {} }, '/nonexistent/dsh-blood-test')
+  apply({
+    agents, get: name => all[name], on: (name, does) => events.on(name, does),
+    effect(execute) { return execute() },
+    inject(names, does) { if (names.every(one => one === 'agents' || one in all)) does(this) },
+  }, '/nonexistent/dsh-blood-test')
   const tell = (method, params) => socket.emit('data', Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', method: `live/${method}`, params: { sessionId: 's', ...params } })}\n`))
   // The next message of this kind.
   const next = async (method, fits = () => true) => {
@@ -464,18 +472,14 @@ test('only what belongs to the session is stopped, and /work is read only while 
   assert.equal(socket.said.some(one => one.method === 'live/board'), false)
 })
 
-test('an agent that outlives its workflow still runs, and the first byte of a job is kept', async () => {
+test('a subagent shows what it writes, and the first byte of a job is kept', async () => {
   let text = ''
   const jobs = {
-    list: () => [{ id: 'j', kind: 'bash', label: 'x', status: 'running', startedAt: 1 }],
+    list: () => [{ id: 'j', kind: 'bash', label: 'x', status: 'running', startedAt: 1 }, { id: 'waited-for', kind: 'bash', label: 'y', status: 'running', startedAt: 1, attached: true }],
     readAt: (id, from) => ({ chunks: from < text.length ? [{ text: text.slice(from) }] : [], next: text.length }),
   }
   const { events, tell, next } = start({ services: { jobs, subagents: { listDescendants: async () => [], capacityOf: () => ({ running: 1, limit: 8 }) } } })
-  const main = { id: 's' }
-  events.emit('session/event', main, { type: 'tool-workflow/run-start', data: { runId: 'f', name: 'audit' } })
   events.emit('subagent/start', { runId: 'r', id: 'kid', parentSessionId: 's', local: true })
-  events.emit('session/event', main, { type: 'tool-workflow/agent-start', data: { runId: 'f', childId: 'kid', label: 'looker' } })
-  events.emit('session/event', main, { type: 'tool-workflow/run-end', data: { runId: 'f', stopReason: 'cancelled' } })
   // It is writing: a thought, and two blocks of text.
   for (const [type, index, text] of [['text', 0, 'Soon'], ['reasoning', 1, 'Hm'], ['text', 2, 'Do'], ['text', 2, 'ne']]) {
     events.emit('agent/assistant-stream', { agent: { session: { id: 'kid' } }, frame: { type: 'chunk', chunk: { type: `${type}-delta`, index, text } } })
@@ -483,7 +487,7 @@ test('an agent that outlives its workflow still runs, and the first byte of a jo
   tell('work', { open: true, show: 'j' })
   const { rows } = await next('board')
   assert.deepEqual(rows.find(({ key }) => key === 'kid').texts.at(-1), ['Latest', 'Soon\nDone'])
-  assert.deepEqual(rows.map(({ key, section }) => [key, section]).sort(), [['f', 1], ['j', 0], ['kid', 0]])
+  assert.deepEqual(rows.map(({ key, section }) => [key, section]).sort(), [['j', 0], ['kid', 0]])
   assert.deepEqual((await next('output')).parts, [])
   text = 'a'
   assert.deepEqual((await next('output')).parts, [['', 'a']])
@@ -507,6 +511,87 @@ test('a subagent that is opened while it writes shows each block, and stored tho
   await settle()
   assert.deepEqual(socket.said.filter(({ method }) => ['live/thought', 'live/text'].includes(method)).map(({ method, params }) => [method, params.block, params.text]),
     [['live/thought', 0, 'Hm'], ['live/text', 1, 'One'], ['live/thought', 2, 'So'], ['live/text', 3, 'Two']])
+})
+
+test('what a subagent does while its log is read is shown once, in order', async () => {
+  const say = seq => ({ seq, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: `${seq}` }] } })
+  const log = [say(0), say(1)]
+  let reads = 0
+  const session = {
+    id: 'kid', get seq() { return log.length },
+    readEvents: async (from, to) => {
+      const found = log.slice(from, to)
+      // Two more reads find that it went on.
+      if (reads++ < 2) { await flush(); log.push(say(log.length)) }
+      return found
+    },
+  }
+  const { tell, next, socket } = start({ agents: new Map([['kid', { status: 'running', model: { current: () => ({}) }, session }]]) })
+  tell('watch', { child: 'kid', id: '1' })
+  await next('watched')
+  assert.deepEqual(socket.said.filter(({ method }) => method === 'live/past').map(({ params }) => params.event.data.content[0].text), ['0', '1', '2', '3'])
+})
+
+test('a turn is shown with the last changes announced for it', async () => {
+  const changes = (seq, turn) => ({ seq, type: 'workspace/changes', data: { turn } })
+  const log = [{ seq: 0, type: 'turn/start', data: {} }, changes(1, 1), changes(2, 1), { seq: 3, type: 'turn/start', data: {} }, changes(4, 2), changes(5, 2)]
+  const session = { seq: log.length, readEvents: async (from, to) => log.slice(from, to) }
+  const asked = []
+  const services = {
+    // The outline is as of event 4: what came after it is not in it yet.
+    sessionProjections: { getProjections: () => ({ asOfSeq: 4, values: { turnOutline: [{ turn: 1, seq: 0, prompt: 'a' }, { turn: 2, seq: 3, prompt: 'b' }] } }) },
+    workspaceChanges: { summary: (id, seq) => { asked.push(seq); return { total: seq } } },
+  }
+  const { tell, socket } = start({ agents: new Map([['s', { session }]]), services })
+  tell('review', { n: 1, see: { page: 'turns' } })
+  await settle()
+  assert.deepEqual(asked, [4, 2])
+  assert.ok(JSON.stringify(socket.said).includes('Δ 2'))
+})
+
+test('a Harness that never offers its services is reported', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const said = []
+  process.dshBloodLink = { write: line => said.push(JSON.parse(line)) }
+  apply({ effect(execute) { execute() }, inject() {} }, '/nonexistent/dsh-blood-test')
+  t.mock.timers.tick(5000)
+  assert.deepEqual(said.map(({ method }) => method), ['live/waiting'])
+})
+
+// Runs `does` as if by a Harness of version 9.8.7-test.
+const asHarness = does => {
+  const folder = mkdtempSync(join(tmpdir(), 'dsh-blood-version-'))
+  const pkg = join(folder, 'node_modules/@deepseek-ai/dsh-sdk-jsonrpc-server')
+  mkdirSync(pkg, { recursive: true })
+  writeFileSync(join(folder, 'entry.js'), '')
+  writeFileSync(join(pkg, 'package.json'), '{"version":"9.8.7-test"}')
+  const before = process.argv[1]
+  try { process.argv[1] = join(folder, 'entry.js'); does() } finally {
+    process.argv[1] = before
+    rmSync(folder, { recursive: true, force: true })
+  }
+}
+
+test('the warning waits for the link, and names the Harness version', t => asHarness(() => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  delete process.dshBloodLink
+  apply({ effect(execute) { execute() }, inject() {} }, '/nonexistent/dsh-blood-test')
+  t.mock.timers.tick(5000)
+  const said = []
+  process.dshBloodLink = { write: line => said.push(JSON.parse(line)) }
+  t.mock.timers.tick(5000)
+  assert.deepEqual(said.map(({ method, params }) => [method, params.harness]), [['live/waiting', '9.8.7-test']])
+}))
+
+test('live/ready names the Harness version', () => asHarness(() => {
+  const { socket } = start()
+  assert.equal(socket.said.find(({ method }) => method === 'live/ready').params.harness, '9.8.7-test')
+}))
+
+test('the tested Harness is the one CI installs and the guide names', () => {
+  const [, tested] = /const HARNESS: str = "([^"]+)"/.exec(readFileSync(new URL('../src/session.blood', import.meta.url), 'utf8'))
+  assert.ok(readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8').includes(`HARNESS: ${tested} `))
+  assert.ok(readFileSync(new URL('../docs/install.md', import.meta.url), 'utf8').includes(`@deepseek-ai/dsh@${tested}`))
 })
 
 // `/settings` with the rows of a profile, of which the tool's cannot be saved.

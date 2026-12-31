@@ -102,7 +102,7 @@ pub fn App.draw_activity(app: App, mut g: terminal.Grid, mut spots: Spots, y: u6
         shimmer(mut line, if app.phase == .Starting { "Connecting to Harness" } else { "Reopening session" }, app.since, now)
         parts.push(took)
         // A Harness too old for this client may say nothing at all.
-        if app.phase == .Starting && now > app.since + SLOW_START_NS { parts.push("no answer yet; is this Harness 0.3.0-rc.5 or newer?") }
+        if app.phase == .Starting && now > app.since + SLOW_START_NS { parts.push("no answer yet; is this Harness $HARNESS or newer?") }
         if away { parts.push(back.clone()) }
     } else if app.asking() && app.turn != .Stopping {
         line.push("Waiting for your response", bold(fg(WARN)))

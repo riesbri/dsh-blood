@@ -9,17 +9,15 @@ import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
-import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
 
 export const name = 'dsh-blood-link'
-export const inject = ['agents', 'sdkSessionActivation']
 
 const EVENTS = 5000           // looked at for a resumed session
 const ROWS = 1000             // sent of those
+const LATE_MS = 5000          // before a Harness that lacks something is reported
 const TOOL_MS = 100           // between two sizes of a call that is being written
 const FACTS_MS = 20           // for events that come together
-const FILES = 50              // offered for one `@`
 const CREW_MS = 100           // between two reports of what the subagents do
 const LINGER = 35_000         // ms one that ended is still reported
 const CREW = 300              // remembered
@@ -97,7 +95,36 @@ const shellMessage = (command, { output, exitCode, signal, stopped, truncated, s
   })
 }
 
+// All of Harness's packages carry its version. Without it nothing is said about it.
+const versionOf = () => {
+  try { return createRequire(realpathSync(process.argv[1]))('@deepseek-ai/dsh-sdk-jsonrpc-server/package.json').version } catch {}
+}
+
+// A Harness without these services would leave dshblood waiting without a word, so after a while it is told.
 export function apply(ctx, ownFolder) {
+  let late
+  const arm = () => {
+    late = setTimeout(() => {
+      const socket = process.dshBloodLink
+      // Harness opens the link only when its SDK server starts, which can be several seconds after us.
+      if (socket === undefined) { arm(); return }
+      if (socket.destroyed) return
+      const params = { harness: versionOf() }
+      socket.write(JSON.stringify({ jsonrpc: '2.0', method: 'live/waiting', params }) + '\n')
+    }, LATE_MS)
+    late.unref?.()              // the made-up timers of the tests have none
+  }
+  ctx.effect(() => {
+    arm()
+    return () => clearTimeout(late)
+  }, 'dsh-blood-link.late')
+  ctx.inject(['agents', 'sdkSessionActivation'], scope => {
+    serve(scope, ownFolder)
+    clearTimeout(late)
+  })
+}
+
+function serve(ctx, ownFolder) {
   const socket = process.dshBloodLink
   const send = (method, params) => {
     if (!socket.destroyed) socket.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n')
@@ -128,7 +155,6 @@ export function apply(ctx, ownFolder) {
   const used = new Map()        // when a session last did something, as Harness records only when it began
 
   const shells = new Map()      // the user's commands that run, by id
-  const nobody = new Map()      // by folder, what stands for the agent of a session that has not begun
 
   // A running turn would take another step for this, so it waits for the end of one.
   const record = async (agent, message) => {
@@ -327,7 +353,7 @@ export function apply(ctx, ownFolder) {
   }
   const roots = async () => (await everySession()).filter(header => header.origin !== 'subagent')
 
-  // Subagents, and the workflows that start some, by session or run id in the order they began.
+  // Subagents by session id, in the order they began.
   const kids = new Map()
   const crews = new Map()       // what was last said about each session's
   const timers = new Map()
@@ -345,11 +371,6 @@ export function apply(ctx, ownFolder) {
   // Its state, and what it does or how it ended.
   const stateOf = kid => {
     if (kid.ended !== undefined) return [kid.how, kid.how === 'failed' ? 'Failed' : kid.how === 'stopped' ? 'Stopped' : kid.said ? `Finished · ${kid.said}` : 'Finished']
-    if (kid.flow) {
-      const mine = [...kids.values()].filter(one => one.in === kid.id && one.ended === undefined)
-      const states = mine.map(one => stateOf(one)[0])
-      return [states.includes('busy') ? 'busy' : states.includes('resting') ? 'resting' : 'waiting', `${kid.phase || 'Workflow'} · ${mine.length} active`]
-    }
     if (kid.outside) return ['busy', '']
     const calls = [...kid.calls.values()]
     const doing = calls.length > 0 ? calls.every(one => one.word === calls[0].word) ? `${calls[0].word} ${calls.at(-1).title}`.trim() : 'Working' : kid.phase
@@ -360,7 +381,6 @@ export function apply(ctx, ownFolder) {
   // Why it cannot be stopped by itself.
   const fixed = (kid, root) => {
     if (kid.ended !== undefined) return 'It has already ended.'
-    if (kid.flow) return kid.job === undefined ? 'The main agent waits for this workflow: stop the main agent instead.' : ''
     if (kid.parent !== root) return 'Another subagent started this one: stop that one, or message it.'
     return kid.mode === undefined || kid.mode === 'continuable' || kid.mode === 'external' ? '' : 'This subagent cannot be stopped here.'
   }
@@ -370,11 +390,11 @@ export function apply(ctx, ownFolder) {
     const rows = []
     const add = (id, parent) => {
       for (const kid of kids.values()) {
-        if ((kid.in ?? kid.parent) !== id) continue
-        const here = kid.ended === undefined || kid.id === watched || (!kid.flow && now - kid.ended < LINGER)
+        if (kid.parent !== id) continue
+        const here = kid.ended === undefined || kid.id === watched || now - kid.ended < LINGER
         if (here) {
           const [state, doing] = stateOf(kid)
-          rows.push({ id: kid.id, run: kid.run, parent, name: kid.name, state, doing, flow: kid.flow, outside: kid.outside, why: fixed(kid, root),
+          rows.push({ id: kid.id, run: kid.run, parent, name: kid.name, state, doing, outside: kid.outside, why: fixed(kid, root),
             age: now - kid.began, took: kid.ended === undefined ? undefined : kid.ended - kid.began })
         }
         add(kid.id, here ? kid.id : parent)
@@ -405,14 +425,13 @@ export function apply(ctx, ownFolder) {
       const kid = kids.get(child)
       if (!kid) continue
       kid.mode = mode
-      if (!kid.in && (label || short)) kid.name = label || short
+      if (label || short) kid.name = label || short
     }
     changed(id)
   }
   ctx.on('subagent/start', ({ runId, id, parentSessionId, local }) => {
     const child = String(id)
-    const flow = [...kids.values()].find(one => one.flow && one.members.has(child))
-    kids.set(child, { ...kids.get(child), id: child, run: String(runId), parent: String(parentSessionId), in: flow?.id, name: kids.get(child)?.name ?? 'subagent',
+    kids.set(child, { ...kids.get(child), id: child, run: String(runId), parent: String(parentSessionId), name: kids.get(child)?.name ?? 'subagent',
       began: Date.now(), ended: undefined, outside: !local, phase: 'Waiting', calls: new Map() })
     if (kids.size > CREW) for (const [old, kid] of kids) if (kid.ended !== undefined && old !== watched) { kids.delete(old); break }
     changed(child)
@@ -429,42 +448,16 @@ export function apply(ctx, ownFolder) {
     changed(kid.id)
   })
   ctx.on('agent/status', ({ agent }) => { if (kids.has(String(agent.session.id))) changed(String(agent.session.id)) })
-  ctx.on('workflow/phase', (info, title) => {
-    const flow = kids.get(String(info?.id))
-    if (flow) { flow.phase = String(title); changed(flow.id) }
-  })
   ctx.on('session/event', (session, { type, data }) => {
     const id = String(session.id)
     if (type === 'command/done') commandsDone += 1
     if (type === 'turn/end' && id === main) readAhead()
-    if (type === 'tool-workflow/run-start') {
-      const flow = String(data.runId)
-      kids.set(flow, { id: flow, run: flow, parent: id, name: data.name || 'workflow', began: Date.now(), flow: true, members: new Set() })
-      starting = flow
-      // Its job is registered in this same step, or never.
-      queueMicrotask(() => { if (starting === flow) starting = '' })
-      return changed(id)
-    }
-    if (type === 'job/registered' || type === 'job/settled') {
-      // A background workflow is also a job, registered in the same step.
-      const flow = type === 'job/registered' && data.kind === 'workflow' ? kids.get(starting) : undefined
-      if (flow) { flow.job = String(data.jobId); starting = ''; changed(id) }
-      return setTimeout(() => tellCounts(id, false), CREW_MS)
-    }
+    // No event tells that a command went to the background, but its call ends then.
+    if (id === main && type === 'tool/result') setTimeout(() => tellCounts(id, false), CREW_MS)
+    if (type === 'job/registered' || type === 'job/settled') return setTimeout(() => tellCounts(id, false), CREW_MS)
     if (type === 'subagent/catalog') return name(id).catch(() => {})
-    if (type === 'tool-workflow/agent-start') {
-      kids.get(String(data.runId))?.members.add(String(data.childId))
-      const kid = kids.get(String(data.childId))
-      if (kid) { kid.in = String(data.runId); kid.name = data.label || kid.name; kid.step = kids.get(kid.in)?.phase }
-      return changed(id)
-    }
-    if (type === 'tool-workflow/run-end') {
-      const flow = kids.get(String(data.runId))
-      if (flow) { flow.ended = Date.now(); flow.how = { completed: 'done', cancelled: 'stopped', aborted: 'stopped' }[data.stopReason] ?? 'failed' }
-      return changed(id)
-    }
     const kid = kids.get(id)
-    if (!kid || kid.flow) return
+    if (!kid) return
     if (type === 'user/message' && !kid.task && ['user', 'agent-message'].includes(data.source?.kind)) kid.task = taskOf(data)
     if (type === 'tool/call') {
       let call
@@ -480,15 +473,12 @@ export function apply(ctx, ownFolder) {
   // What an agent was told, without what Harness adds for the model.
   const taskOf = ({ content }) => textOf(content.filter(({ text }, i) => !(i === 0 && /^Agent \S+ sent a message: $/.test(text)) && !(i > 0 && text?.startsWith('Your final answer is delivered automatically')))).slice(0, LONG)
 
-  let starting = ''             // the workflow whose job comes next
   let main = ''                 // the session on screen
   let plans = []                // scheduled tasks that have not ended
   const counted = new Map()
   const live = ({ status }) => status === 'running' || status === 'stopping'
-  const jobsOf = id => {
-    const flows = new Set([...kids.values()].map(kid => kid.job))
-    return (ctx.get('jobs')?.list(id) ?? []).filter(job => !flows.has(String(job.id)))
-  }
+  // A command that the agent waits for is a job too, but is `attached` until it goes to the background.
+  const jobsOf = id => (ctx.get('jobs')?.list(id) ?? []).filter(job => !job.attached)
   const owns = (plan, id) => plan.involvedSessionIds?.includes(id) === true
   const tellCounts = (sessionId, again) => {
     const said = { jobs: jobsOf(sessionId).filter(live).length, schedules: plans.filter(plan => owns(plan, sessionId) && plan.status === 'active').length }
@@ -504,45 +494,25 @@ export function apply(ctx, ownFolder) {
   ctx.on('schedule/changed', () => { readPlans().catch(() => {}) })
 
   // `/work`: what runs, has ended and is planned, put together only while it is on screen.
-  const board = { id: '', show: '', wide: new Set(), old: [], text: '', from: 0, said: [], cut: false, told: false }
+  const board = { id: '', show: '', old: [], text: '', from: 0, said: [], cut: false, told: false }
   const STATES = { busy: 'running', resting: 'running', waiting: 'waiting', done: 'completed', stopped: 'stopped', failed: 'failed' }
-  const above = kid => kids.get(kid.in ?? kid.parent)
-  // An agent that ended stays with its workflow while that runs; one that outlives it runs by itself.
-  const goesOn = kid => kid.ended === undefined || (kids.has(kid.in) && kids.get(kid.in).ended === undefined)
-  const listed = kid => !kids.has(kid.in) || kid.ended === undefined || board.wide.has(kid.in)
-  const under = kid => { const up = above(kid); return up !== undefined && listed(up) && goesOn(up) === goesOn(kid) }
+  const goesOn = kid => kid.ended === undefined
+  // It is listed under what started it while both run, or once both have ended.
+  const under = kid => { const up = kids.get(kid.parent); return up !== undefined && goesOn(up) === goesOn(kid) }
 
   const kidRow = (kid, root, section, depth) => {
     const now = Date.now()
     const [state, doing] = stateOf(kid)
     const gone = kid.ended !== undefined
     const row = {
-      key: kid.id, section, depth, state, flow: kid.flow, name: kid.name, why: fixed(kid, root), stop: 'stop',
+      key: kid.id, section, depth, state, name: kid.name, why: fixed(kid, root), stop: 'stop',
       doing: gone ? { stopped: 'stopped', failed: 'failed' }[state] ?? kid.said : doing,
       clock: gone ? 'ago' : 'up', at: gone ? kid.ended : kid.began, counted: !gone || section !== 0, facts: [], texts: [],
     }
     const fact = (k, v, clock, at) => row.facts.push({ k, v, clock, at })
     const ending = () => { fact('took', '', 'took', kid.ended - kid.began); fact('ended', '', 'ago', kid.ended) }
-    if (kid.flow) {
-      const mine = [...kids.values()].filter(one => one.in === kid.id)
-      const count = kid.members.size
-      const progress = gone ? `${count} ${count === 1 ? 'agent' : 'agents'}` : `${mine.filter(one => one.ended === undefined).length} active · ${count} started`
-      row.kind = 'workflow'
-      row.fold = board.wide.has(kid.id) ? 'close' : 'open'
-      row.doing = gone || !kid.phase ? progress : `${kid.phase} · ${progress}`
-      fact('state', !gone ? 'running' : state === 'stopped' ? 'cancelled' : STATES[state])
-      if (gone) fact('elapsed', '', 'took', kid.ended - kid.began)
-      else fact('elapsed', '', 'up', kid.began)
-      fact('agents', progress)
-      if (kid.phase) fact('phase', kid.phase)
-      const steps = [...new Set(mine.map(one => one.step))]
-      row.agents = steps.flatMap(step => mine.filter(one => one.step === step).map(one => ({ step: step ?? 'Agents', name: one.name, state: stateOf(one)[0] })))
-      return row
-    }
-    const flow = kids.get(kid.in)
-    if (flow) { fact('workflow', flow.name); if (kid.step) fact('phase', kid.step) }
-    else if (kid.parent !== root) fact('started by', 'another subagent')
-    row.kind = flow ? 'workflow agent' : 'subagent'
+    if (kid.parent !== root) fact('started by', 'another subagent')
+    row.kind = 'subagent'
     if (!kid.outside) row.open = kid.id
     const text = (k, v) => { if (v) row.texts.push([k, v]) }
     if (gone) {
@@ -634,7 +604,7 @@ export function apply(ctx, ownFolder) {
     const all = [...kids.values()].filter(kid => rootOf(kid.id) === root)
     const children = new Map()
     for (const kid of all) {
-      const up = above(kid)
+      const up = kids.get(kid.parent)
       if (up === undefined) continue
       const list = children.get(up.id)
       if (list) list.push(kid)
@@ -642,10 +612,10 @@ export function apply(ctx, ownFolder) {
     }
     const add = (kid, section, depth, out) => {
       out.push(kidRow(kid, root, section, depth))
-      for (const one of children.get(kid.id) ?? []) if (listed(one) && under(one)) add(one, section, depth + 1, out)
+      for (const one of children.get(kid.id) ?? []) if (under(one)) add(one, section, depth + 1, out)
       return out
     }
-    const tops = all.filter(kid => listed(kid) && !under(kid))
+    const tops = all.filter(kid => !under(kid))
     const running = tops.filter(goesOn)
     const jobs = jobsOf(root)
     const ended = [
@@ -737,8 +707,8 @@ export function apply(ctx, ownFolder) {
   const wait = (provider, ns, detail) => ({ id: `${provider}.modelsTimeoutMs`, provider, ns, key: 'modelsTimeoutMs', group: 'Providers', name: 'Model discovery timeout', detail, max: 2147483647, say: n => `${n.toLocaleString('en-US')} ms`, about: WAIT, presets: WAITS })
   const NUMBERS = [
     { id: 'active', ns: 'subagent', key: 'maxActiveSubagents', group: 'Subagents', name: 'Active at once', detail: '', max: Number.MAX_SAFE_INTEGER, whole: true, say: n => `${n} at once`,
-      about: 'How many subagents a session may run at the same time, workflows included. The rest of a workflow waits its turn. A change applies to the next subagent or workflow; running ones finish.',
-      presets: [[4, 'Easy on rate limits'], [16, 'Larger workflows'], [32, 'Swarms'], [64, 'Check your rate limits first']] },
+      about: 'How many subagents a session may run at the same time. A change applies to the next subagent; running ones finish.',
+      presets: [[4, 'Easy on rate limits'], [16, 'Larger teams'], [32, 'Swarms'], [64, 'Check your rate limits first']] },
     wait('deepseek-official', 'llm-deepseek', 'DeepSeek · API key'), wait('deepseek-account', 'llm-deepseek-account', 'DeepSeek · Account'),
   ]
   const HELD = 'Overridden by a home patch or command-line overlay'
@@ -940,7 +910,7 @@ export function apply(ctx, ownFolder) {
       { id: 'allowed', group: 'Subagents', name: 'Allowed models', value: allowed.length === 0 ? 'None' : names.length <= 60 ? names : `${allowed.length} models`, many: true, revision, locked, choices: all.map(tick),
         about: 'Models you can ask for by name, or part of it, when you want a subagent. With none allowed, subagents run on the main session\'s model. Applies to the next subagent.' },
       { id: 'default', group: 'Subagents', name: 'Default model', value: fallback ? nameOf(fallback) : main, revision, locked,
-        about: 'Runs a subagent you named no model for. Forked subagents always use the main session\'s model, and so do workflows unless they name another.',
+        about: 'Runs a subagent you named no model for. Forked subagents always use the main session\'s model.',
         choices: allowed.length === 0 && !fallback ? [] : [{ value: '', label: main, detail: '', mark: fallback ? '' : 'current' },
           ...[...new Set([...allowed, ...fallback ? [fallback] : []])].map(route => ({ value: route, label: nameOf(route), detail: route, mark: route === fallback ? 'current' : '' }))] },
     ]
@@ -1101,7 +1071,7 @@ export function apply(ctx, ownFolder) {
           'Models the user allows for the `subagent` tool:', ...allowed.slice(0, 40).map(route => `- ${line(route)}`),
           ...allowed.length > 40 ? [`- and ${allowed.length - 40} more: call \`list_subagent_models\``] : [],
           'This list is current and may include models you do not know; they exist. When the user describes a subagent by a word that matches a name here, even partly, they mean that model: pass its exact provider and model, and do not search the workspace for the word. If several match, prefer the closest name; if none does, say so instead of using another model.',
-          `Without a provider and model, a subagent runs on ${fallback ? line(fallback) : 'your own model'}. \`subagent_fork\` always runs on your own model, and so does a \`workflow\` agent() call without a provider and model.`,
+          `Without a provider and model, a subagent runs on ${fallback ? line(fallback) : 'your own model'}. \`subagent_fork\` always runs on your own model.`,
         ].join('\n')
       },
     })
@@ -1120,43 +1090,6 @@ export function apply(ctx, ownFolder) {
         !child(agent) && ['bash', 'job_output', 'schedule_create'].every(one => scope.tools.get(one, viewer) !== undefined) ? WATCHING : '',
     })
   })
-
-  // Harness sizes a workflow by the number of processors, and the first agent over the subagent limit ends it.
-  // Each is as wide as the limit instead, and waits while other subagents hold the places.
-  ctx.inject?.(['workflowEngine', 'subagents'], scope => {
-    const engine = scope.workflowEngine?.[Symbol.for('cordis.original')] ?? scope.workflowEngine
-    const start = engine?.start
-    if (typeof start !== 'function') return
-    const following = function (request) {
-      const run = start.call(this, request)
-      // Should this not work, it keeps Harness's own width.
-      try { followLimit(run, engine.config?.maxConcurrentAgents, request.parent) } catch {}
-      return run
-    }
-    engine.start = following
-    scope.effect(() => () => { if (engine.start === following) delete engine.start })
-  })
-  const followLimit = (run, configured, parent) => {
-    const { subagents } = run
-    const limits = run.init?.limits
-    if (typeof subagents?.startActivation !== 'function' || typeof limits?.maxConcurrentAgents !== 'number') return
-    const free = () => { const { running, limit } = subagents.capacityOf(parent); return limit - running }
-    // A subagent's own workflow holds a place itself, so waiting for one could last forever.
-    const nested = child(parent)
-    // Harness ends a script that has 128 calls waiting, and each agent is one. A width in the profile stays.
-    if (configured === 0) limits.maxConcurrentAgents = Math.max(1, Math.min(120, nested ? free() : subagents.capacityOf(parent).limit))
-    if (nested) return
-    run.subagents = {
-      async startActivation(spec) {
-        for (;;) {
-          if (free() > 0) {
-            try { return await subagents.startActivation(spec) } catch (error) { if (error?.code !== 'ACTIVATION_LIMIT_REACHED') throw error }
-          }
-          await delay(200, undefined, { signal: spec.signal })
-        }
-      },
-    }
-  }
 
   // `/providers`: who serves models, and how to get in. Each step the user must take is one `live/ask`.
   const valueAt = (value, path) => path.reduce((at, one) => at === null || typeof at !== 'object' ? undefined : at[one], value)
@@ -2272,9 +2205,9 @@ export function apply(ctx, ownFolder) {
     if (workspace && page.length) {
       // What a turn changed is announced after it, and a later announcement goes before an earlier one.
       const waiting = new Map(page.map(one => [one.turn, one]))
-      for (let seq = Math.min(asOfSeq, session.seq - 1); seq >= page[0].seq && waiting.size > 0; seq--) {
-        const event = session.eventAt(seq)
-        const one = event?.type === 'workspace/changes' ? waiting.get(event.data.turn) : undefined
+      const events = await session.readEvents(page[0].seq, Math.min(asOfSeq + 1, session.seq))
+      for (const { type, data, seq } of events.toReversed()) {
+        const one = type === 'workspace/changes' ? waiting.get(data.turn) : undefined
         if (!one) continue
         waiting.delete(one.turn)
         Object.assign(one, { changed: seq, changes: workspace.summary(id, seq) })
@@ -2296,8 +2229,12 @@ export function apply(ctx, ownFolder) {
         first = agent.session.inheritedEventCount ?? 0
         const from = Math.max(first, end - EVENTS)
         events = end > from ? [...await agent.session.readEvents(from, end)] : []
-        // What came meanwhile. From here on nothing waits, so the live events follow without a gap.
-        for (let seq = end; seq < agent.session.seq; seq += 1) events.push(agent.session.eventAt(seq))
+        // What came meanwhile, until nothing did. From here on nothing waits, so the live events follow without a gap.
+        for (let seq = end; seq < agent.session.seq;) {
+          const to = agent.session.seq
+          events.push(...await agent.session.readEvents(seq, to))
+          seq = to
+        }
       } else {
         let read
         try {
@@ -2345,8 +2282,7 @@ export function apply(ctx, ownFolder) {
     'live/halt': ({ sessionId, child }) => {
       const kid = kids.get(child)
       if (kid === undefined || kid.ended !== undefined) return
-      if (kid.flow) ctx.get('jobs').kill(kid.job, sessionId, 'cancelled by the user')
-      else ctx.get('subagents').interrupt(child, { kind: 'user' })
+      ctx.get('subagents').interrupt(child, { kind: 'user' })
     },
 
     // `/work` is on screen, with the output of the job `show`. Without a session on screen, it ends.
@@ -2363,12 +2299,7 @@ export function apply(ctx, ownFolder) {
       tellBoard()
     },
 
-    'live/fold': ({ key }) => {
-      if (!board.wide.delete(key)) board.wide.add(key)
-      tellBoard()
-    },
-
-    // Stops a job, a subagent or a workflow, or changes a schedule.
+    // Stops a job or a subagent, or changes a schedule.
     'live/act': async ({ sessionId, key, act, revision }) => {
       const say = (text, bad) => { tellBoard(); send('live/acted', { sessionId, text, bad }) }
       try {
@@ -2565,22 +2496,6 @@ export function apply(ctx, ownFolder) {
         }
       }
       if (ticket === routed) send('live/route', { route: route ?? undefined, cwd })
-    },
-
-    // Before the first prompt there is no agent, so the search is told the folder instead.
-    // Without a session there is no agent to ask for. Harness's own provider then needs only what `by` has, and
-    // keeps what it read under the agent, so each folder has a stand-in.
-    'live/files': async ({ sessionId, id, query, cwd }) => {
-      const service = ctx.get('fileReferences')
-      const agent = ctx.agents.get(sessionId)
-      if (typeof service?.list !== 'function') throw new Error('this Harness has no file search')
-      if (agent === undefined && (service.searches === undefined || service.config === undefined)) {
-        throw new Error('this Harness searches files only once a session has begun')
-      }
-      if (!nobody.has(cwd)) nobody.set(cwd, {})
-      const by = agent ? service : { ctx: { workingDirectory: { ensure: async () => cwd } }, searches: service.searches, config: service.config }
-      const found = await service.list.call(by, agent ?? nobody.get(cwd), query, AbortSignal.timeout(PATIENCE))
-      send('live/files', { id, files: found.slice(0, FILES).map(({ path, kind }) => ({ path, folder: kind === 'directory' })) })
     },
 
     // The user's own command: outside the agent's sandbox and permissions, and no turn.
@@ -2817,5 +2732,5 @@ export function apply(ctx, ownFolder) {
     socket.destroySoon()
     rmSync(ownFolder, { recursive: true, force: true })
   }, 'dsh-blood-link.socket')
-  send('live/ready', ctx.get('agentDefaultModel')?.currentSelection() ?? {})
+  send('live/ready', { ...ctx.get('agentDefaultModel')?.currentSelection(), harness: versionOf() })
 }

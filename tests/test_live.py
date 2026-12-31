@@ -62,7 +62,8 @@ def conversation(start):
         term.wait("ready", 20)
         term.settle()
         assert words(term) == 40 and term.text().count("early bird") == 1, term.text()
-        assert "↑1.2k ↓40" in term.text(), term.text()
+        # The note about an untested Harness covers it for a moment.
+        term.wait("↑1.2k ↓40")
         [harness] = live.harness()
         term.send("\x03\x03")
         term.child.expect(pexpect.EOF, timeout=5)
@@ -647,29 +648,26 @@ def crew(start):
 
 
 def work(start):
-    """`/work` lists a job with its output, a schedule and a workflow, and stops, pauses and deletes them."""
+    """`/work` lists a job with its output, a schedule and a subagent, and stops, pauses and deletes them."""
     with start(words=5, rows=34, cols=120) as live:
         term = live.term
         term.wait("● ready", 20)
         term.send("/work\r")
-        term.wait("No subagents, workflows, jobs or schedules yet.")
+        term.wait("No subagents, jobs or schedules yet.")
         term.send("\x1b")
         until(term, lambda: "╭ Work" not in term.text(), "/work stays open")
         term.send("PLAN it\r")
         term.wait("Scheduled: Watch both PRs · /work shows, pauses or deletes it")
         term.wait("◆ 1 job · 1 schedule · /work")
-        term.wait("└ ◆ audit")
+        term.wait("└ ● looker")
         term.send("/work\r")
-        term.wait("Running 3")
-        term.wait("● looker")
-        # A background workflow is stopped through its job.
-        term.wait("▌ ◆ audit")
+        term.wait("Running 2")
+        term.wait("▌ ● looker")
         term.send("x" + X_UP)
         term.wait("Press x again to stop")
         term.send("x" + X_UP)
-        term.wait("cancelled")
-        term.wait("⊘ audit")
-        until(term, lambda: "Running 1" in term.text(), "its agent goes on")
+        term.wait("⊘ looker")
+        until(term, lambda: "Running 1" in term.text(), "the job goes on")
         term.send("\x1b[H")
         term.wait("▌ • echo started")
         term.wait("│ started")
@@ -892,8 +890,9 @@ def custom(start):
         term.send("\x13")
         term.wait("Save and send")
         term.send("\x1b[B\r")
-        until(term, lambda: "/other" in saved(), "not saved")
-        until(term, lambda: "Edit provider" not in term.text(), "still open")
+        # What is typed before the form has closed only goes to the prompt, Enter and all.
+        until(term, lambda: term.text().count("my-gate: provider saved") == 2, "still open")
+        assert "/other" in saved(), saved()
 
         # Changes are not thrown away without asking.
         term.send("/providers my-gate edit\r")
@@ -1117,6 +1116,8 @@ def moves(start):
         term.wait("Working directory: ~/work/lib")
         term.send("!basename $PWD\r")
         term.wait("⎿ lib")
+        # Its output comes before its end, and until then there is no `/cd`.
+        term.wait("● ready")
         term.send("/cd nowhere\r")
         term.wait("Could not change directory")
         term.send("/shi")
@@ -1162,7 +1163,8 @@ def returns(start):
         term.wait("2 roots · 2 subagents")
         term.send("\r")
         term.wait("› other")
-        assert "› beta" in term.text(), term.text()
+        # The draft is back before the conversation.
+        term.wait("› beta")
 
 
 def talks(start):

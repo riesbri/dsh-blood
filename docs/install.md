@@ -19,11 +19,13 @@ Run the [build commands](../README.md#build-from-source) from a native ARM64 she
 
 ```sh
 node --version
-npm install -g @deepseek-ai/dsh@0.3.0-rc.5
+npm install -g @deepseek-ai/dsh@0.4.0-rc.2
 command -v dsh
 ```
 
 If both are installed, Desktop wins. To choose the CLI explicitly, run `dshblood --dsh "$(command -v dsh)"`. The full lookup order is `--dsh`, `DSHRS_DSH`, `DSHRS_DESKTOP_APP`, the two Applications folders, then `dsh` on `PATH`.
+
+If that Harness is not the tested version, dsh-blood says so when it starts and goes on. Some features may not work with it.
 
 ## Install for your user
 
@@ -45,7 +47,7 @@ Keep the `export` in your shell startup file if that directory isn’t already o
 | `No pinned toolchain` | Run `uname -sm`. Expect `Darwin arm64` or `Linux aarch64`. On Apple silicon, check that the shell isn’t running under Rosetta. |
 | `Blood 0.0.26 is missing` | Run `scripts/install-toolchain.sh` from the checkout. The `./blood` wrapper uses the local toolchain, not a global `blood`. |
 | `needs a terminal` | Start the program in an interactive terminal, without piping input or redirecting output. |
-| Replay works but live startup fails or stays on `Connecting to Harness` | Run `dsh --version`; the tested version is `0.3.0-rc.5`. Check the selected Harness executable and any `DSHRS_DSH` or `DSHRS_DESKTOP_APP` override. The SDK needs `session/query`; Harness `0.2.0-rc.1` is too old. |
+| Replay works but live startup fails or stays on `Connecting to Harness` | Run `dsh --version`; the tested version is `0.4.0-rc.2`. Check the selected Harness executable and any `DSHRS_DSH` or `DSHRS_DESKTOP_APP` override. The SDK needs `session/query`; Harness `0.2.0-rc.1` is too old. |
 | An expected model is missing | Check the home and profile, then open `/providers`. After signing in, reopen `/models` to see the available routes. |
 | Text is hard to read | Try `/theme paper` on a light terminal or `/theme contrast` on a dark one. Check `DSHRS_THEME` and `NO_COLOR` if your choice doesn’t stick. |
 

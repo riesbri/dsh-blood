@@ -47,8 +47,6 @@ pub struct Session {
     stop_sent: bool
     /// Waiting prompts are wanted back, and why, once all of them have ids.
     recalling: Option<Recall>
-    /// The search for files under way; 0 for none. Any other answer is out of date.
-    finding: u64
     cwd: str
     /// Where the session on screen works.
     folder: str
@@ -88,7 +86,7 @@ pub struct Folders { cwd: str, home: str }
 pub fn Session.new(id: str, model: str, at: Folders) -> Session {
     Session {
         id: id.clone(), base: id.clone(), count: 10, route: Route { model: model.clone(), effort: "" },
-        optional: false, fallback: Route { model: "", effort: "" }, pending: [], routed: 0, undo: .None, behind: false, stop_pending: false, stop_sent: false, recalling: .None, finding: 0,
+        optional: false, fallback: Route { model: "", effort: "" }, pending: [], routed: 0, undo: .None, behind: false, stop_pending: false, stop_sent: false, recalling: .None,
         cwd: at.cwd.clone(), folder: at.cwd.clone(), home: at.home.clone(),
         held: [], opened: [], begin: .Fresh, first: "", moving: 0, wanted: "", wanted_cwd: "", carry: false, listed: false, touching: .None, compaction: "", compacted: false, uncompacting: false, watching: 0, calls: [], out: [],
     }
@@ -101,6 +99,8 @@ pub fn quoted(text: str) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+/// The version CI runs the live tests on; `tests/test_plugin.mjs` checks that it is the same one.
+pub const HARNESS: str = "0.4.0-rc.2"
 /// Requests with fixed ids; prompts are numbered from `Session.count`.
 priv const INITIALIZE: str = "1"
 priv const RESUME: str = "2"
@@ -412,7 +412,6 @@ priv fn Session.moved(mut s: Session, mut app: App, cwd: str, problem: str) {
     if !s.opened.contains(s.id) { let open = s.id.clone(); s.opened.push(open) }
     s.folder = cwd.clone()
     app.cwd = short_path(cwd, s.home)
-    s.finding = 0
     app.files = Files.new()
     app.forget_skills()
     app.log.set_folder(app.cwd)
@@ -454,7 +453,6 @@ priv fn Session.enter(mut s: Session, mut app: App, id: str, cwd: str) {
     s.listed = false
     s.folder = cwd.clone()
     s.moving = 0
-    s.finding = 0
     s.undo = .None
     s.compaction = ""
     s.compacted = false
@@ -613,31 +611,6 @@ priv fn Session.flush_recall(mut s: Session, app: App) {
     s.recalling = .None
 }
 
-/// Asks for the files that match what follows an `@`.
-pub fn Session.files(mut s: Session, app: App, query: str) {
-    s.finding = s.next()
-    s.live(app, "files", ",\"id\":\"${s.finding}\",\"query\":${quoted(query)},\"cwd\":${quoted(s.folder)}")
-}
-
-/// The files Harness found, or why it did not. An answer to a question that no longer stands is dropped.
-priv fn Session.found(mut s: Session, mut app: App, params: std.json.Cursor, problem: str) fails { std.json.Bad } {
-    if s.finding == 0 || params.str_or("id", "")? != "${s.finding}" { return }
-    s.finding = 0
-    let read = try { Option.Some(files_in(params)?) } catch { std.json.Bad { .. } => .None }
-    let why = if read.is_none() { "Harness's answer cannot be read" } else { problem }
-    app.found_files(read ?? [], why)
-    if app.want_files() is .Some(query) { s.files(app, query) }
-}
-
-priv fn files_in(params: std.json.Cursor) -> Vec<FileMatch> fails { std.json.Bad } {
-    let files: Vec<FileMatch> = []
-    if params.get_field("files")? is .Some(found) {
-        let all = found
-        while all.next_elem()? is .Some(one) { files.push(FileMatch { path: one.str_or("path", "")?, folder: one.bool_or("folder", false)? }) }
-    }
-    files
-}
-
 /// Harness gave these back, and why they were asked for.
 priv fn returned(mut app: App, params: std.json.Cursor) fails { std.json.Bad } {
     let ids: Vec<str> = []
@@ -717,6 +690,10 @@ pub fn Session.closed(mut s: Session, mut app: App, words: str) {
 
 priv fn Session.initialize(mut s: Session, mut app: App, params: std.json.Cursor) fails { std.json.Bad } {
     s.fallback = Route.read(params)?
+    let harness = params.str_or("harness", "")?
+    if harness.len() > 0 && harness != HARNESS {
+        app.say("Harness $harness is not the tested $HARNESS · some features may not work", WARN)
+    }
     if s.route.model.len() == 0 { s.route = s.fallback.clone_of() }
     app.route = s.route.clone_of()
     let line = s.initialize_line(INITIALIZE, s.route)
@@ -1088,11 +1065,8 @@ priv fn Session.failed(mut s: Session, mut app: App, params: std.json.Cursor) fa
         app.setup_failed(why)
     } else if about == "live/act" {
         app.acted("It did not work: $why", true)
-    } else if about == "live/work" || about == "live/fold" {
+    } else if about == "live/work" {
         if app.board.up { app.acted("Harness could not show all of the work: $why", true) }
-    } else if about == "live/files" {
-        app.face()
-        s.found(mut app, params, why)?
     } else if about == "live/recall" {
         app.say("Could not take back the queued prompts: $why", BAD)
     } else if about == "live/uncompact" {
@@ -1213,6 +1187,12 @@ priv fn Session.take_line(mut s: Session, mut app: App, line: [u8]) fails { std.
     let .Some(method) = frame.opt_str("method")? else { return s.reply(mut app, id, frame)? }
     let .Some(params) = frame.get_field("params")? else { return }
     if method == "live/ready" { return s.initialize(mut app, params)? }
+    if method == "live/waiting" {
+        let harness = params.str_or("harness", "")?
+        let which = if harness.len() > 0 { "Harness $harness" } else { "This Harness" }
+        app.log.error("$which has not started what dsh-blood needs. It is tested with $HARNESS; --dsh chooses another one.")
+        return
+    }
     if method == "approval/request" { return s.approval(mut app, id, params)? }
     if method == "user-question/ask" {
         if Inquiry.read(id, params)? is .Some(q) {
@@ -1329,7 +1309,6 @@ priv fn Session.take_line(mut s: Session, mut app: App, line: [u8]) fails { std.
         if latest.len() > 0 { s.open(mut app, latest) } else { app.log.note("No earlier session in this directory · started a new one") }
         return
     }
-    if method == "live/files" { app.face(); return s.found(mut app, params, "")? }
     if method == "live/sessions" { return s.past(mut app, params)? }
     if method == "live/titles" {
         if app.list.kind != .Sessions { return }

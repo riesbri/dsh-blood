@@ -30,6 +30,7 @@ The [pulse fixture](../tests/fixtures/pulse.jsonl) drives the README demo. The a
 | Area | Start here |
 | --- | --- |
 | Drafts, pastes and history | [Composer](../src/composer.blood), [paste editor](../src/paste.blood), [prompts](../src/prompts.blood) |
+| `@` file mentions | [Files](../src/files.blood), [search](../src/search.blood) |
 | Commands and decisions | [Menu](../src/menu.blood), [local commands](../src/commands.blood), [approvals](../src/approval.blood), [questions](../src/question.blood) |
 | Transcript layout | [Markdown](../src/markdown.blood), [diffs](../src/diff.blood), [command descriptions](../src/steps.blood), [viewport](../src/viewport.blood) |
 | Colors | [Blood theme](../src/theme.blood), [alternate palettes](../src/palette.blood) |
