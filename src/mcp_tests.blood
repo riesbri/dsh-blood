@@ -184,3 +184,53 @@ test "the /mcp command opens the panel or sends add to the plugin" {
     assert app.toast is .Some(t) && t.text.contains("Usage: /mcp")
     assert s.out.len() == 0
 }
+
+test "t before the list arrives waits for it, then tests the selected server" {
+    let app = App.new("~")
+    app.open_mcp()
+    app.post = []
+    let acts: Vec<Act> = []
+    app.key('t', 0, 0, mut acts)
+    assert app.mcp.pending == "test" && app.post.len() == 0
+    assert app.mcp.notice is .Some((text, _)) && text.contains("Waiting for MCP servers")
+    mcp_heard(mut app, MCP_ROWS)?
+    assert app.mcp.pending.len() == 0 && app.post.len() == 1
+    assert app.post[0].0 == "mcp" && app.post[0].1 == ",\"act\":\"test\",\"name\":\"demo\""
+    assert app.mcp.asked && app.mcp.notice is .Some((text, _)) && text.contains("Testing demo")
+    // An empty list says why the action cannot run.
+    let empty = App.new("~")
+    empty.open_mcp()
+    empty.post = []
+    empty.key('t', 0, 0, mut acts)
+    empty.read_mcp(std.json.Cursor.new(std.bytes.of_str("{\"rows\":[]}"))) ?? ()
+    assert empty.mcp.pending.len() == 0 && empty.post.len() == 0
+    assert empty.mcp.notice is .Some((text, _)) && text.contains("No MCP servers are configured")
+}
+
+test "mcp command history masks inline env and header values" {
+    assert mcp_history_text("/mcp add x -e API_KEY=secret -- node srv") == "/mcp add x -e \"API_KEY=••••\" -- node srv"
+    assert mcp_history_text("/mcp add x --env API_KEY=secret -- node srv") == "/mcp add x --env \"API_KEY=••••\" -- node srv"
+    assert mcp_history_text("/mcp add x --env=API_KEY=secret -- node srv") == "/mcp add x --env=\"API_KEY=••••\" -- node srv"
+    assert mcp_history_text("/mcp add x --header \"Authorization: Bearer secret\" https://example.com/mcp") == "/mcp add x --header \"Authorization: ••••\" https://example.com/mcp"
+    assert mcp_history_text("/mcp add x -H \"X-Key: secret\" https://example.com/mcp") == "/mcp add x -H \"X-Key: ••••\" https://example.com/mcp"
+    assert mcp_history_text("/mcp add x --header=X-Key:secret https://example.com/mcp") == "/mcp add x --header=\"X-Key: ••••\" https://example.com/mcp"
+    // Options after -- belong to the server command, and other commands keep their text.
+    let untouched = "/mcp add x -- node -e API_KEY=keep"
+    assert mcp_history_text(untouched) == untouched
+    let provider = "/providers groq setkey API_KEY=secret"
+    assert mcp_history_text(provider) == provider
+    // The text sent to Harness keeps the key; the history entry written to disk does not.
+    let app = App.new("~")
+    app.commands = menu([])
+    app.commands_known = true
+    let s = Session.new("s", "mock/big", Folders { cwd: "/w", home: "/h" })
+    let text = "/mcp add x -e API_KEY=top-secret -- node srv"
+    app.send_command(text)
+    let _ = s.submit(mut app, text)
+    assert s.out[0].contains("\"add\":\"x -e API_KEY=top-secret -- node srv\"")
+    let kept = app.history.all[app.history.all.len() - 1].text
+    assert kept == "/mcp add x -e \"API_KEY=••••\" -- node srv"
+    assert !kept.contains("top-secret")
+    assert app.history.unsaved[app.history.unsaved.len() - 1].contains("API_KEY=••••")
+    assert !app.history.unsaved[app.history.unsaved.len() - 1].contains("top-secret")
+}

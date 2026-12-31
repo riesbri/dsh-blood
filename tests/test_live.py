@@ -1077,6 +1077,26 @@ def mcp(start):
             term.send("/mcp add bad/name -- node x\r")
             term.wait("Server names use letters, digits")
 
+            term.send(f"/mcp add inline -e API_KEY=inline-secret -- node {fixture}\r")
+            term.wait("Add MCP server · inline")
+            term.send("\x1b[B\r")
+            term.wait("inline: Connected · 3 tools")
+            saved = patch.read_text()
+            assert "${credential:MCP_INLINE_ENV_API_KEY}" in saved and "inline-secret" not in saved, saved
+            home = live.tmp_path()
+            prompts = home / DATA / "dshblood/prompts"
+
+            def history_text():
+                if not prompts.exists():
+                    return ""
+                return "\n".join(path.read_text(errors="replace") for path in prompts.rglob("*.jsonl"))
+
+            until(term, lambda: "API_KEY=••••" in history_text(), "masked MCP command not in prompt history")
+            history = history_text()
+            assert "API_KEY=••••" in history and "inline-secret" not in history, history
+            holding = [path.name for path in home.rglob("*") if path.is_file() and b"inline-secret" in path.read_bytes()]
+            assert holding == [".credentials.yaml"], holding
+
     with tempfile.NamedTemporaryFile("w", suffix=".yml") as overlay:
         overlay.write(json.dumps([{"id": "mcp-manager", "config": {"servers": {"needs-oauth": {
             "transport": "streamable-http", "url": "http://127.0.0.1:9/mcp",

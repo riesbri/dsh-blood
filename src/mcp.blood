@@ -30,10 +30,112 @@ pub struct Mcp {
     notice: Option<(str, terminal.Color)>
     /// An action is on its way.
     asked: bool
+    /// An action pressed before the server list arrived.
+    pending: str
 }
 
 pub fn Mcp.new() -> Mcp {
-    Mcp { up: false, since: 0, known: false, trouble: "", rows: [], at: "", notice: .None, asked: false }
+    Mcp { up: false, since: 0, known: false, trouble: "", rows: [], at: "", notice: .None, asked: false, pending: "" }
+}
+
+/// The command kept in history: env and header values typed inline are masked, so recalling it asks for them.
+pub fn mcp_history_text(text: str) -> str {
+    let words = mcp_history_words(text)
+    if words.len() < 2 || words[0].value.lower() != "/mcp" || words[1].value.lower() != "add" { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    let mode: u8 = 0             // 1: the next word is an env value; 2: a header value
+    let stopped = false
+    for k in 0..words.len() {
+        let w = words[k]
+        out.push(text[at..w.from].clone())
+        let replacement = w.value.clone()
+        let changed = false
+        if k >= 2 && !stopped {
+            if w.value == "--" { stopped = true; mode = 0 }
+            else if mode == 1 {
+                if mcp_history_env(w.value) is .Some(masked) { replacement = move masked; changed = true }
+                mode = 0
+            } else if mode == 2 {
+                if mcp_history_header(w.value) is .Some(masked) { replacement = move masked; changed = true }
+                mode = 0
+            } else if w.value == "-e" || w.value == "--env" { mode = 1 }
+            else if w.value == "-H" || w.value == "--header" { mode = 2 }
+            else if w.value.starts_with("--env=") && w.value.len() > "--env=".len() {
+                let rest = w.value["--env=".len()..].clone()
+                if mcp_history_env(rest) is .Some(masked) { replacement = "--env=$masked"; changed = true }
+            } else if w.value.starts_with("--header=") && w.value.len() > "--header=".len() {
+                let rest = w.value["--header=".len()..].clone()
+                if mcp_history_header(rest) is .Some(masked) { replacement = "--header=$masked"; changed = true }
+            }
+        }
+        if changed { out.push(replacement) } else { out.push(text[w.from..w.to].clone()) }
+        at = w.to
+    }
+    out.push(text[at..text.len()].clone())
+    out
+}
+
+priv struct McpHistoryWord { from: u64, to: u64, value: str }
+
+priv fn mcp_history_words(text: str) -> Vec<McpHistoryWord> {
+    let out: Vec<McpHistoryWord> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n {
+            let d = std.text.decode_char(text, i)
+            if !std.text.is_whitespace(d.c) { break }
+            i += d.len
+        }
+        if i >= n { break }
+        let from = i
+        let value = ""
+        let quote: u32 = 0
+        while i < n {
+            let d = std.text.decode_char(text, i)
+            let c: u32 = d.c
+            if quote == 0 {
+                if std.text.is_whitespace(d.c) { break }
+                if c == 34 || c == 39 { quote = c; i += d.len; continue }
+                if c == 92 && i + 1 < n {
+                    let next = std.text.decode_char(text, i + 1)
+                    std.text.push_char(mut value, next.c)
+                    i += 1 + next.len
+                    continue
+                }
+                std.text.push_char(mut value, d.c)
+                i += d.len
+            } else {
+                if c == quote { quote = 0; i += d.len; continue }
+                if quote == 34 && c == 92 && i + 1 < n {
+                    let next = std.text.decode_char(text, i + 1)
+                    std.text.push_char(mut value, next.c)
+                    i += 1 + next.len
+                    continue
+                }
+                std.text.push_char(mut value, d.c)
+                i += d.len
+            }
+        }
+        out.push(McpHistoryWord { from, to: i, value })
+    }
+    out
+}
+
+priv fn mcp_history_env(value: str) -> Option<str> {
+    let at = std.bytes.find_byte(value, 0, value.len(), 61)
+    if at >= value.len() || at + 1 >= value.len() { return .None }
+    .Some("\"${value[0..at]}=••••\"")
+}
+
+priv fn mcp_history_header(value: str) -> Option<str> {
+    let colon = std.bytes.find_byte(value, 0, value.len(), 58)
+    let equal = std.bytes.find_byte(value, 0, value.len(), 61)
+    let at = if colon < value.len() { colon } else { equal }
+    if at >= value.len() || at + 1 >= value.len() { return .None }
+    let key = value[0..at].trim()
+    .Some("\"${key}: ••••\"")
 }
 
 /// Text from Harness or an MCP server, safe to draw: no escapes or invisible characters.
@@ -93,9 +195,20 @@ pub fn App.read_mcp(mut app: App, params: std.json.Cursor) fails { std.json.Bad 
         } else { app.mcp.notice = .None }
     }
     if params.bool_or("done", false)? { app.mcp.asked = false }
-    if app.mcp.index().is_some() { return }
-    let n = app.mcp.rows.len()
-    app.mcp.at = if n == 0 { "" } else { app.mcp.rows[std.num.min<u64>(place, n - 1)].name.clone() }
+    if app.mcp.index().is_none() {
+        let n = app.mcp.rows.len()
+        app.mcp.at = if n == 0 { "" } else { app.mcp.rows[std.num.min<u64>(place, n - 1)].name.clone() }
+    }
+    if app.mcp.pending.len() > 0 {
+        let act = std.mem.take(mut app.mcp.pending)
+        if app.mcp.trouble.len() > 0 {
+            app.mcp.tell("MCP unavailable: ${app.mcp.trouble}", WARN)
+        } else if app.mcp.rows.len() == 0 {
+            app.mcp.tell("No MCP servers are configured.", WARN)
+        } else {
+            app.mcp_act(act)
+        }
+    }
 }
 
 pub fn App.mcp_failed(mut app: App, why: str) {
@@ -136,7 +249,25 @@ priv fn App.mcp_act(mut app: App, act: str) {
         app.mcp.tell("Waiting for Harness to answer the last action…", WARN)
         return
     }
-    let .Some(i) = app.mcp.index() else { return }
+    if !app.mcp.known {
+        if app.mcp.pending.len() == 0 {
+            app.mcp.pending = act.clone()
+            app.mcp.tell("Waiting for MCP servers to load…", ACCENT)
+        }
+        return
+    }
+    if app.mcp.trouble.len() > 0 {
+        app.mcp.tell("MCP unavailable: ${app.mcp.trouble}", WARN)
+        return
+    }
+    if app.mcp.rows.len() == 0 {
+        app.mcp.tell("No MCP servers are configured.", WARN)
+        return
+    }
+    let .Some(i) = app.mcp.index() else {
+        app.mcp.tell("No MCP server is selected.", WARN)
+        return
+    }
     let r = app.mcp.rows[i]
     if act == "toggle" {
         if !r.can_toggle {

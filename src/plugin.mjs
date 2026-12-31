@@ -1815,6 +1815,7 @@ function serve(ctx, ownFolder) {
   const MCP_HAS_REF = /\$\{credential:([A-Za-z_][A-Za-z0-9_]*)\}/gu
   const MCP_TOKEN_ONLY = /^\$\{credential:[A-Za-z_][A-Za-z0-9_]*\}$/u
   const MCP_BEARER_ONLY = /^Bearer \$\{credential:[A-Za-z_][A-Za-z0-9_]*\}$/u
+  const MCP_MASK = '••••'
   const MCP_OAUTH_HINT = 'Browser sign-in is not available from the sdk profile · use a header credential, or authorize it in another DSH client with the same home if that server supports it.'
   const mcpText = value => stripVTControlCharacters(String(value ?? '')).replace(/[\u0000-\u001f\u007f-\u009f]/gu, ' ').replace(/\s+/gu, ' ').trim()
   const mcpClip = (value, most = 1000) => {
@@ -1826,6 +1827,7 @@ function serve(ctx, ownFolder) {
     timer.unref?.()
   })
   const mcpClean = text => text.toUpperCase().replace(/[^A-Z0-9]+/gu, '_').replace(/^_+|_+$/gu, '')
+  const mcpTilde = text => text === '~' ? homedir() : text.startsWith('~/') ? join(homedir(), text.slice(2)) : text
   const mcpWords = input => {
     const out = []
     let word = '', any = false, quote = ''
@@ -1874,7 +1876,7 @@ function serve(ctx, ownFolder) {
       if (word === '--env' || word === '-e') env.push(take())
       else if (word === '--header' || word === '-H') headers.push(take())
       else if (word === '--transport' || word === '-t') transport = take().toLowerCase()
-      else if (word === '--scope') scope = take().toLowerCase()
+      else if (word === '--scope' || word === '-s') scope = take().toLowerCase()
       else if (word === '--client-secret' || word === '--callback-port' || word === '--oauth') {
         throw new Error('OAuth sign-in is not available from the sdk profile; pass a header credential with --header instead.')
       } else throw new Error(`Unknown option ${word} · put command arguments after --.`)
@@ -1913,10 +1915,16 @@ function serve(ctx, ownFolder) {
       if (parsed.username || parsed.password) throw new Error('Put credentials in --header instead of the URL so they stay out of the profile.')
     }
     if (kind === 'stdio' && command === '') throw new Error('A stdio server needs a program.')
+    if (kind === 'stdio') {
+      command = mcpTilde(command)
+      args = args.map(mcpTilde)
+    }
     const envMap = new Map()
     for (const item of env) {
       const at = item.indexOf('=')
-      const key = at < 0 ? item : item.slice(0, at), value = at < 0 ? '' : item.slice(at + 1)
+      const key = at < 0 ? item : item.slice(0, at)
+      let value = at < 0 ? '' : item.slice(at + 1)
+      if (value === MCP_MASK) value = ''
       if (!MCP_ENV.test(key)) throw new Error(`Environment name "${key}" uses letters, digits and "_", starting with a letter or "_".`)
       envMap.set(key, value)
     }
@@ -1924,7 +1932,9 @@ function serve(ctx, ownFolder) {
     for (const item of headers) {
       const colon = item.indexOf(':'), equal = item.indexOf('=')
       const at = colon >= 0 ? colon : equal
-      const key = (at < 0 ? item : item.slice(0, at)).trim(), value = at < 0 ? '' : item.slice(at + 1).trim()
+      const key = (at < 0 ? item : item.slice(0, at)).trim()
+      let value = at < 0 ? '' : item.slice(at + 1).trim()
+      if (value === MCP_MASK) value = ''
       if (!MCP_HEADER.test(key)) throw new Error(`Header name "${key}" is not valid.`)
       headerMap.set(key.toLowerCase(), [key, value])
     }
@@ -1955,13 +1965,23 @@ function serve(ctx, ownFolder) {
     const oauth = status.state === 'waiting-authorization' || (transport !== 'stdio' && /oauth|unauthori[sz]ed|\b40[13]\b/iu.test(error)) ? MCP_OAUTH_HINT : ''
     if (status.state === 'connected') return { state: 'connected', status: 'connected', tools: status.toolCount }
     if (status.state === 'connecting') return { state: 'connecting', status: status.attempt === 0 ? 'connecting' : `connecting · attempt ${status.attempt + 1}` }
-    if (status.state === 'reconnecting') return { state: 'reconnecting', status: `reconnecting ${status.attempt}/${status.maxAttempts}`, error }
+    if (status.state === 'reconnecting') {
+      return {
+        state: oauth ? 'waiting-authorization' : 'reconnecting',
+        status: oauth ? `needs browser sign-in · reconnecting ${status.attempt}/${status.maxAttempts}` : `reconnecting ${status.attempt}/${status.maxAttempts}`,
+        error, ...(oauth ? { hint: oauth } : {}),
+      }
+    }
     if (status.state === 'disabled') return { state: 'disabled', status: 'off' }
     if (status.state === 'waiting-credentials') return { state: 'waiting-credentials', status: 'waiting for credentials', error }
     if (status.state === 'waiting-authorization') return { state: 'waiting-authorization', status: 'needs browser sign-in', error, hint: MCP_OAUTH_HINT }
     if (status.state === 'failed') {
       const why = { 'gave-up': 'gave up reconnecting', 'reconnect-disabled': 'reconnect is off', 'unclosed-generation': 'previous connection did not close', load: 'could not load', cleanup: 'cleanup incomplete' }[status.reason] ?? status.reason ?? 'failed'
-      return { state: 'failed', status: `failed · ${why}`, error, ...(oauth ? { hint: oauth } : {}) }
+      return {
+        state: oauth ? 'waiting-authorization' : 'failed',
+        status: oauth ? `needs browser sign-in · failed · ${why}` : `failed · ${why}`,
+        error, ...(oauth ? { hint: oauth } : {}),
+      }
     }
     if (status.state === 'closed') return { state: 'closed', status: 'closed', error }
     return { state: 'failed', status: String(status.state ?? 'unknown'), error }

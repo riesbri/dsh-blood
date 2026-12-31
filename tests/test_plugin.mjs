@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { apply } from '../src/plugin.mjs'
@@ -1707,6 +1707,7 @@ test('/mcp add refuses bad arguments, duplicates and names that collide with sto
     'foo --bogus x -- node', 'foo https://user:pass@example.com/mcp', 'foo -e =value -- node x', 'foo -e 1BAD=x -- node x',
     'foo --header "Bad Header: x" -- node x',
     'foo -e MIXED=x${credential:FOO} -- node x', 'foo https://example.com/mcp -e KEY=x', 'foo --header "X-A: y" -- node x',
+    'foo -s project -- node x',
     'foo https://example.com/mcp extra', 'foo --scope project -- node x', 'foo --client-secret x -- node x', 'taken -- node x',
   ]) {
     socket.said.length = 0
@@ -1761,6 +1762,23 @@ test('/mcp add can ask for keys privately, keeping them out of the questions and
   assert.match((await next('said')).text, /cancel: not added · no value was given for TOKEN/)
   assert.equal(world.mcpSection.user.servers.cancel, undefined)
   assert.equal(world.keys.MCP_CANCEL_ENV_TOKEN, undefined)
+  // History keeps a mask, so recalling it asks again instead of using the bullets.
+  tell('mcp', { add: 'masked -e API_KEY=•••• -- node srv' })
+  const masked = await question()
+  assert.match(masked.text, /Environment API_KEY: stored as credential MCP_MASKED_ENV_API_KEY · asked privately next/)
+  tell('answer', { id: masked.id, value: 'add' })
+  const maskedAsk = await next('ask', one => !one.gone && one.secret === true)
+  tell('answer', { id: maskedAsk.id, value: 'real-secret' })
+  assert.equal((await next('said')).text, 'masked: Connected · 2 tools')
+  assert.equal(world.keys.MCP_MASKED_ENV_API_KEY, 'real-secret')
+  tell('mcp', { add: 'hmasked https://example.com/mcp --header "Authorization: ••••"' })
+  const hMasked = await question()
+  assert.match(hMasked.text, /Header Authorization: stored as credential MCP_HMASKED_HEADER_AUTHORIZATION · asked privately next/)
+  tell('answer', { id: hMasked.id, value: 'add' })
+  const hAsk = await next('ask', one => !one.gone && one.secret === true)
+  tell('answer', { id: hAsk.id, value: 'Bearer real-header' })
+  assert.equal((await next('said')).text, 'hmasked: Connected · 2 tools')
+  assert.equal(world.keys.MCP_HMASKED_HEADER_AUTHORIZATION, 'Bearer real-header')
 })
 
 test('/mcp add keeps explicit credential templates as references, and closes on Esc', async () => {
@@ -1786,6 +1804,46 @@ test('/mcp add keeps explicit credential templates as references, and closes on 
   assert.equal((await next('said')).text, 'MCP server not added.')
   assert.equal(socket.said.some(one => one.method === 'live/ask' && one.params.gone === true && one.params.id === ask.id), true)
   assert.equal(world.mcpSection.user.servers.esc, undefined)
+})
+
+test('/mcp add accepts -s user and expands ~ in commands and arguments', async () => {
+  const { world, tell, next, question } = startMcp()
+  const home = homedir()
+  tell('mcp', { add: 'scoped -s user -- ~/bin/server ~/data.json' })
+  const ask = await question()
+  assert.ok(ask.text.includes(`Command: ${join(home, 'bin/server')} ${join(home, 'data.json')}`), ask.text)
+  tell('answer', { id: ask.id, value: 'add' })
+  assert.equal((await next('said')).text, 'scoped: Connected · 2 tools')
+  assert.deepEqual(world.mcpSection.user.servers.scoped, {
+    transport: 'stdio', command: join(home, 'bin/server'), args: [join(home, 'data.json')],
+  })
+})
+
+test('/mcp shows the sign-in hint while an HTTP server is reconnecting or failed', async () => {
+  const { tell, next } = startMcp({
+    servers: {
+      http401: { transport: 'streamable-http', url: 'https://example.com/mcp' },
+      http403: { transport: 'streamable-http', url: 'https://example.com/mcp' },
+    },
+    statusFor: name => name === 'http401'
+      ? { state: 'reconnecting', attempt: 3, maxAttempts: 10, nextRetryAtMs: 0, lastError: 'mcp-client(http401): startup: SdkHttpError: HTTP 401 Unauthorized' }
+      : { state: 'failed', reason: 'reconnect-disabled', lastError: 'mcp-client(http403): startup: SdkHttpError: HTTP 403 Forbidden' },
+    probe: async () => ({ ok: false, stage: 'connect', message: 'SdkHttpError: HTTP 401 Unauthorized', durationMs: 5, closeConfirmed: true }),
+  })
+  tell('mcp', { open: true })
+  const { rows } = await next('mcp')
+  const first = rows.find(one => one.name === 'http401')
+  assert.deepEqual([first.state, first.status], ['waiting-authorization', 'needs browser sign-in · reconnecting 3/10'])
+  assert.match(first.hint, /Browser sign-in is not available/)
+  assert.match(first.error, /401/)
+  const second = rows.find(one => one.name === 'http403')
+  assert.deepEqual([second.state, second.status], ['waiting-authorization', 'needs browser sign-in · failed · reconnect is off'])
+  assert.match(second.hint, /Browser sign-in is not available/)
+  tell('mcp', { act: 'test', name: 'http401' })
+  const done = await next('mcp', one => one.done === true)
+  assert.equal(done.bad, true)
+  assert.match(done.notice, /test failed at connect · SdkHttpError: HTTP 401 Unauthorized/)
+  assert.match(done.notice, /Browser sign-in is not available/)
 })
 
 test('/mcp add says a saved server is reconnecting, and rolls back keys on a failed write', async () => {
