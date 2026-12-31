@@ -1116,6 +1116,8 @@ def moves(start):
         term.wait("Working directory: ~/work/lib")
         term.send("!basename $PWD\r")
         term.wait("⎿ lib")
+        # Its output comes before its end, and until then there is no `/cd`.
+        term.wait("● ready")
         term.send("/cd nowhere\r")
         term.wait("Could not change directory")
         term.send("/shi")
@@ -1161,7 +1163,8 @@ def returns(start):
         term.wait("2 roots · 2 subagents")
         term.send("\r")
         term.wait("› other")
-        assert "› beta" in term.text(), term.text()
+        # The draft is back before the conversation.
+        term.wait("› beta")
 
 
 def talks(start):
