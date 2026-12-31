@@ -1,0 +1,261 @@
+/// How the draft is drawn: pastes as markers, tabs as spaces, and rows that break between words.
+namespace dshblood
+
+/// Keeps a character from joining the marker before it. It takes no cell.
+priv const APART: str = "\u{200b}"
+priv const TAB: str = "    "
+
+/// A stretch of the drawn text and the draft's own that it stands for. With `whole`, the cursor
+/// goes only to its ends.
+@derive(Copy)
+priv struct Piece { from: u64, to: u64, real: u64, real_to: u64, whole: bool }
+
+priv struct Drawn { text: str, cursor: u64, pieces: Vec<Piece> }
+
+/// One row: the line it belongs to, and what it shows. The space a row breaks at is not shown.
+@derive(Copy)
+priv struct DraftRow { line: u64, line_end: u64, from: u64, to: u64 }
+
+/// The drawn text, its rows as byte ranges, and the cursor's row and column.
+pub struct DraftRows { text: str, rows: Vec<(u64, u64)>, row: u64, col: u64 }
+
+priv fn Drawn.add(mut d: Drawn, piece: str, real: u64, real_to: u64, whole: bool, cursor: u64) {
+    if real == real_to { return }
+    let start = d.text.len()
+    if start > 0 && (d.text.byte(start - 1) >= 128 || piece.byte(0) >= 128) {
+        let joined = d.text.clone()
+        joined.push(piece)
+        let last = std.text.prev_grapheme(d.text, start)
+        if std.text.next_grapheme(joined, last) != start {
+            d.text.push(APART)
+            let n = d.pieces.len()
+            if !whole && n > 0 { start += APART.len(); d.pieces[n - 1].to = start }
+        }
+    }
+    if cursor == real_to { d.cursor = d.text.len() + piece.len() } else if cursor >= real && cursor < real_to { d.cursor = start + cursor - real }
+    d.text.push(piece)
+    d.pieces.push(Piece { from: start, to: d.text.len(), real, real_to, whole })
+}
+
+/// Adds plain text of the draft, with its tabs and CRLFs drawn.
+priv fn Drawn.plain(mut d: Drawn, c: Composer, from: u64, to: u64) {
+    let at = from
+    let i = from
+    while i < to {
+        let b = c.text.byte(i)
+        let crlf = b == 13 && i + 1 < to && c.text.byte(i + 1) == 10
+        if b != 9 && !crlf { i += 1; continue }
+        d.add(c.text[at..i], at, i, false, c.cursor)
+        let end = if crlf { i + 2 } else { i + 1 }
+        d.add(if crlf { "\n" } else { TAB }, i, end, true, c.cursor)
+        at = end
+        i = end
+    }
+    d.add(c.text[at..to], at, to, false, c.cursor)
+}
+
+priv fn Composer.drawn(c: Composer) -> Drawn {
+    let d = Drawn { text: "", cursor: 0, pieces: [] }
+    if c.folds.len() == 0 && !c.text.contains("\t") && !c.text.contains("\r") {
+        d.text = c.text.clone()
+        d.cursor = c.cursor
+        return d
+    }
+    let at: u64 = 0
+    for f in c.folds {
+        d.plain(c, at, f.from)
+        d.add("[Pasted text ${f.id}: ${f.lines} ${if f.lines == 1 { "line" } else { "lines" }}]", f.from, f.to, true, c.cursor)
+        at = f.to
+    }
+    d.plain(c, at, c.text.len())
+    d
+}
+
+/// The draft's place for one in the drawn text; inside a marker, its nearer end.
+priv fn Drawn.real(d: Drawn, at: u64) -> u64 {
+    if d.pieces.len() == 0 { return at }
+    for p in d.pieces {
+        if at >= p.to { continue }
+        if !p.whole { return p.real + less(at, p.from) }
+        return if at <= p.from || at < p.from + (p.to - p.from) / 2 { p.real } else { p.real_to }
+    }
+    d.pieces[d.pieces.len() - 1].real_to
+}
+
+/// The cursor can be at `at` of the drawn text.
+priv fn Drawn.stop(d: Drawn, at: u64) -> bool {
+    for p in d.pieces { if p.whole && p.from < at && at < p.to { return false } }
+    true
+}
+
+/// The rows of one line. A row breaks after its last space when the next word does not fit; that
+/// space is not drawn. Only a word wider than a row is split.
+priv fn wrap_line(text: str, from: u64, to: u64, width: u64, mut out: Vec<DraftRow>) {
+    let start = from
+    let used: u64 = 0
+    // Just after the last space on this row, or 0, and the width up to there.
+    let open: u64 = 0
+    let before: u64 = 0
+    let spaced = false
+    let at = from
+    while at < to {
+        let one = std.text.cluster_in(text, at, to)
+        let space = one.end == at + 1 && text.byte(at) == 32
+        if used + one.width > width && used > 0 && one.width > 0 {
+            if space && !spaced {
+                out.push(DraftRow { line: from, line_end: to, from: start, to: at })
+                start = one.end
+                used = 0
+                open = 0
+                spaced = true
+                at = one.end
+                continue
+            }
+            if open > start && !space {
+                out.push(DraftRow { line: from, line_end: to, from: start, to: open - 1 })
+                start = open
+                used -= before
+            } else {
+                out.push(DraftRow { line: from, line_end: to, from: start, to: at })
+                start = at
+                used = 0
+            }
+            open = 0
+            // A wide character may still not fit after what followed the space.
+            if used + one.width > width && used > 0 {
+                out.push(DraftRow { line: from, line_end: to, from: start, to: at })
+                start = at
+                used = 0
+            }
+        }
+        used += one.width
+        if space { open = one.end; before = used }
+        spaced = space
+        at = one.end
+    }
+    out.push(DraftRow { line: from, line_end: to, from: start, to })
+}
+
+priv fn draft_rows(text: str, width: u64) -> Vec<DraftRow> {
+    let out: Vec<DraftRow> = []
+    let from: u64 = 0
+    let n = text.len()
+    loop {
+        let to = std.bytes.find_byte(text, from, n, 10)
+        wrap_line(text, from, to, width, mut out)
+        if to >= n { return out }
+        from = to + 1
+    }
+}
+
+priv fn width_of(text: str, from: u64, to: u64) -> u64 { if to > from { std.text.str_width(text[from..to]) } else { 0 } }
+
+/// Where the cursor at `at` is drawn.
+priv fn caret(text: str, rows: Vec<DraftRow>, at: u64, width: u64) -> (u64, u64) {
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        let r = rows[i]
+        if r.line <= at && at <= r.line_end && r.from <= at { return (i, std.num.min<u64>(width_of(text, r.from, at), width)) }
+    }
+    (0, 0)
+}
+
+pub fn Composer.rows(c: Composer, wide: u64) -> DraftRows {
+    let width = std.num.max<u64>(wide, 1)
+    let d = c.drawn()
+    let all = draft_rows(d.text, width)
+    let (row, col) = caret(d.text, all, d.cursor, width)
+    let n = d.text.len()
+    let rows: Vec<(u64, u64)> = []
+    for r in all { rows.push((r.from, r.to)) }
+    // After a full last row the cursor starts a new one, rather than sit on the border.
+    if d.cursor == n && col >= width { rows.push((n, n)); row = rows.len() - 1; col = 0 }
+    DraftRows { text: d.text.clone(), rows, row, col }
+}
+
+/// The place on the nearest row above or below that is closest to the column `aim`, and the column
+/// to aim for next. Nothing past the first and last rows.
+pub fn Composer.beyond(c: Composer, wide: u64, down: bool, aim: Option<u64>) -> Option<(u64, u64)> {
+    let width = std.num.max<u64>(wide, 1)
+    let d = c.drawn()
+    let n = d.text.len()
+    let rows = draft_rows(d.text, width)
+    let (row, col) = caret(d.text, rows, d.cursor, width)
+    if d.cursor == n && col >= width { row = rows.len(); col = 0 }
+    let goal = aim ?? col
+    loop {
+        if if down { row + 1 >= rows.len() } else { row == 0 } { return .None }
+        row = if down { row + 1 } else { row - 1 }
+        let r = rows[row]
+        // Places on this row end where the next row of the same line begins.
+        let limit = if row + 1 < rows.len() && rows[row + 1].line == r.line { rows[row + 1].from } else { r.line_end + 1 }
+        let at = r.from
+        let used: u64 = 0
+        let best = Option<u64>.None
+        while at < limit {
+            let full = at == n && used >= width
+            if !full && d.stop(at) {
+                if used <= goal { best = .Some(at) } else { if best.is_none() { best = .Some(at) }; break }
+            }
+            if at >= r.line_end { break }
+            let one = std.text.cluster_in(d.text, at, r.line_end)
+            used += one.width
+            at = one.end
+        }
+        if best is .Some(stop) { return .Some((d.real(stop), goal)) }
+    }
+}
+
+/// The rows of a text that is only read.
+pub fn wrapped_rows(text: str, width: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for r in draft_rows(text, width) { out.push((r.from, r.to)) }
+    out
+}
+
+pub fn DraftRows.empty() -> DraftRows { DraftRows { text: "", rows: [], row: 0, col: 0 } }
+
+/// The rows as they are copied. A row that broke inside a word goes on in the next.
+pub fn DraftRows.lines(d: DraftRows) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for i in 0..d.rows.len() {
+        let (from, to) = d.rows[i]
+        let whole = i + 1 < d.rows.len() && d.rows[i + 1].0 == to
+        out.push(Line { text: d.text[from..to].clone(), lead: 0, join: if whole { .Some("") } else { .None }, shown: true })
+    }
+    out
+}
+
+/// Selected bytes `from..to` of the drawn text, and those of the draft they stand for.
+@derive(Copy)
+pub struct Span { from: u64, to: u64, real: u64, real_to: u64 }
+
+pub fn DraftRows.span(d: DraftRows, a: Cell, b: Cell) -> Option<Span> {
+    if a.row >= d.rows.len() || b.row >= d.rows.len() { return .None }
+    let (a_from, a_to) = d.rows[a.row]
+    let (b_from, b_to) = d.rows[b.row]
+    let from = byte_at(d.text, a_from, a_to, a.col, false)
+    let to = byte_at(d.text, b_from, b_to, b.col, true)
+    if from >= to { return .None }
+    .Some(Span { from, to, real: from, real_to: to })
+}
+
+/// What is between two places on the screen. A marker or a tab counts whole.
+pub fn Composer.span(c: Composer, width: u64, a: Cell, b: Cell) -> Option<Span> {
+    let .Some(s) = c.rows(width).span(a, b) else { return .None }
+    for p in c.drawn().pieces {
+        if p.to <= s.from || p.from >= s.to { continue }
+        if p.whole { s.from = std.num.min<u64>(s.from, p.from); s.to = std.num.max<u64>(s.to, p.to) }
+        if s.from >= p.from { s.real = p.real + (s.from - p.from) }
+        if s.to >= p.to { s.real_to = p.real_to } else { s.real_to = p.real + (s.to - p.from) }
+    }
+    .Some(s)
+}
+
+/// The place in the draft of a click.
+pub fn Composer.at_cell(c: Composer, width: u64, at: Cell) -> u64 {
+    let d = c.rows(width)
+    let (from, to) = d.rows[std.num.min<u64>(at.row, d.rows.len() - 1)]
+    c.drawn().real(byte_at(d.text, from, to, at.col, false))
+}

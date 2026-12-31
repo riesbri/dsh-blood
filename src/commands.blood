@@ -1,0 +1,110 @@
+/// Commands that need only the screen, and the choices some of them offer.
+namespace dshblood
+
+/// Runs a command that asks nothing of Harness. False if it is not one.
+pub fn App.command(mut app: App, name: str, rest: str) -> bool {
+    match name {
+        "/help" => app.help = true,
+        "/clear" => { app.clear(); if !app.viewing() { app.post.push(("cleared", "")) } },
+        "/thinking" => if rest.len() > 0 { app.set_thinking(rest) } else { app.open_thinking() },
+        // Ctrl+O is only for a moment, so it is not kept.
+        "/view" => { app.set_display(rest); if one_of(rest, ["focus", "normal", "detailed"]) { app.prefer("view", rest) } },
+        "/diffs" => app.set_diffs(rest),
+        "/steps" => app.set_steps(rest),
+        "/history" => app.open_history(),
+        "/find" => app.open_find(rest),
+        "/theme" => app.set_theme(rest),
+        "/enter" => app.set_enter(rest),
+        "/voice" => app.set_voice(rest),
+        "/context" => app.gauge(.Context, rest),
+        "/cache" => app.gauge(.Cache, rest),
+        "/usage" => app.show_panel(.Usage),
+        "/session" => app.show_panel(.Session),
+        "/older" => app.open_leaf("{\"page\":\"older\"}", "Saved transcript · /older"),
+        "/turns" => app.open_leaf("{\"page\":\"turns\"}", "Turns · saved outline"),
+        "/detach" => app.detach(),
+        "/settings" => app.open_setup(),
+        "/work" => app.open_board(),
+        "/todos" => app.show_panel(.Todos),
+        "/status" => app.log.note("model ${app.route.model} · directory ${app.cwd} · session ${app.session}"),
+        _ => return false,
+    }
+    true
+}
+
+/// `/context` and `/cache`: what the footer shows, and the panel behind it.
+priv fn App.gauge(mut app: App, about: About, rest: str) {
+    let context = about == .Context
+    if rest == "dashboard" { app.show_panel(about); return }
+    let shown = if context { app.show_context } else { app.show_cache }
+    if rest == "toggle" {
+        if context { app.show_context = !shown } else { app.show_cache = !shown }
+        app.prefer(if context { "context" } else { "cache" }, if shown { "off" } else { "on" })
+        app.say("${if context { "Context meter" } else { "Cache rate" }}: ${if shown { "off" } else { "on" }}", ACCENT)
+        return
+    }
+    let name = if context { "/context" } else { "/cache" }
+    if rest.len() > 0 { app.say("Usage: $name", WARN); return }
+    let (label, what, more) = if context {
+        ("Toggle meter", "Show occupancy on the right of the footer", "Estimate, composition and capacity caveats")
+    } else {
+        ("Toggle CH", "Show cache hit rate between directory and tokens", "Cached reads, writes, uncached input and caveats")
+    }
+    let mark = if shown { "On" } else { "Off" }
+    app.list.open(if context { .Context } else { .Cache }, [
+        Choice { value: "$name toggle", label: label.clone(), mark: mark.clone(), detail: what.clone() },
+        Choice { value: "$name dashboard", label: "Dashboard", mark: "", detail: more.clone() },
+    ], "")
+}
+
+/// `/enter`: what Enter does while a turn runs.
+priv fn App.set_enter(mut app: App, mode: str) {
+    if mode == "steer" || mode == "queue" {
+        app.steers = mode == "steer"
+        app.prefer("enter", mode)
+        app.say(if app.steers { "Enter steers the running turn" } else { "Enter queues a follow-up turn" }, ACCENT)
+        return
+    }
+    if mode.len() > 0 { app.say("Usage: /enter [queue|steer]", WARN); return }
+    app.list.open(.Enter, [
+        Choice { value: "/enter steer", label: "steer", mark: if app.steers { "✓ current" } else { "" }, detail: "Enter joins the running turn at its next step" },
+        Choice { value: "/enter queue", label: "queue", mark: if app.steers { "" } else { "✓ current" }, detail: "Enter queues a follow-up turn while one runs" },
+    ], "")
+    app.list.at = if app.steers { 0 } else { 1 }
+}
+
+/// Harness's permission presets: opens the list, or takes the next one if Alt+P asked. Returns the
+/// command that changes it.
+pub fn App.permissions(mut app: App, params: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let current = params.str_or("current", "")?
+    let items: Vec<Choice> = []
+    let at = Option<u64>.None
+    if params.get_field("options")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(one) {
+            let value = one.str_or("value", "")?
+            let sandbox = one.str_or("sandbox", "")?
+            let what = one.str_or("description", "")?.replace("\n", " ")
+            let free = sandbox != "read-only" && sandbox != "workspace-write"
+            if value == current { at = .Some(items.len()) }
+            items.push(Choice {
+                value: "/permission $value", label: one.str_or("name", value)?, mark: if value == current { "✓ current" } else { "" },
+                detail: if !free { what } else if what.len() > 0 { "unrestricted · $what" } else { "unrestricted" },
+            })
+        }
+    }
+    if app.next_permission {
+        app.next_permission = false
+        let n = items.len()
+        let .Some(i) = at else {
+            app.say("Current permissions are not in Harness's preset catalog · use /permissions", WARN)
+            return .None
+        }
+        if n == 1 { app.say("Only one permission preset is available: $current", ACCENT); return .None }
+        return .Some(items[(i + 1) % n].value.clone())
+    }
+    if app.list.kind != .Permissions { return .None }
+    app.list.open(.Permissions, move items, "No permission presets available")
+    app.list.at = at ?? 0
+    .None
+}

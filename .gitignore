@@ -1,0 +1,7 @@
+.toolchain/
+.blood/
+/build/
+__pycache__/
+.venv/
+.DS_Store
+tests/fixtures/huge.jsonl

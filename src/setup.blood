@@ -1,0 +1,442 @@
+/// `/settings`: dshblood's own choices, and a few of Harness's. The plugin says which ones Harness has,
+/// where each value comes from and what it can be.
+namespace dshblood
+
+priv struct SetChoice { value: str, label: str, detail: str, mark: str }
+
+priv struct SetRow {
+    id: str
+    group: str
+    name: str
+    value: str
+    detail: str
+    /// Where the value comes from; empty for what has no layers.
+    source: str
+    about: str
+    /// Why it cannot be changed here.
+    locked: str
+    revision: str
+    choices: Vec<SetChoice>
+    /// It takes a number that is not listed, or several choices at once.
+    typed: bool
+    many: bool
+}
+
+pub struct Setup {
+    up: bool
+    since: u64
+    /// Harness's settings have arrived, or why not.
+    known: bool
+    trouble: str
+    rows: Vec<SetRow>
+    query: str
+    at: str
+    /// The choices of the selected row are on screen; `pick` is the highlighted one.
+    editing: bool
+    pick: u64
+    typed: str
+    notice: Option<(str, terminal.Color)>
+    asked: bool
+}
+
+pub fn Setup.new() -> Setup {
+    Setup { up: false, since: 0, known: false, trouble: "", rows: [], query: "", at: "", editing: false, pick: 0, typed: "", notice: .None, asked: false }
+}
+
+/// Rows of the transcript for one report of the wheel, at most.
+priv const WHEEL_MOST: u64 = 3
+
+/// dshblood's own: its name in the file, its name on screen, and what it does.
+priv const OWN: [(str, str, str); 4] = [
+    ("mouse", "Mouse", "On: click, hover, drag to copy and scroll. Scroll only: just the wheel. Off: the terminal keeps the mouse for its own selection; its wheel may then act as ↑↓."),
+    ("scroll_rows", "Scroll speed", "Transcript and composer rows per wheel report. Most terminals already send several reports per notch."),
+    ("subagent_list", "Subagent list", "List running subagents and workflows below the prompt. /work shows them either way."),
+    ("whale", "Welcome whale", "Show the whale once on an empty launch or /new, never on resume."),
+]
+
+pub fn App.open_setup(mut app: App) {
+    app.setup = Setup { up: true, since: std.perf.now_ns(), ..Setup.new() }
+    app.read_setup(false)
+}
+
+/// Asks Harness for its settings; `open` when a list of models is on screen.
+priv fn App.read_setup(mut app: App, open: bool) { app.post.push(("settings", ",\"open\":$open")) }
+
+pub fn App.show_settings(mut app: App, params: std.json.Cursor) fails { std.json.Bad } {
+    if !app.setup.up { return }
+    let rows: Vec<SetRow> = []
+    if params.get_field("rows")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(one) { rows.push(SetRow.read(one)?) }
+    }
+    let picked = app.setup.picked()
+    app.setup.rows = move rows
+    app.setup.known = true
+    app.setup.trouble = ""
+    if app.setup.row().is_none() { app.setup.editing = false }
+    // Never one of dshblood's own by itself: an Enter typed while these were on their way must not change it.
+    let ids = app.setup_ids()
+    if !ids.contains(app.setup.at) { app.setup.at = if ids.len() > 0 { ids[0].clone() } else { "" }; if app.setup.row().is_none() { app.setup.at = "" } }
+    if !app.setup.editing { return }
+    let shown = app.setup.offered()
+    for i in 0..shown.len() { if picked is .Some(v) && shown[i].value == v { app.setup.pick = i } }
+    app.setup.pick = std.num.min<u64>(app.setup.pick, less(shown.len(), 1))
+}
+
+priv fn SetRow.read(one: std.json.Cursor) -> SetRow fails { std.json.Bad } {
+    let choices: Vec<SetChoice> = []
+    if one.get_field("choices")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(c) {
+            choices.push(SetChoice { value: c.str_or("value", "")?, label: c.str_or("label", "")?, detail: c.str_or("detail", "")?, mark: c.str_or("mark", "")? })
+        }
+    }
+    SetRow {
+        id: one.str_or("id", "")?, group: one.str_or("group", "")?, name: one.str_or("name", "")?, value: one.str_or("value", "")?,
+        detail: one.str_or("detail", "")?, source: one.str_or("source", "")?, about: one.str_or("about", "")?, locked: one.str_or("locked", "")?,
+        revision: one.str_or("revision", "")?, choices: move choices, typed: one.bool_or("typed", false)?, many: one.bool_or("many", false)?,
+    }
+}
+
+/// What became of a change.
+pub fn App.settled(mut app: App, bad: str) {
+    app.setup.asked = false
+    if !app.setup.up { if bad.len() > 0 { app.say("Setting not changed: $bad", WARN) }; return }
+    app.setup.notice = if bad.len() > 0 { .Some((bad.clone(), WARN)) } else { .None }
+    if bad.len() == 0 && app.setup.row() is .Some(i) && !app.setup.rows[i].many { app.setup.editing = false }
+}
+
+/// The settings cannot be read; dshblood's own still work.
+pub fn App.setup_failed(mut app: App, why: str) { app.setup.known = true; app.setup.asked = false; app.setup.trouble = why.clone() }
+
+priv fn Setup.row(u: Setup) -> Option<u64> {
+    for i in 0..u.rows.len() { if u.rows[i].id == u.at { return .Some(i) } }
+    .None
+}
+
+fn has_words(text: str, query: str) -> bool {
+    let low = text.lower()
+    for word in query.lower().split(" ") { if !low.contains(word) { return false } }
+    true
+}
+
+/// What can be selected, in the order drawn: Harness's subagents and providers, then dshblood's own.
+fn App.setup_ids(app: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in app.setup.rows { if has_words("${r.group} ${r.name} ${r.detail} ${r.about}", app.setup.query) { out.push(r.id.clone()) } }
+    for (id, name, about) in OWN { if has_words("interface $name $about", app.setup.query) { out.push(id.clone()) } }
+    out
+}
+
+/// The choices on screen: those that match what is typed, or the number itself.
+fn Setup.offered(u: Setup) -> Vec<SetChoice> {
+    let out: Vec<SetChoice> = []
+    let .Some(i) = u.row() else { return out }
+    let r = u.rows[i]
+    for c in r.choices { if !r.many || has_words("${c.label} ${c.detail}", u.typed) { out.push(c.clone()) } }
+    if r.typed && u.typed.len() > 0 {
+        let listed = false
+        for c in out { if c.value == u.typed { listed = true } }
+        if !listed { out.push(SetChoice { value: u.typed.clone(), label: "${u.typed} at once", detail: "Your number", mark: "" }) }
+    }
+    out
+}
+
+priv fn Setup.picked(u: Setup) -> Option<str> {
+    if !u.editing { return .None }
+    let shown = u.offered()
+    if u.pick < shown.len() { .Some(shown[u.pick].value.clone()) } else { .None }
+}
+
+pub fn App.setup_key(mut app: App, code: u32, mods: u8) {
+    let cancel = (mods & terminal.MOD_CTRL) != 0 && code == 'c'
+    if code == terminal.KEY_ESCAPE || cancel {
+        if app.setup.editing { app.setup.editing = false; app.setup.typed = ""; app.setup.notice = .None } else { app.setup = Setup.new() }
+        return
+    }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if ctrl && code == 'u' { app.setup_type(""); return }
+    if ctrl && code != 'n' && code != 'p' { return }
+    if code == terminal.KEY_F1 + 4 { app.setup.known = false; let many = app.setup.editing; app.read_setup(many); return }
+    let up = code == terminal.KEY_UP || code == terminal.KEY_PAGE_UP || (ctrl && code == 'p')
+    let down = code == terminal.KEY_DOWN || code == terminal.KEY_PAGE_DOWN || (ctrl && code == 'n')
+    if up || down { app.setup_step(down, if code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN { 8 } else { 1 }); return }
+    if code == terminal.KEY_ENTER { app.setup_enter(); return }
+    let text = if app.setup.editing { app.setup.typed.clone() } else { app.setup.query.clone() }
+    if code == terminal.KEY_BACKSPACE { let _ = text.len() > 0 && cut_last(mut text) }
+    else if typed(code) is .Some(piece) {
+        let .Some(i) = app.setup.row() else { if !app.setup.editing { text.push(piece) }; app.setup_type(text); return }
+        if app.setup.editing && app.setup.rows[i].many && piece == " " && text.len() == 0 { app.setup_enter(); return }
+        if app.setup.editing && !app.setup.rows[i].many && (!app.setup.rows[i].typed || code < '0' || code > '9' || (code == '0' && text.len() == 0) || text.len() >= 3) { return }
+        text.push(piece)
+    } else { return }
+    app.setup_type(text)
+}
+
+fn cut_last(mut text: str) -> bool {
+    text = text[0..text.floor_char_boundary(text.len() - 1)].clone()
+    true
+}
+
+/// `text` is what is searched for, or the number that was typed.
+priv fn App.setup_type(mut app: App, text: str) {
+    app.setup.notice = .None
+    if app.setup.editing {
+        app.setup.typed = text.clone()
+        app.setup.pick = 0
+        let shown = app.setup.offered()
+        for i in 0..shown.len() { if shown[i].value == app.setup.typed { app.setup.pick = i } }
+        return
+    }
+    app.setup.query = text.clone()
+    let ids = app.setup_ids()
+    app.setup.at = if ids.len() > 0 { ids[0].clone() } else { "" }
+}
+
+pub fn App.setup_step(mut app: App, down: bool, by: u64) {
+    app.setup.notice = .None
+    if app.setup.editing {
+        let n = app.setup.offered().len()
+        app.setup.pick = if down { std.num.min<u64>(app.setup.pick + by, less(n, 1)) } else { less(app.setup.pick, by) }
+        return
+    }
+    let ids = app.setup_ids()
+    if ids.len() == 0 { return }
+    let at: u64 = 0
+    let known = false
+    for i in 0..ids.len() { if ids[i] == app.setup.at { at = i; known = true } }
+    let next = if !known { 0 } else if down { std.num.min<u64>(at + by, ids.len() - 1) } else { less(at, by) }
+    app.setup.at = ids[next].clone()
+}
+
+/// A click selects a row, and does with it what Enter does.
+pub fn App.click_setup(mut app: App, i: u64) {
+    if app.setup.editing { app.setup.pick = i } else { let ids = app.setup_ids(); if i >= ids.len() { return }; app.setup.at = ids[i].clone() }
+    app.setup_enter()
+}
+
+priv fn App.setup_enter(mut app: App) {
+    if app.setup.asked { return }
+    let .Some(i) = app.setup.row() else { let id = app.setup.at.clone(); app.next_own(id); return }
+    if app.setup.editing {
+        let .Some(value) = app.setup.picked() else { return }
+        app.setup.asked = true
+        app.setup.notice = .None
+        let (id, revision) = (app.setup.rows[i].id.clone(), app.setup.rows[i].revision.clone())
+        app.post.push(("set", ",\"id\":${quoted(id)},\"value\":${quoted(value)},\"revision\":${quoted(revision)}"))
+        return
+    }
+    let many = app.setup.rows[i].many
+    if app.setup.rows[i].locked.len() > 0 { app.setup.notice = .Some(("Read-only: ${app.setup.rows[i].locked}", WARN)); return }
+    if app.setup.rows[i].choices.len() == 0 && !many { app.setup.notice = .Some(("Allow a model first", ACCENT)); return }
+    app.setup.editing = true
+    app.setup.typed = ""
+    app.setup.pick = 0
+    app.setup.notice = .None
+    if many { app.read_setup(true); return }
+    for k in 0..app.setup.rows[i].choices.len() { if app.setup.rows[i].choices[k].mark.len() > 0 { app.setup.pick = k } }
+}
+
+/// Moves one of dshblood's own to its next value.
+priv fn App.next_own(mut app: App, id: str) {
+    let next = match id {
+        "mouse" => match app.pointer { .On => "scroll", .Scroll => "off", .Off => "on" },
+        "scroll_rows" => match app.wheel_rows { 1 => "2", 2 => "3", _ => "1" },
+        "subagent_list" => if app.lists_crew { "off" } else { "on" },
+        "whale" => if app.whale.enabled { "off" } else { "on" },
+        _ => return,
+    }
+    app.setup.notice = .None
+    app.set_own(id, next)
+    app.prefer(id, next)
+}
+
+pub fn App.set_own(mut app: App, id: str, value: str) {
+    match id {
+        "mouse" => app.pointer = match value { "scroll" => .Scroll, "off" => .Off, _ => .On },
+        "scroll_rows" => app.wheel_rows = std.num.max<u64>(std.num.min<u64>(std.num.parse_u64(value) ?? 1, WHEEL_MOST), 1),
+        "whale" => {
+            app.whale.enabled = value != "off"
+            // Turned on in an empty session, it plays once the settings are closed.
+            if app.whale.enabled { app.whale.start() } else { app.whale.hide() }
+        },
+        _ => app.lists_crew = value != "off",
+    }
+}
+
+priv fn App.own_value(app: App, id: str) -> str {
+    match id {
+        "mouse" => match app.pointer { .On => "On", .Scroll => "Scroll only", .Off => "Off" },
+        "scroll_rows" => if app.wheel_rows == 1 { "1 row" } else { "${app.wheel_rows} rows" },
+        "whale" => if app.whale.enabled { "On" } else { "Off" },
+        _ => if app.lists_crew { "On" } else { "Off" },
+    }
+}
+
+/// `text` in a column of `to`; without one, as it is.
+fn padded(text: str, to: u64) -> str {
+    if to == 0 { return text.clone() }
+    let shown = truncate(text, to)
+    "$shown${spaces(to - std.text.str_width(shown))}"
+}
+
+/// A row that is selected, and what is under its name in the list.
+fn set_line(here: bool, name: str, value: str, tail: str, color: terminal.Color, width: u64) -> Ink {
+    let back = ground(here)
+    let ink = pointer(here)
+    let title = terminal.Style { fg: TEXT, ..back }
+    ink.push(truncate(name, less(width, 2)), if here { bold(title) } else { title })
+    ink.push(truncate(value, less(width, ink.width() + std.text.str_width(tail))), terminal.Style { fg: SUBDUED, ..back })
+    ink.push(spaces(less(width, ink.width() + std.text.str_width(tail))), back)
+    if ink.width() + std.text.str_width(tail) <= width { ink.push(tail, terminal.Style { fg: color, ..back }) }
+    ink
+}
+
+/// Rows, the choice each belongs to, and whether that one is selected.
+struct SetLine { line: Ink, row: Option<u64>, here: bool }
+
+fn App.setup_lines(app: App, width: u64) -> Vec<SetLine> {
+    let out: Vec<SetLine> = []
+    let u = app.setup
+    if u.editing && u.row() is .Some(i) {
+        let shown = u.offered()
+        let names: u64 = 0
+        let marks: u64 = 0
+        for c in shown { names = std.num.max<u64>(names, std.text.str_width(c.label)); marks = std.num.max<u64>(marks, std.text.str_width(c.mark)) }
+        names = std.num.min<u64>(names, width / 2)
+        for k in 0..shown.len() {
+            let c = shown[k]
+            let here = k == u.pick
+            let back = ground(here)
+            let ink = pointer(here)
+            if u.rows[i].many { ink.push(if c.mark.len() > 0 { "[✓] " } else { "[ ] " }, terminal.Style { fg: if c.mark.len() > 0 { GOOD } else { MUTED }, ..back }) }
+            let name = terminal.Style { fg: TEXT, ..back }
+            let label = truncate(c.label, names)
+            ink.push(label, if here { bold(name) } else { name })
+            ink.push(spaces(names - std.text.str_width(label) + 2), back)
+            if marks > 0 && !u.rows[i].many {
+                let mark = if c.mark.len() > 0 { "✓ ${c.mark}" } else { "" }
+                ink.push(mark, terminal.Style { fg: GOOD, ..back })
+                ink.push(spaces(marks + 4 - std.text.str_width(mark)), back)
+            }
+            ink.push(truncate(c.detail, less(width, ink.width())), terminal.Style { fg: if here { SUBDUED } else { MUTED }, ..back })
+            ink.push(spaces(less(width, ink.width())), back)
+            out.push(SetLine { line: move ink, row: .Some(k), here })
+        }
+        return out
+    }
+    let group = ""
+    let ids = app.setup_ids()
+    // The values stand in one column, and below the names only where there is no room beside them.
+    let wide = width >= 60
+    let names: u64 = 0
+    for (_, name, _) in OWN { names = std.num.max<u64>(names, std.text.str_width(name)) }
+    for r in u.rows { names = std.num.max<u64>(names, std.text.str_width(r.name)) }
+    names = if wide { std.num.min<u64>(names, width / 2) } else { 0 }
+    for k in 0..ids.len() {
+        let here = ids[k] == u.at
+        let found: Option<u64> = .None
+        for i in 0..u.rows.len() { if u.rows[i].id == ids[k] { found = .Some(i) } }
+        let section = if found is .Some(i) { u.rows[i].group.clone() } else { "Interface" }
+        if section != group { out.push(SetLine { line: Ink.of("  $section", bold(fg(ACCENT))), row: .None, here: false }); group = section }
+        if found is .Some(i) {
+            let r = u.rows[i]
+            let color = if r.source == "External" { WARN } else if r.source == "Custom" { ACCENT } else { MUTED }
+            let more = if r.detail.len() > 0 { " · ${r.detail}" } else { "" }
+            if wide || r.source.len() == 0 { out.push(SetLine { line: set_line(here, padded(r.name, names), "  ${r.value}$more", if r.source.len() > 0 { "  ${r.source}" } else { "" }, color, width), row: .Some(k), here }); continue }
+            out.push(SetLine { line: set_line(here, r.name, "", r.source, color, width), row: .Some(k), here })
+            let back = ground(here)
+            let under = Ink.of("  ", back)
+            under.push(truncate("${r.value}$more", less(width, 2)), terminal.Style { fg: if here { SUBDUED } else { MUTED }, ..back })
+            under.push(spaces(less(width, under.width())), back)
+            out.push(SetLine { line: move under, row: .Some(k), here })
+        } else {
+            for (id, name, _) in OWN { if id == ids[k] { out.push(SetLine { line: set_line(here, padded(name, names), "  ‹ ${app.own_value(id)} ›", "", MUTED, width), row: .Some(k), here }) } }
+        }
+    }
+    out
+}
+
+/// What the selected setting does.
+fn App.setup_about(app: App) -> str {
+    let u = app.setup
+    if u.row() is .Some(i) {
+        // More than this many at once comes with a warning.
+        if u.editing && u.rows[i].typed && u.picked() is .Some(v) && (std.num.parse_u64(v) ?? 0) > 32 {
+            return "That is a lot at once: expect provider rate limits, and costs that add up quickly."
+        }
+        return u.rows[i].about.clone()
+    }
+    for (id, _, about) in OWN { if id == u.at { return about.clone() } }
+    ""
+}
+
+pub fn App.draw_setup(app: App, mut g: terminal.Grid, mut spots: Spots, now: u64) {
+    if !app.setup.up { return }
+    let u = app.setup
+    terminal.hide_cursor(mut g)
+    veil(mut g)
+    let w = std.num.min<u64>(g.cols - 2, if u.editing { 84 } else { 96 })
+    let room = w - 4
+    let none = Ink.new()
+    let index = u.row()
+    let many = u.editing && index is .Some(i) && u.rows[i].many
+    let finds = !u.editing || many
+    let top = Block.new()
+    if finds {
+        let text = if u.editing { u.typed.clone() } else { u.query.clone() }
+        top.put("⌕ ", fg(ACCENT))
+        if text.len() > 0 { top.put(truncate(text, less(room, 3)), fg(TEXT)) } else { top.put(if many { "Search models…" } else { "Search settings…" }, fg(MUTED)) }
+        top.end_row()
+    } else if index is .Some(i) {
+        let r = u.rows[i]
+        top.put(truncate(if r.detail.len() > 0 { r.detail } else { r.group }, room), bold(fg(ACCENT)))
+        top.end_row()
+        top.put("Current: ", fg(MUTED))
+        top.put(truncate("${r.value}${if r.source.len() > 0 { " · ${r.source}" } else { "" }}", less(room, 9)), fg(if r.source == "Custom" { ACCENT } else { TEXT }))
+        top.end_row()
+    }
+    top.put(repeat("─", room), fg(CHROME))
+    top.end_row()
+    let said = if !u.known { "${spinner(u.since, now)} Reading settings from Harness…" } else if u.trouble.len() > 0 { "Settings unavailable: ${u.trouble}" } else { "" }
+    if said.len() > 0 { let _ = wrap(mut top, Ink.of(said, fg(if u.trouble.len() > 0 { WARN } else { MUTED })), room, none, none) }
+    let lines = app.setup_lines(room)
+    if lines.len() == 0 { top.put(if many { "No models match this search." } else { "No settings match this search." }, fg(MUTED)); top.end_row() }
+    let tail = Block.new()
+    tail.put(repeat("─", room), fg(CHROME))
+    tail.end_row()
+    if u.asked { tail.put("Applying…", fg(MUTED)); tail.end_row() }
+    if u.notice is .Some((text, color)) { let _ = wrap(mut tail, Ink.of(text, fg(color)), room, none, none) }
+    let _ = wrap(mut tail, Ink.of(app.setup_about(), fg(MUTED)), room, none, none)
+    if index is .Some(i) && !u.editing && u.rows[i].locked.len() > 0 { let _ = wrap(mut tail, Ink.of("Read-only: ${u.rows[i].locked}", fg(WARN)), room, none, none) }
+    // The list gives way first, but keeps the selected entry in view.
+    let inner = std.num.min<u64>(top.height() + lines.len() + tail.height(), g.rows - 2)
+    let below = std.num.min<u64>(tail.height(), std.num.max<u64>(less(inner, top.height() + lines.len()), std.num.min<u64>(2, less(inner, top.height() + 2))))
+    let page = less(inner, top.height() + below)
+    let last: u64 = 0
+    for k in 0..lines.len() { if lines[k].here { last = k } }
+    let from = std.num.min<u64>(less(last + 1, page), less(lines.len(), page))
+    // The first entry brings its heading into view.
+    if last < page { from = 0 }
+    let h = inner + 2
+    let (x, y) = ((g.cols - w) / 2, (g.rows - h) / 3)
+    let title = if u.editing && index is .Some(i) { if many { "Subagent models" } else { u.rows[i].name.clone() } } else { "Settings" }
+    let keys: Vec<(str, str)> = []
+    if !u.editing { keys = [("↑↓", " navigate"), ("enter", " change"), ("f5", " refresh"), ("esc", " close")] }
+    else if many { keys = [("enter", " allow or remove"), ("f5", " refresh"), ("esc", " back")] }
+    else if index is .Some(i) && u.rows[i].typed { keys = [("↑↓", " select or type a number"), ("enter", " apply"), ("esc", " back")] }
+    else { keys = [("↑↓", " select"), ("enter", " apply"), ("esc", " back")] }
+    draw_frame(mut g, mut spots, area_of(x, y, w, h), title, "", keys)
+    let row = y + 1
+    for k in 0..std.num.min<u64>(top.height(), inner) { top.draw_in(mut g, mut spots, k, Window { x: x + 2, y: row, cols: room, page: 1, top: 0, total: 1 }); row += 1 }
+    for k in 0..std.num.min<u64>(page, lines.len() - from) {
+        let one = lines[from + k]
+        draw_ink(mut g, x + 2, row, room, one.line)
+        if one.row is .Some(i) { spots.add(x + 2, row, room, .Row(i), i) }
+        row += 1
+    }
+    // With a single row left, what is said there matters more than the line above it.
+    let skip: u64 = if below == 1 && tail.height() > 1 { 1 } else { 0 }
+    for k in skip..skip + below { tail.draw_in(mut g, mut spots, k, Window { x: x + 2, y: row, cols: room, page: 1, top: 0, total: 1 }); row += 1 }
+    if finds { terminal.set_cursor(mut g, x + 4 + std.text.str_width(truncate(if u.editing { u.typed } else { u.query }, less(room, 3))), y + 1, true) }
+}

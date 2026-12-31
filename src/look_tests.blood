@@ -1,0 +1,246 @@
+/// Views, and what a click opens.
+namespace dshblood
+
+/// Two runs of one turn with a reply between them, then a last reply.
+priv fn two_runs() -> App {
+    let app = App.new("~")
+    app.log.user("go")
+    app.log.begin_turn()
+    app.log.call("1", "read_file", "{\"path\": \"a.py\", \"limit\": 5}")
+    app.log.result("1", "one\ntwo\nthree\n", false, .None)
+    app.log.call("2", "bash", "{\"command\": \"make\"}")
+    app.log.result("2", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10", false, .None)
+    app.log.settle(wrote("", "Interim words."))
+    app.log.call("3", "bash", "{\"command\": \"false\"}")
+    app.log.result("3", "boom", true, .None)
+    app.log.settle(wrote("", "All done."))
+    app
+}
+
+priv fn screen(mut app: App) -> str {
+    let g = terminal.new_grid(80, 40)
+    app.draw(mut g, 1)
+    let out = ""
+    for y in 0..g.rows {
+        for x in 0..g.cols { if terminal.cell_width(g, x, y) > 0 { out.push(terminal.cell_text(g, x, y)) } }
+        out.push("\n")
+    }
+    out
+}
+
+/// Presses and releases at one place. Returns whether something in the transcript opened or closed.
+priv fn clicked(mut app: App, p: Press) -> bool {
+    let before = app.log.revision
+    let acts: Vec<Act> = []
+    app.press(p)
+    app.release(terminal.new_grid(80, 40), p, mut acts)
+    app.log.revision != before
+}
+
+/// Clicks column `x` of the first row that contains `text`.
+priv fn click_on(mut app: App, text: str, x: u64) -> bool {
+    let rows = screen(mut app).split("\n")
+    let at: u64 = if app.mouse.acted is .Some(p) { p.at } else { 0 }
+    for y in 0..rows.len() { if rows[y].contains(text) { return clicked(mut app, Press { x, y, at: at + SECOND_NS }) } }
+    false
+}
+
+test "a click opens a run, a call and its result, and closes them again" {
+    let app = two_runs()
+    let first = screen(mut app)
+    assert first.contains("● Read 1 file, ran 1 shell command") && !first.contains("Bash make")
+    assert click_on(mut app, "● Read 1 file", 30)
+    let open = screen(mut app)
+    assert open.contains("  ◇ Read File a.py") && open.contains("    ⎿ Read 3 lines") && open.contains("    ⎿ l1 · 10 lines")
+    // Only a call's icon and gutter open it, so its words can be selected.
+    assert !click_on(mut app, "Bash make", 12)
+    assert click_on(mut app, "Bash make", 3)
+    let full = screen(mut app)
+    assert full.contains("    ┆ command: make") && full.contains("      l10") && full.contains("▴ collapse · 10 lines")
+    // Another call closes this one.
+    assert click_on(mut app, "⎿ Read 3 lines", 40)
+    let other = screen(mut app)
+    assert other.contains("    ┆ limit: 5") && other.contains("      three") && !other.contains("l10")
+    assert click_on(mut app, "▴ collapse", 20) && click_on(mut app, "● Read 1 file", 2)
+    assert screen(mut app) == first
+}
+
+test "a second click right after the first does not undo it" {
+    let app = two_runs()
+    let _ = screen(mut app)
+    let y = app.log.tops[2].top
+    assert clicked(mut app, Press { x: 3, y, at: SECOND_NS }) && !clicked(mut app, Press { x: 4, y, at: SECOND_NS + 1 })
+    assert app.log.is_open(2)
+}
+
+test "focus makes one run of a turn, and opens it whole" {
+    let app = two_runs()
+    app.set_display("focus")
+    let shut = screen(mut app)
+    assert shut.contains("● Read 1 file, ran 2 shell commands · 1 failed") && !shut.contains("Interim") && shut.contains("● All done.")
+    assert app.log.runs().len() == 1
+    let height = app.log.height()
+    assert click_on(mut app, "● Read 1 file", 10)
+    let open = screen(mut app)
+    assert open.contains("● Interim words.") && open.contains("Bash make") && open.contains("Bash false")
+    assert click_on(mut app, "● Read 1 file", 10) && screen(mut app) == shut && app.log.height() == height
+}
+
+test "the detailed view opens every run, and Ctrl+O goes back to the one before" {
+    let app = two_runs()
+    app.set_display("focus")
+    let shut = screen(mut app)
+    app.flip_detailed()
+    let all = screen(mut app)
+    assert all.contains("l8") && !all.contains("l9") && all.contains("… +2 lines · click to expand") && app.log.runs().len() == 2
+    app.flip_detailed()
+    assert app.log.look.display == .Focus && screen(mut app) == shut
+}
+
+test "a layout after changes is that of a fresh one" {
+    let app = two_runs()
+    app.set_display("focus")
+    let _ = app.log.layout(60)
+    app.log.call("4", "edit", "{\"path\": \"b\", \"new_string\": \"x\\ny\"}")
+    let _ = app.log.layout(60)
+    app.log.result("4", "ok", false, .None)
+    let height = app.log.layout(60)
+    let again = two_runs()
+    again.set_display("focus")
+    again.log.call("4", "edit", "{\"path\": \"b\", \"new_string\": \"x\\ny\"}")
+    again.log.result("4", "ok", false, .None)
+    assert again.log.layout(60) == height
+    for i in 0..app.log.items.len() { assert app.log.items[i].rows.text == again.log.items[i].rows.text && app.log.tops[i].top == again.log.tops[i].top }
+}
+
+test "diffs can be left out, and a thought opens by its mark" {
+    let app = App.new("~")
+    app.log.settle(wrote("First line\nsecond line", "Hello"))
+    app.log.call("1", "edit", "{\"path\": \"b\", \"old_string\": \"x\", \"new_string\": \"y\"}")
+    let diff = Applied.new()
+    diff.add("b", "x", "y")
+    app.log.result("1", "ok", false, .Some(diff))
+    assert screen(mut app).contains("      + y")
+    app.set_diffs("off")
+    assert !screen(mut app).contains("+ y") && screen(mut app).contains("Edited 1 file +1 −1")
+    assert !screen(mut app).contains("second line")
+    assert !click_on(mut app, "✻ First line", 8) && click_on(mut app, "✻ First line", 1)
+    assert screen(mut app).contains("  second line")
+}
+
+test "what is on screen stays there when something above or in it opens" {
+    let app = two_runs()
+    for _ in 0..30 { app.log.note("line") }
+    let _ = screen(mut app)
+    app.view.to_top(1)
+    let _ = screen(mut app)
+    let row = app.log.tops[2].top
+    app.view.pin(row)
+    let before = screen(mut app).split("\n")
+    assert before[0].contains("● Read 1 file")
+    assert click_on(mut app, "● Read 1 file", 2)
+    let after = screen(mut app).split("\n")
+    assert after[0].contains("● Read 1 file") && after[1].contains("Read File a.py") && app.view.top() == row
+}
+
+test "a result at the top stays there when its call opens and closes" {
+    let app = two_runs()
+    app.set_display("detailed")
+    for _ in 0..40 { app.log.note("line") }
+    let _ = screen(mut app)
+    // The last of the eight rows that show, over the one that says how many more there are.
+    app.view.pin(app.log.row_with(2, 2) + 8)
+    assert screen(mut app).split("\n")[0].contains("l8")
+    assert click_on(mut app, "click to expand", 20)
+    let open = screen(mut app).split("\n")
+    assert open[0].contains("l8") && open[1].contains("l9") && open[3].contains("▴ collapse")
+    assert click_on(mut app, "▴ collapse", 20) && screen(mut app).split("\n")[0].contains("l8")
+}
+
+test "a new width does not move a row that was just chosen" {
+    let app = two_runs()
+    for _ in 0..60 { app.log.note("a line that is long enough to take two rows when it is narrow") }
+    let _ = screen(mut app)
+    app.view.pin(app.log.tops[20].top)
+    let _ = screen(mut app)
+    app.keep_place()
+    let g = terminal.new_grid(40, 30)
+    app.draw(mut g, 2)
+    assert app.view.top() == app.log.tops[20].top
+}
+
+test "a cleared conversation forgets where it was going" {
+    let app = two_runs()
+    app.open_listed("3", false)
+    app.clear()
+    assert app.jump.is_none() && app.log.row_with(9, 1) == app.log.height()
+}
+
+test "Ctrl+T lists results and runs, and shows the chosen one" {
+    let app = two_runs()
+    let _ = on_key(mut app, 't', terminal.MOD_CTRL, 1)
+    assert app.list.kind == .Results && app.list.items.len() == 3 && app.list.items[0].value == "3"
+    let _ = on_key(mut app, 't', terminal.MOD_CTRL, 1)
+    assert app.list.kind == .Runs && app.list.items.len() == 2
+    assert app.list.items[0].label == "▸ closed · 1 failed · Ran 1 shell command" && app.list.items[0].detail == "false (failed) · run 2 · turn 1"
+    let _ = on_key(mut app, 't', terminal.MOD_CTRL, 1)
+    app.list.step(true, 1)
+    let _ = on_key(mut app, terminal.KEY_ENTER, 0, 1)
+    assert app.list.kind == .Closed && screen(mut app).contains("▴ collapse · 10 lines")
+}
+
+test "a call to an MCP server is named by the server" {
+    let s = Summary.new()
+    s.add([Call.new("1", "mcp__my_slack__post", "{}"), Call.new("2", "mcp__github__list", "{}")], true)
+    assert s.phrase() == "Calling my_slack and github 2 times…"
+}
+
+test "a thought that comes late moves what points at the items below it" {
+    let app = App.new("~")
+    app.log.user("go")
+    app.log.stream(1, "Hello")
+    app.log.user("steered")
+    let g = terminal.new_grid(60, 24)
+    app.draw(mut g, 0)
+    let last = app.log.items.len() - 1
+    app.hold = .Some(Held.plain(last, 0))
+    app.mouse.sel.zone = .Log
+    app.mouse.sel.from.at = Held.plain(last, 0)
+    app.mouse.sel.to.at = Held.plain(1, 0)
+    app.log.settle(wrote("Hm", "Hello"))
+    let _ = app.log.layout(57)
+    app.settle_view()
+    assert app.log.items[app.mouse.sel.from.at.item].text == "steered" && app.mouse.sel.to.at.item == 1
+}
+
+test "what a key points at after a late thought, and before it is drawn, is right too" {
+    let app = App.new("~")
+    app.log.user("go")
+    app.log.stream(1, "Hello")
+    app.log.user("steered")
+    let g = terminal.new_grid(60, 24)
+    app.draw(mut g, 0)
+    let last = app.log.items.len() - 1
+    let row = app.log.row_of(Held.plain(last, 0))
+    app.log.settle(wrote("Hm", "Hello"))
+    app.follow_items()
+    let h = app.log.held(row)
+    assert app.log.items[h.item].text == "steered" && h.row == 0
+    app.hold = .Some(h)
+    app.jump = .Some((last + 1, 0))
+    app.follow_items()
+    assert app.hold is .Some(kept) && kept.item == last + 1 && app.jump is .Some((item, _)) && item == last + 1
+}
+
+test "a Harness that says nothing for long is asked about its version" {
+    let app = App.new("~")
+    app.phase = .Starting
+    app.since = 1
+    for (now, asked) in [(5_000_000_000u64, false), (30_000_000_000u64, true)] {
+        let g = terminal.new_grid(120, 20)
+        app.draw(mut g, now)
+        let out = ""
+        for y in 0..g.rows { for x in 0..g.cols { if terminal.cell_width(g, x, y) > 0 { out.push(terminal.cell_text(g, x, y)) } } }
+        assert out.contains("0.3.0-rc.5 or newer?") == asked
+    }
+}

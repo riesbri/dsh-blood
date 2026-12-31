@@ -1,0 +1,295 @@
+/// Pages of what Harness has saved: past events, turns with the files they changed, and sessions that were found.
+/// The plugin makes the pages and says what leads where, so this only shows them. The transcript is not touched.
+namespace dshblood
+
+/// A row's kind decides its colour. `see` is the page that it opens, as JSON for the plugin.
+priv struct LeafRow { kind: str, text: str, mark: str, detail: str, see: str }
+
+pub struct Leaf {
+    /// The page itself, as JSON; what F5 asks for again.
+    see: str
+    title: str
+    list: bool
+    rows: Vec<LeafRow>
+    /// What the keys `[`, `]`, L and Enter lead to; empty for nothing.
+    older: str
+    newer: str
+    latest: str
+    open: str
+    /// What to say in place of rows.
+    said: str
+    typed: str
+    at: u64
+    top: u64
+    /// Begins at its end, where a match is.
+    at_end: bool
+    /// Text laid out for a width.
+    laid: Block
+    width: u64
+    page: u64
+}
+
+pub struct Review {
+    /// The page on top is the last.
+    leaves: Vec<Leaf>
+    /// The page that was asked for.
+    asked: u64
+    waits: bool
+    /// The page to open once a session that was found is on screen.
+    after: str
+}
+
+pub fn Review.new() -> Review { Review { leaves: [], asked: 0, waits: false, after: "" } }
+
+priv fn Leaf.new(see: str) -> Leaf {
+    Leaf {
+        see: see.clone(), title: "", list: false, rows: [], older: "", newer: "", latest: "", open: "", said: "Loading from Harness…",
+        typed: "", at: 0, top: 0, at_end: false, laid: Block.new(), width: 0, page: 1,
+    }
+}
+
+pub fn App.reviews(app: App) -> bool { app.review.leaves.len() > 0 }
+
+/// Asks for the page on top.
+priv fn App.read_leaf(mut app: App) {
+    let n = app.review.leaves.len()
+    if n == 0 { return }
+    app.review.asked += 1
+    app.review.waits = true
+    app.post.push(("review", ",\"n\":${app.review.asked},\"see\":${app.review.leaves[n - 1].see}"))
+}
+
+pub fn App.open_leaf(mut app: App, see: str, title: str) {
+    if app.phase != .Ready { app.say("Wait for Harness to be ready.", WARN); return }
+    app.review.leaves.push(Leaf { title: title.clone(), ..Leaf.new(see) })
+    app.read_leaf()
+}
+
+/// The page on top gives way to another of the same kind.
+priv fn App.turn_leaf(mut app: App, see: str) {
+    if see.len() == 0 { return }
+    let n = app.review.leaves.len()
+    app.review.leaves[n - 1].see = see.clone()
+    app.read_leaf()
+}
+
+pub fn App.close_review(mut app: App) { app.review.leaves = []; app.review.waits = false }
+
+/// A session is on screen now, perhaps the one that was looked for.
+pub fn App.review_after(mut app: App) {
+    let see = std.mem.take(mut app.review.after)
+    if see.len() > 0 && session_of(see) == app.session { app.open_leaf(see, "Saved transcript · /older") }
+}
+
+pub fn App.got_leaf(mut app: App, params: std.json.Cursor) fails { std.json.Bad } {
+    let n = app.review.leaves.len()
+    // Closed meanwhile, or another page was asked for.
+    if n == 0 || !app.review.waits || params.u64_or("n", 0)? != app.review.asked { return }
+    app.review.waits = false
+    let bad = params.str_or("bad", "")?
+    let old = app.review.leaves[n - 1].title.clone()
+    let see = params.str_or("see", "")?
+    let leaf = Leaf.new(if see.len() > 0 { see } else { app.review.leaves[n - 1].see })
+    leaf.title = params.str_or("title", old)?
+    leaf.list = params.bool_or("list", false)?
+    leaf.older = params.str_or("older", "")?
+    leaf.newer = params.str_or("newer", "")?
+    leaf.latest = params.str_or("latest", "")?
+    leaf.open = params.str_or("open", "")?
+    leaf.at_end = params.bool_or("atEnd", false)?
+    leaf.said = if bad.len() > 0 { "Harness read failed: $bad" } else { params.str_or("empty", "")? }
+    if params.get_field("rows")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(one) {
+            leaf.rows.push(LeafRow { kind: one.str_or("kind", "")?, text: one.str_or("text", "")?, mark: one.str_or("mark", "")?, detail: one.str_or("detail", "")?, see: one.str_or("see", "")? })
+        }
+    }
+    let _ = app.review.leaves.try_remove(n - 1)
+    app.review.leaves.push(move leaf)
+}
+
+/// The rows of a list that match what was typed.
+priv fn Leaf.found(l: Leaf) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..l.rows.len() { if has_words("${l.rows[i].text} ${l.rows[i].detail}", l.typed) { out.push(i) } }
+    out
+}
+
+/// Opens the selected row of a list, or what a text leads to.
+priv fn App.enter_leaf(mut app: App, mut acts: Vec<Act>) {
+    let n = app.review.leaves.len()
+    let l = app.review.leaves[n - 1].clone_of()
+    if !l.0 { app.follow_leaf(l.1, mut acts); return }
+    let found = app.review.leaves[n - 1].found()
+    if found.len() == 0 { return }
+    let i = found[std.num.min<u64>(app.review.leaves[n - 1].at, found.len() - 1)]
+    app.follow_leaf(app.review.leaves[n - 1].rows[i].see.clone(), mut acts)
+}
+
+/// Whether it is a list, and what Enter leads to in a text.
+priv fn Leaf.clone_of(l: Leaf) -> (bool, str) { (l.list, l.open.clone()) }
+
+/// The session that a page is about, if it names one.
+priv fn session_of(see: str) -> str { std.json.Cursor.new(std.bytes.of_str(see)).str_or("session", "") ?? "" }
+
+priv fn App.follow_leaf(mut app: App, see: str, mut acts: Vec<Act>) {
+    if see.len() == 0 { return }
+    let session = session_of(see)
+    if session.len() == 0 || session == app.session { app.open_leaf(see, ""); return }
+    if app.turn != .Idle { app.say(BUSY, WARN); return }
+    app.close_review()
+    app.review.after = see.clone()
+    acts.push(.Open(session))
+}
+
+pub fn App.review_key(mut app: App, code: u32, mods: u8, mut acts: Vec<Act>) {
+    let n = app.review.leaves.len()
+    if n == 0 { return }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let list = app.review.leaves[n - 1].list
+    if ctrl && code == 'c' { app.close_review(); return }
+    if code == terminal.KEY_ESCAPE || (code == terminal.KEY_LEFT && n > 1) {
+        let _ = app.review.leaves.try_remove(n - 1)
+        app.review.waits = false
+        return
+    }
+    if code == terminal.KEY_UP { app.step_review(false, 1); return }
+    if code == terminal.KEY_DOWN { app.step_review(true, 1); return }
+    let page = std.num.max<u64>(less(app.review.leaves[n - 1].page, 1), 1)
+    if code == terminal.KEY_PAGE_UP { app.step_review(false, page); return }
+    if code == terminal.KEY_PAGE_DOWN { app.step_review(true, page); return }
+    if code == terminal.KEY_HOME { app.step_review(false, std.u32.MAX.to_u64()); return }
+    if code == terminal.KEY_END { app.step_review(true, std.u32.MAX.to_u64()); return }
+    if app.review.waits { return }
+    // A list of one page has no use for these keys, and the name of a file may.
+    let turns = !list || app.review.leaves[n - 1].older.len() + app.review.leaves[n - 1].newer.len() > 0
+    if code == terminal.KEY_ENTER { app.enter_leaf(mut acts) }
+    else if code == terminal.KEY_F1 + 4 { app.read_leaf() }
+    else if turns && code == '[' { app.turn_leaf(app.review.leaves[n - 1].older.clone()) }
+    else if turns && code == ']' { app.turn_leaf(app.review.leaves[n - 1].newer.clone()) }
+    else if !list && (code == 'l' || code == 'L') { app.turn_leaf(app.review.leaves[n - 1].latest.clone()) }
+    else if list {
+        let text = app.review.leaves[n - 1].typed.clone()
+        if code == terminal.KEY_BACKSPACE { let _ = text.len() > 0 && cut_last(mut text) } else if !ctrl && typed(code) is .Some(piece) { text.push(piece) }
+        app.review.leaves[n - 1].typed = move text
+        app.review.leaves[n - 1].at = 0
+    }
+}
+
+pub fn App.review_paste(mut app: App, text: str) {
+    let n = app.review.leaves.len()
+    if n == 0 || app.review.waits || !app.review.leaves[n - 1].list { return }
+    app.review.leaves[n - 1].typed.push(text.replace("\n", " "))
+    app.review.leaves[n - 1].at = 0
+}
+
+pub fn App.step_review(mut app: App, down: bool, by: u64) {
+    let n = app.review.leaves.len()
+    if n == 0 { return }
+    if app.review.leaves[n - 1].list {
+        let last = less(app.review.leaves[n - 1].found().len(), 1)
+        let at = app.review.leaves[n - 1].at
+        app.review.leaves[n - 1].at = if down { std.num.min<u64>(at + by, last) } else { less(at, by) }
+    } else {
+        let last = less(app.review.leaves[n - 1].laid.height(), app.review.leaves[n - 1].page)
+        let top = app.review.leaves[n - 1].top
+        app.review.leaves[n - 1].top = if down { std.num.min<u64>(top + by, last) } else { less(top, by) }
+    }
+}
+
+pub fn App.click_review(mut app: App, i: u64, mut acts: Vec<Act>) {
+    let n = app.review.leaves.len()
+    if n == 0 || app.review.waits { return }
+    app.review.leaves[n - 1].at = i
+    app.enter_leaf(mut acts)
+}
+
+/// A line of a diff keeps its spaces when it wraps, and shows the ones at its end.
+priv fn lay_saved_diff(mut out: Block, text: str, width: u64) {
+    let style = if text.starts_with("@@") { fg(ACCENT) } else if text.starts_with("+") { fg(GOOD) } else if text.starts_with("-") { fg(BAD) } else { fg(TEXT) }
+    let ends = text.len()
+    while ends > 1 && text.byte(ends - 1) == ' ' { ends -= 1 }
+    let line = "${text[0..ends]}${repeat("·", text.len() - ends)}".replace("\t", "⇥")
+    let (from, used, i): (u64, u64, u64) = (0, 0, 0)
+    while i < line.len() {
+        let next = std.text.next_grapheme(line, i)
+        let cells = std.text.str_width(line[i..next])
+        if used > 0 && used + cells > width { out.put(line[from..i], style); out.end_row(); from = i; used = 0 }
+        used += cells
+        i = next
+    }
+    out.put(line[from..line.len()], style)
+    out.end_row()
+}
+
+priv fn Leaf.lay(mut l: Leaf, width: u64) {
+    if l.width == width { return }
+    let out = Block.new()
+    let none = Ink.new()
+    for row in l.rows {
+        for line in row.text.split("\n") {
+            if row.kind == "diff" { lay_saved_diff(mut out, line, width) }
+            else if line.len() == 0 { out.end_row() }
+            else { let _ = wrap(mut out, Ink.of(line.replace("\t", "    "), if row.kind == "head" { bold(fg(ACCENT)) } else { fg(TEXT) }), width, none, none) }
+        }
+    }
+    if l.said.len() > 0 && (l.rows.len() == 0 || l.at_end) { let _ = wrap(mut out, Ink.of(l.said, fg(MUTED)), width, none, none) }
+    l.laid = move out
+    l.width = width
+}
+
+pub fn App.draw_review(mut app: App, mut g: terminal.Grid, mut spots: Spots) {
+    let n = app.review.leaves.len()
+    if n == 0 { return }
+    let .Some(top) = app.review.leaves.try_remove(n - 1) else { return }
+    let l = move top
+    terminal.hide_cursor(mut g)
+    veil(mut g)
+    let (w, most) = (std.num.min<u64>(g.cols - 2, 114), std.num.min<u64>(if g.rows < 8 { g.rows } else { g.rows - 2 }, 35))
+    let room = w - 4
+    let keys: Vec<(str, str)> = []
+    if !app.review.waits {
+        if l.list { keys.push(("enter", " open")) } else if l.open.len() > 0 { keys.push(("enter", " files")) }
+        if l.older.len() > 0 { keys.push(("[", " older")) }
+        if l.newer.len() > 0 { keys.push(("]", " newer")) }
+        if !l.list && l.latest.len() > 0 { keys.push(("L", " latest")) }
+        if l.list || l.latest.len() > 0 || l.open.len() == 0 { keys.push(("f5", " refresh")) }
+    }
+    keys.push(("esc", if n > 1 { " back" } else { " close" }))
+    if l.list && !app.review.waits {
+        let found = l.found()
+        let last = std.num.min<u64>(l.at, less(found.len(), 1))
+        let h = std.num.min<u64>(std.num.max<u64>(found.len(), 1) + 4, most)
+        let page = less(h, 4)
+        l.at = last
+        l.page = page
+        l.top = std.num.min<u64>(std.num.max<u64>(l.top, less(last + 1, page)), last)
+        let (x, y) = ((g.cols - w) / 2, (g.rows - h) / 3)
+        draw_frame(mut g, mut spots, area_of(x, y, w, h), l.title, if found.len() > page { "${last + 1}/${found.len()}" } else { "" }, keys)
+        let _ = terminal.put_str_clipped(mut g, x + 2, y + 1, room, "⌕ ", fg(ACCENT))
+        let _ = terminal.put_str_clipped(mut g, x + 4, y + 1, less(room, 2), if l.typed.len() > 0 { l.typed } else { "Filter…" }, fg(if l.typed.len() > 0 { TEXT } else { MUTED }))
+        let _ = terminal.put_str_clipped(mut g, x + 2, y + 2, room, repeat("─", room), fg(CHROME))
+        if found.len() == 0 { let _ = terminal.put_str_clipped(mut g, x + 2, y + 3, room, if l.rows.len() == 0 { l.said } else { "Nothing matches." }, fg(MUTED)) }
+        for k in 0..std.num.min<u64>(page, less(found.len(), l.top)) {
+            let at = l.top + k
+            let row = l.rows[found[at]]
+            let here = at == last
+            let back = if here { on(plain(), BAND) } else { plain() }
+            let line = set_line(here, row.text, if row.detail.len() > 0 { "  ${row.detail}" } else { "" }, if row.mark.len() > 0 { " ${row.mark}" } else { "" }, ACCENT, room)
+            line.push(spaces(less(room, line.width())), back)
+            draw_ink(mut g, x + 2, y + 3 + k, room, line)
+            spots.add(x + 2, y + 3 + k, room, .Row(at), at)
+        }
+    } else {
+        l.lay(room)
+        let page = most - 2
+        l.page = page
+        if l.at_end && !app.review.waits { l.at_end = false; l.top = std.u32.MAX.to_u64() }
+        l.top = std.num.min<u64>(l.top, less(l.laid.height(), page))
+        let (x, y) = ((g.cols - w) / 2, (g.rows - most) / 2)
+        let count = if l.laid.height() > page { "${l.top + 1}-${l.top + page}/${l.laid.height()}" } else { "" }
+        draw_frame(mut g, mut spots, area_of(x, y, w, most), l.title, if app.review.waits { "Loading…" } else { count }, keys)
+        for k in 0..std.num.min<u64>(page, l.laid.height()) { l.laid.draw_in(mut g, mut spots, l.top + k, Window { x: x + 2, y: y + 1 + k, cols: room, page: 1, top: 0, total: 1 }) }
+    }
+    app.review.leaves.push(move l)
+}

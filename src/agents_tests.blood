@@ -1,0 +1,234 @@
+/// The list of subagents, and turning between their pages and the main agent's.
+namespace dshblood
+
+const FEW: str = "{\"rows\":[{\"id\":\"a\",\"run\":\"1\",\"parent\":\"\",\"name\":\"scout\",\"state\":\"busy\",\"doing\":\"Reading x\",\"age\":2000},{\"id\":\"b\",\"run\":\"2\",\"parent\":\"a\",\"name\":\"helper\",\"state\":\"resting\",\"doing\":\"Waiting\",\"why\":\"no\",\"age\":1000},{\"id\":\"c\",\"run\":\"3\",\"parent\":\"\",\"name\":\"critic\",\"state\":\"done\",\"doing\":\"Finished\",\"age\":4000,\"took\":3000}]}"
+const AT: u64 = 100 * SECOND_NS
+
+fn staffed() -> App fails { std.json.Bad } {
+    let app = App.new("~")
+    app.crew.read(std.json.Cursor.new(std.bytes.of_str(FEW)), AT)?
+    app.crew.sync("", AT)
+    app
+}
+
+fn shape(app: App) -> str {
+    let out: Vec<str> = []
+    for r in app.crew.rows { out.push("${r.guide}${app.crew_name("", r.id)}${if r.more > 0 { "+${r.more}" } else { "" }}") }
+    std.text.join(out, "|")
+}
+
+test "subagents are a tree, and one that ended goes after a while" {
+    let app = staffed()?
+    assert shape(app) == "main|├ scout+1|└ critic"
+    // With one on screen, what is below it and the way to it are listed.
+    app.crew.sync("b", AT)
+    assert shape(app) == "main|├ scout|│ └ helper|└ critic"
+    app.crew.sync("", AT + 5 * SECOND_NS)
+    assert shape(app) == "main|└ scout+1"
+    assert app.crew.count() == "2 subagents"
+}
+
+test "a subagent has a page of its own, and its draft waits for it" {
+    let app = staffed()?
+    let acts: Vec<Act> = []
+    app.log.user("mine")
+    app.draft.replace("to main")
+    app.route = Route { model: "m/one", effort: "" }
+    assert app.enter_crew()
+    app.key(terminal.KEY_ENTER, 0, AT, mut acts)
+    assert app.viewing() && app.viewed() == "a" && app.draft.text == "" && app.log.items[0].kind == .Agent
+    assert acts.len() == 1 && acts[0] is .Watch(id) && id == "a"
+    app.draft.replace("to scout")
+    // What Harness asks brings the main agent back until it is answered.
+    app.asks.push(Ask.new(Request { id: "1", call: "c", tool: "bash", reason: "", session: "s" }, .None, false))
+    app.face()
+    assert !app.viewing() && app.draft.text == "to main" && app.route.model == "m/one"
+    app.asks = []
+    app.face()
+    assert app.viewing() && app.draft.text == "to scout"
+    app.key(terminal.KEY_ESCAPE, 0, AT, mut acts)
+    assert app.kid.is_none() && app.draft.text == "to main" && last(app).text == "mine"
+    assert app.enter_crew()
+    app.key(terminal.KEY_ENTER, 0, AT, mut acts)
+    assert app.draft.text == "to scout"
+}
+
+test "x stops at the second press, but not for a held key" {
+    let app = staffed()?
+    let acts: Vec<Act> = []
+    assert app.enter_crew()
+    app.key('x', 0, AT, mut acts)
+    app.key('x', 0, AT + 50 * MS, mut acts)
+    app.key('x', 0, AT + 100 * MS, mut acts)
+    assert acts.len() == 0
+    // A held key first repeats after half a second, so only a longer pause counts, or a release.
+    app.key('x', 0, AT + 700 * MS, mut acts)
+    assert acts.len() == 0
+    app.let_go()
+    app.key('x', 0, AT + 800 * MS, mut acts)
+    assert acts.len() == 1 && acts[0] is .Halt(id) && id == "a"
+    // The row of one that ended just goes.
+    app.key(terminal.KEY_DOWN, 0, AT, mut acts)
+    app.key('x', 0, AT + SECOND_NS, mut acts)
+    app.crew.sync("", AT)
+    assert acts.len() == 1 && shape(app) == "main|└ scout+1"
+    // Any other key is for the composer.
+    app.key('h', 0, AT, mut acts)
+    assert !app.crew.focused && app.draft.text == "h"
+}
+
+test "what a subagent does reaches its page only" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    hear(mut s, mut app, "{\"method\":\"live/crew\",\"params\":{\"sessionId\":\"s\",${FEW[1..FEW.len()]}}")
+    app.crew.sync("", std.perf.now_ns())
+    let acts: Vec<Act> = []
+    assert app.enter_crew()
+    app.key(terminal.KEY_ENTER, 0, AT, mut acts)
+    s.watch(app, "a")
+    let before = app.log.items.len()
+    // Not before its past, which holds this.
+    hear(mut s, mut app, "{\"method\":\"live/text\",\"params\":{\"sessionId\":\"a\",\"text\":\"early\"}}")
+    hear(mut s, mut app, "{\"method\":\"live/watched\",\"params\":{\"sessionId\":\"a\",\"id\":\"1\",\"model\":\"old\"}}")
+    hear(mut s, mut app, "{\"method\":\"live/watched\",\"params\":{\"sessionId\":\"a\",\"id\":\"${s.watching}\",\"running\":true,\"provider\":\"m\",\"model\":\"two\"}}")
+    hear(mut s, mut app, "{\"method\":\"live/text\",\"params\":{\"sessionId\":\"a\",\"text\":\"late\"}}")
+    hear(mut s, mut app, "{\"method\":\"live/text\",\"params\":{\"sessionId\":\"s\",\"text\":\"main\"}}")
+    app.face()
+    assert app.log.items.len() == before + 1 && last(app).text == "late" && app.route.model == "m/two" && app.turn == .Running
+    let n = s.out.len()
+    let _ = s.submit(mut app, "and this")
+    assert s.out.len() == n + 1 && s.out[n].contains("live/tell") && s.out[n].contains("\"child\":\"a\"") && app.waiting() == 1
+    app.turn_page(false)
+    assert last(app).text == "main" && app.waiting() == 0
+}
+
+/// The session with the conversation of `a` on screen.
+priv fn beside(mut app: App) -> Session {
+    let s = ready(mut app)
+    hear(mut s, mut app, "{\"method\":\"live/crew\",\"params\":{\"sessionId\":\"s\",${FEW[1..FEW.len()]}}")
+    app.open_kid("a", "scout")
+    s.watch(app, "a")
+    hear(mut s, mut app, "{\"method\":\"live/watched\",\"params\":{\"sessionId\":\"a\",\"id\":\"${s.watching}\",\"running\":true,\"model\":\"two\"}}")
+    app.face()
+    s
+}
+
+test "an answer for the page in front does not turn what follows to it" {
+    let app = App.new("~")
+    let s = beside(mut app)
+    app.draft.replace("/")
+    let kid = app.log.items.len()
+    for line in [
+        "{\"method\":\"live/skills\",\"params\":{\"skills\":[]}}",
+        "{\"method\":\"live/files\",\"params\":{\"files\":[]}}",
+        "{\"method\":\"live/attached\",\"params\":{\"n\":9}}",
+        "{\"method\":\"live/files\",\"params\":{\"files\":7}}",
+        "{\"method\":\"live/text\",\"params\":{\"sessionId\":\"s\",\"text\":\"main\"}}",
+    ] { hear(mut s, mut app, line); assert !app.viewing() }
+    assert last(app).text == "main"
+    app.face()
+    assert app.log.items.len() == kid && app.draft.text == "/"
+}
+
+test "what is selected stays while messages are handled, and goes with its page" {
+    let app = App.new("~")
+    let s = beside(mut app)
+    app.mouse.sel.zone = .Log
+    hear(mut s, mut app, "{\"method\":\"live/text\",\"params\":{\"sessionId\":\"s\",\"text\":\"main\"}}")
+    app.face()
+    assert app.viewing() && app.mouse.sel.zone == .Log
+    asked(mut s, mut app)
+    app.face()
+    assert !app.viewing() && app.mouse.sel.zone == .Nowhere
+    app.inquiries = []
+    app.face()
+    app.mouse.sel.zone = .Log
+    assert app.leave_kid() && app.mouse.sel.zone == .Nowhere
+}
+
+test "keys beside a subagent leave the main agent alone" {
+    let app = App.new("~")
+    let s = beside(mut app)
+    let acts: Vec<Act> = []
+    app.key('g', terminal.MOD_ALT, AT, mut acts)
+    app.key('p', terminal.MOD_ALT, AT, mut acts)
+    assert acts.len() == 0 && !app.next_permission
+    app.draft.replace("x")
+    app.key('c', terminal.MOD_CTRL, AT, mut acts)
+    assert acts.len() == 0 && app.viewing() && app.draft.text == ""
+    app.key('c', terminal.MOD_CTRL, AT, mut acts)
+    assert acts.len() == 1 && acts[0] is .Watch(id) && id == "" && app.kid.is_none()
+    assert s.out.len() > 0
+}
+
+test "a question belongs to the turn of its agent" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    hear(mut s, mut app, "{\"id\":\"k\",\"method\":\"user-question/ask\",\"params\":{\"requestId\":\"k\",\"sessionId\":\"a\",\"questions\":[{\"id\":\"a\",\"question\":\"Go?\"}]}}")
+    asked(mut s, mut app)
+    event(mut s, mut app, "turn/end", "{}")
+    assert app.inquiries.len() == 1 && app.inquiries[0].session == "a"
+    hear(mut s, mut app, "{\"method\":\"session.event\",\"params\":{\"sessionId\":\"a\",\"event\":{\"type\":\"turn/end\",\"data\":{}}}}")
+    assert app.inquiries.len() == 0
+}
+
+test "what was written to a subagent is settled also while its page is closed" {
+    let app = App.new("~")
+    let s = beside(mut app)
+    let _ = s.submit(mut app, "one")
+    let _ = s.submit(mut app, "two")
+    let (one, two) = (app.sent[0].request, app.sent[1].request)
+    assert app.leave_kid()
+    hear(mut s, mut app, "{\"method\":\"live/told\",\"params\":{\"sessionId\":\"a\",\"id\":\"$one\",\"messageId\":\"m1\"}}")
+    hear(mut s, mut app, "{\"method\":\"live/error\",\"params\":{\"about\":\"live/tell\",\"child\":\"a\",\"id\":\"$two\",\"message\":\"no\"}}")
+    assert app.draft.text == ""
+    app.open_kid("a", "scout")
+    s.watch(app, "a")
+    assert app.draft.text == "two" && app.sent.len() == 1 && app.sent[0].id == "m1"
+    hear(mut s, mut app, "{\"method\":\"live/past\",\"params\":{\"sessionId\":\"a\",\"id\":\"${s.watching}\",\"event\":{\"type\":\"user/message\",\"data\":${said("m1", "one")}}}}")
+    app.face()
+    assert app.sent.len() == 0 && last(app).text == "one"
+}
+
+test "a small footer counts subagents that are not listed, also beside one" {
+    let app = staffed()?
+    app.phase = .Ready
+    app.lists_crew = false
+    app.jobs = 1
+    let g = terminal.new_grid(50, 20)
+    app.draw(mut g, AT)
+    assert on_screen(g).contains("◆ 3")
+    app.open_kid("a", "scout")
+    app.draw(mut g, AT)
+    assert on_screen(g).contains("◆ 3")
+}
+
+test "esc beside a subagent first gives up what is being attached" {
+    let app = App.new("~")
+    let _ = beside(mut app)
+    let acts: Vec<Act> = []
+    app.attach("paste", "", "/w")
+    app.key(terminal.KEY_ESCAPE, 0, AT, mut acts)
+    assert app.viewing() && acts.len() == 0 && app.attached.reading.len() == 0
+    app.key(terminal.KEY_ESCAPE, 0, AT, mut acts)
+    assert !app.viewing()
+}
+
+test "a subagent's call that waits for the user does not count that, though its page made way" {
+    let app = App.new("~")
+    let s = beside(mut app)
+    let second: u64 = 1_000_000_000
+    app.log.tick(second)
+    app.log.set_live(true)
+    app.log.call("c", "bash", "{\"command\":\"ls\"}")
+    app.asks.push(Ask.new(Request { id: "1", call: "c", tool: "bash", reason: "", session: "a" }, .Some("{\"command\":\"ls\"}"), true))
+    app.face()
+    let g = terminal.new_grid(60, 24)
+    app.draw(mut g, 2 * second)
+    assert !app.viewing()
+    app.draw(mut g, 60 * second)
+    app.asks = []
+    app.face()
+    let run = app.log.items.len() - 1
+    assert app.viewing() && app.log.items[run].calls[0].watch.elapsed(60 * second) == second && s.watching > 0
+}

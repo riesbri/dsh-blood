@@ -1,0 +1,230 @@
+ ›_ dsh-blood  ·  ~/weather
+
+
+  › Show me everything.
+    On two lines, the second of which is
+    long enough to wrap in a narrow
+    terminal.
+
+ ● Heading one
+
+   Some emphasis, strong, struck and
+   inline code in a paragraph that is long
+   enough to wrap at every width the tests
+   use, with a link
+   (https://example.com/a/rather/long/path
+   ) inside it. A second source line of
+   the same paragraph.
+
+   Heading three
+
+   1. First item
+   2. Second item, whose text is long
+      enough that it has to continue on
+      another row below its number
+     ◦ nested bullet
+     ◦ another with code and
+       日本語テキストが続く
+       1. deeper
+   3. Third item
+
+   • ☑ done task
+   • ☐ open task
+
+   ▎ A quote with bold text that is long
+   ▎ enough to wrap onto a second row in a
+   ▎ narrow terminal.
+
+   ▎ • quoted bullet
+
+   Name          │ Count │ Note
+   ──────────────┼───────┼─────
+   alpha         │     1 │  ok
+   a longer name │ 12345 │  x
+
+   ───────────────────────────────────────
+
+   rust
+   │ // A comment
+   │ fn main() -> Result<(), Error> { let
+   │ s = "text"; println!("{s} {}", 42); }
+   │ // a trailing comment that makes this
+   │ line too long
+   │ let quoted = 'a';
+
+   │ no language
+
+   │ indented code
+
+   averyveryverylongunbrokenwordthatcannot
+   fitonanyrowofanarrowterminalandmustbesp
+   litbetweengraphemes🎉end
+
+   Hard break
+   next line, nested both styles,
+   https://example.com, 3 < 4 & done.
+
+ ● Searched for 1 pattern, listed 1 direc…
+
+ ● Two reads of one file count once.
+
+ ◇ Read 1 file
+
+ ● A failure stays visible.
+
+ ❯ Ran 2 shell commands · 2 failed
+   ❯ Bash pytest -q
+     ⎿ E   assert 1 == 2 · 3 lines
+   ❯ Bash true
+     ⎿ no output
+
+ ● Edits: removals, two hunks of one file,
+   several files, and one too long to
+   show.
+
+ ◆ Edited 4 files +36 −5
+   ◆ Edit back.py
+     ⎿ Added 2 lines, removed 4 lines
+         def parse_temperature(value):
+             """Turn a reading such as
+         "21.5C" into degrees Celsius."""
+       -     number = float(value[:-1])
+       -     if value.endswith("F"):
+       -         return (number - 32) * 5
+         / 9
+       -     return number
+       +     value = float(value[:-1])
+       +     return value
+   ◆ Apply Patch {"patch":"..."}
+     ⎿ Added 4 lines, removed 1 line
+       one.py
+         a
+       - b
+       + B
+         c
+       ⋮
+         x
+         y
+       + z
+       two.py
+       + new
+       +     file
+   ◆ Edit big.py
+     ⎿ Added 30 lines
+         start
+       + line_0 = ''
+       + line_1 = 'wide wide wide wide '
+       + line_2 = 'wide wide wide wide
+         wide wide wide wide '
+       + line_3 = 'wide wide wide wide
+         wide wide wide wide wide wide
+         wide wide '
+       + line_4 = 'wide wide wide wide
+         wide wide wide wide wide wide
+         wide wide wide wide wide wide '
+       + line_5 = 'wide wide wide wide
+         wide wide wide wide wide wide
+         wide wide wide wide wide wide
+         wide wide wide wide '
+       + line_6 = 'wide wide wide wide
+         wide wide wide wide wide wide
+         wide wide wide wide wide wide
+       … +25 lines · click to expand
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+╭───────────────────── demo/scripted-model ╮
+│ › Type a message · / menu                │
+╰──────────────────────────────────────────╯
+  ● ready • Enter send  ? shortcuts

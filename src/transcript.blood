@@ -1,0 +1,759 @@
+/// The conversation. Every item keeps its laid-out rows; only changed items are laid out again,
+/// and a frame reads only the rows on screen.
+namespace dshblood
+
+@derive(Copy, Eq, Show)
+pub enum ItemKind { Header, User, Steer, Told, Agent, Settled, Reply, Thought, Run, Shell, Pending, Note, Error }
+
+/// `version` grows with every change of what it says, `took` is how long a thought took and how a subagent ended, `open` what the user chose for this thought or run, and `joined`
+/// whether it follows the item before without a blank row.
+pub struct Item { kind: ItemKind, text: str, took: u64, calls: Vec<Call>, turn: u64, open: Option<bool>, rows: Block, joined: bool, stale: bool, version: u64 }
+
+/// The rows an item takes up; none if both are the same.
+@derive(Copy)
+priv struct Extent { top: u64, end: u64 }
+
+/// A row to come back to when the rows above it change: an item, and rows into it. In a run it is also rows
+/// into call `hit`, or into the call's result, as opening a call puts rows between the two.
+@derive(Copy)
+pub struct Held { item: u64, row: u64, hit: u16, result: bool, into: u64 }
+
+pub fn Held.plain(item: u64, row: u64) -> Held { Held { item, row, hit: 0, result: false, into: 0 } }
+
+/// Where a thought is: an item, or a member of the run that item is.
+@derive(Copy)
+priv struct ThoughtAt { item: u64, call: Option<u64> }
+
+/// A block of the message being streamed: Harness's number for it, and where it is.
+@derive(Copy)
+priv struct Streamed { block: u64, thought: bool, at: ThoughtAt }
+
+/// A block of a committed message, and how long a thought took, if Harness knows.
+pub struct Written { thought: bool, text: str, took: Option<u64> }
+
+pub struct Transcript {
+    items: Vec<Item>
+    /// One blank row separates items, but none those of one run.
+    tops: Vec<Extent>
+    width: u64
+    /// The first item whose rows or position may be out of date.
+    stale_from: u64
+    /// A turn is running, so a run at the end is still open.
+    live: bool
+    /// The blocks streamed of a message that is not committed, in order.
+    parts: Vec<Streamed>
+    /// Which of them grows.
+    part: Option<u64>
+    /// The reply being streamed.
+    open: Option<u64>
+    flow: Flow
+    /// The thought being streamed, and how long it has taken.
+    thought: Option<ThoughtAt>
+    /// The last row of a streaming collapsed thought, kept while the thought grows.
+    thought_wrap: ThoughtWrap
+    watch: Stopwatch
+    /// `Preparing Bash… · 2.1 KB` while a call is being written.
+    preparing: str
+    /// The commands of shell mode.
+    shells: Vec<ShellRun>
+    look: Look
+    /// The match that find shows.
+    found: Option<Found>
+    turn: u64
+    /// A new turn has begun, so nothing joins the run before it.
+    fresh: bool
+    /// Grows with every change.
+    revision: u64
+    /// The messages and calls that have come in.
+    arrived: (u64, u64)
+    now: u64
+    /// Where items were put in between others, for what refers to items from outside.
+    inserted: Vec<u64>
+    /// `now` when it was last drawn.
+    drawn: u64
+    bright: bool
+}
+
+pub fn Transcript.new(cwd: str) -> Transcript {
+    let t = Transcript { items: [], tops: [], width: 0, stale_from: 0, live: false, parts: [], part: .None, open: .None, flow: Flow.new(),
+        thought: .None, thought_wrap: ThoughtWrap.new(), watch: Stopwatch.new(), preparing: "", shells: [], look: Look.new(), found: .None, turn: 0, fresh: false, revision: 0, arrived: (0, 0), now: 0, inserted: [], drawn: 0, bright: true }
+    t.push(.Header, cwd)
+    t
+}
+
+/// The folder at the top.
+pub fn Transcript.set_folder(mut t: Transcript, cwd: str) {
+    if t.items.len() == 0 || t.items[0].kind != .Header { return }
+    t.items[0].text = cwd.clone()
+    t.touch(0)
+}
+
+pub fn Transcript.push(mut t: Transcript, kind: ItemKind, text: str) {
+    // A run that was last loses its live row.
+    t.drop_pending()
+    t.touch_last()
+    // The row that says a call is being written goes again, and that call must still start a run.
+    if kind != .Pending { t.fresh = false }
+    if kind == .User || kind == .Steer || kind == .Told || kind == .Settled || kind == .Note || kind == .Error || kind == .Shell { t.arrived.0 += 1 }
+    // So that no two items at one place ever have the same version.
+    t.revision += 1
+    t.items.push(Item { kind, text: text.clone(), took: 0, calls: [], turn: t.turn, open: .None, rows: Block.new(), joined: false, stale: true, version: t.revision })
+}
+
+pub fn Transcript.touch(mut t: Transcript, i: u64) {
+    t.revision += 1
+    t.items[i].stale = true
+    t.items[i].version = t.revision
+    if i < t.stale_from { t.stale_from = i }
+    if t.look.display != .Focus || t.items[i].kind != .Run { return }
+    // The run's first row sums up all of it.
+    let (first, last) = t.run_at(i) ?? (i, i)
+    for k in first..last + 1 { t.items[k].stale = true }
+    if first < t.stale_from { t.stale_from = first }
+}
+
+priv fn joins(k: ItemKind) -> bool { k == .Run || k == .Reply || k == .Thought }
+
+/// The items that make up the run which item `i` belongs to. Focus takes the replies and thoughts
+/// between two of a turn's runs into one.
+pub fn Transcript.run_at(t: Transcript, i: u64) -> Option<(u64, u64)> {
+    if t.look.display != .Focus { return if t.items[i].kind == .Run { .Some((i, i)) } else { .None } }
+    if !joins(t.items[i].kind) { return .None }
+    let first = Option<u64>.None
+    let last = i
+    let k = i
+    loop {
+        if t.items[k].kind == .Run { first = .Some(k) }
+        if k == 0 || t.items[k - 1].turn != t.items[i].turn || !joins(t.items[k - 1].kind) { break }
+        k -= 1
+    }
+    let .Some(from) = first else { return .None }
+    let ends = t.items[i].kind == .Run
+    k = i + 1
+    while k < t.items.len() && t.items[k].turn == t.items[i].turn && joins(t.items[k].kind) {
+        if t.items[k].kind == .Run { last = k; ends = true }
+        k += 1
+    }
+    if ends { .Some((from, last)) } else { .None }
+}
+
+/// Whether the run that starts at item `first` shows all its calls.
+pub fn Transcript.is_open(t: Transcript, first: u64) -> bool {
+    if t.items[first].kind == .Run && t.found is .Some(f) && f.item >= first && f.item < t.items.len() {
+        let (from, _) = t.run_at(f.item) ?? (f.item, f.item)
+        if from == first { return true }
+    }
+    t.items[first].open ?? (t.look.display == .Detailed)
+}
+
+priv fn Transcript.touch_last(mut t: Transcript) {
+    if t.items.len() > 0 && t.items[t.items.len() - 1].kind == .Run { t.touch(t.items.len() - 1) }
+}
+
+pub fn Transcript.user(mut t: Transcript, text: str) { t.push(.User, text) }
+/// A message that joined a running turn.
+pub fn Transcript.steer(mut t: Transcript, text: str) { t.push(.Steer, text) }
+pub fn Transcript.reply(mut t: Transcript, text: str) { t.push(.Reply, text) }
+
+pub const ENDED_WELL: u64 = 1
+pub const ENDED_STOPPED: u64 = 2
+
+/// What another agent told this one.
+pub fn Transcript.told(mut t: Transcript, from: str, text: str) { t.push(.Told, "${from.replace("\n", " ")}\n$text") }
+
+/// A subagent ended: how, and what Harness says of it.
+pub fn Transcript.settled_kid(mut t: Transcript, how: u64, text: str) {
+    t.push(.Settled, text)
+    let i = t.items.len() - 1
+    t.items[i].took = how
+}
+
+pub fn Transcript.note(mut t: Transcript, text: str) { t.push(.Note, text) }
+pub fn Transcript.error(mut t: Transcript, text: str) { t.push(.Error, text) }
+
+/// Adds text to a reply being streamed.
+pub fn Transcript.stream(mut t: Transcript, block: u64, text: str) {
+    t.watch.pause(t.now)
+    t.prepare("")
+    t.turn_to(block, false, text)
+    let .Some(i) = t.open else { return }
+    t.items[i].text.push(text)
+    t.touch(i)
+}
+
+/// Goes to the block that `text` is of, which begins with its first word.
+priv fn Transcript.turn_to(mut t: Transcript, block: u64, thought: bool, text: str) {
+    if t.part is .Some(p) && t.parts[p].block == block && t.parts[p].thought == thought { return }
+    let known = Option<u64>.None
+    for p in 0..t.parts.len() { if t.parts[p].block == block && t.parts[p].thought == thought { known = .Some(p) } }
+    if known.is_none() && text.trim().len() == 0 { t.leave(); return }
+    t.leave()
+    let spent: u64 = 0
+    let p = if known is .Some(p) {
+        let at = t.parts[p].at
+        spent = if at.call is .Some(c) { t.items[at.item].calls[c].watch.spent } else { t.items[at.item].took }
+        t.touch(at.item)
+        p
+    } else {
+        let at = if thought { t.add_thought("", 0) } else { t.push(.Reply, ""); ThoughtAt { item: t.items.len() - 1, call: .None } }
+        t.parts.push(Streamed { block, thought, at })
+        t.parts.len() - 1
+    }
+    t.part = .Some(p)
+    let at = t.parts[p].at
+    if thought {
+        t.thought_wrap = ThoughtWrap.new()
+        t.thought = .Some(at)
+        t.watch = Stopwatch { spent, since: t.now }
+    } else {
+        t.open = .Some(at.item)
+        t.flow = Flow.new()
+    }
+}
+
+/// The block that grew is over, but its message may go on.
+priv fn Transcript.leave(mut t: Transcript) {
+    if t.open is .Some(i) { t.touch(i) }
+    if t.thought is .Some(at) { t.time(at, t.watch.elapsed(t.now)) }
+    t.part = .None
+    t.open = .None
+    t.thought = .None
+    t.watch = Stopwatch.new()
+}
+
+priv fn Transcript.time(mut t: Transcript, at: ThoughtAt, took: u64) {
+    if at.call is .Some(c) { t.items[at.item].calls[c].watch.spent = took } else { t.items[at.item].took = took }
+    t.touch(at.item)
+}
+
+/// What was streamed is over as it stands.
+pub fn Transcript.end_stream(mut t: Transcript) {
+    t.prepare("")
+    t.leave()
+    t.parts = []
+}
+
+/// Whether what comes next joins the run at the end.
+priv fn Transcript.in_run(t: Transcript) -> bool { !t.fresh && t.items[t.items.len() - 1].kind == .Run }
+
+pub fn Transcript.begin_turn(mut t: Transcript) { t.fresh = true; t.turn += 1 }
+
+priv fn Transcript.drop_last(mut t: Transcript) {
+    let i = t.items.len() - 1
+    t.items.truncate(i)
+    t.tops.truncate(i)
+    t.stale_from = std.num.min<u64>(t.stale_from, i)
+    t.touch_last()
+}
+
+priv fn Transcript.drop_pending(mut t: Transcript) {
+    if t.items.len() > 0 && t.items[t.items.len() - 1].kind == .Pending { t.drop_last() }
+}
+
+/// Says that a call is being written; empty text says that none is.
+pub fn Transcript.prepare(mut t: Transcript, text: str) {
+    if text.len() == 0 && t.preparing.len() == 0 { return }
+    if text.len() > 0 { t.watch.pause(t.now) }
+    t.preparing = text.clone()
+    t.drop_pending()
+    if t.in_run() { t.touch_last() } else if text.len() > 0 { t.push(.Pending, text) }
+}
+
+/// Adds text to a thought being streamed.
+pub fn Transcript.think(mut t: Transcript, block: u64, text: str) {
+    t.prepare("")
+    t.turn_to(block, true, text)
+    let .Some(at) = t.thought else { return }
+    t.watch.run(t.now)
+    if at.call is .Some(c) { t.items[at.item].calls[c].target.push(text) } else { t.items[at.item].text.push(text) }
+    t.touch(at.item)
+}
+
+priv fn Transcript.add_thought(mut t: Transcript, text: str, took: u64) -> ThoughtAt {
+    if t.in_run() {
+        let i = t.items.len() - 1
+        t.items[i].calls.push(Call.thought(text, took))
+        t.touch(i)
+        return ThoughtAt { item: i, call: .Some(t.items[i].calls.len() - 1) }
+    }
+    t.push(.Thought, text)
+    let i = t.items.len() - 1
+    t.items[i].took = took
+    ThoughtAt { item: i, call: .None }
+}
+
+/// The blocks of the committed message take the place of what was streamed. What it has no block for goes.
+pub fn Transcript.settle(mut t: Transcript, said: Vec<Written>) {
+    t.prepare("")
+    t.leave()
+    let parts = std.mem.take(mut t.parts)
+    // Which part each block was streamed as. From the end, as it is the start that may have been missed.
+    let places: Vec<Option<u64>> = []
+    for _ in said { places.push(.None) }
+    let left = parts.len()
+    let b = said.len()
+    while b > 0 {
+        b -= 1
+        if said[b].text.trim().len() == 0 { continue }
+        let p = left
+        while p > 0 && parts[p - 1].thought != said[b].thought { p -= 1 }
+        if p > 0 { places[b] = .Some(p - 1); left = p - 1 }
+    }
+    for b in 0..said.len() {
+        let one = said[b]
+        if one.text.trim().len() == 0 { continue }
+        if !one.thought { t.arrived.0 += 1 }
+        if places[b] is .Some(p) { t.fill(parts[p].at, one); continue }
+        let next = b + 1
+        while next < said.len() && places[next].is_none() { next += 1 }
+        if next < said.len() && places[next] is .Some(p) {
+            let i = parts[p].at.item
+            // Between the calls of a run, if that is where the next thought is.
+            if one.thought && parts[p].at.call is .Some(c) {
+                t.items[i].calls.insert(c, Call.thought(one.text, one.took ?? 0)) ?? ()
+                for k in 0..parts.len() { if parts[k].at.item == i && parts[k].at.call is .Some(m) && m >= c { parts[k].at.call = .Some(m + 1) } }
+                if t.found is .Some(f) && f.item == i && f.call >= c { t.found = .Some(Found { call: f.call + 1, ..f }) }
+                t.touch(i)
+                continue
+            }
+            t.insert(i, one)
+            for k in 0..parts.len() { if parts[k].at.item >= i { parts[k].at.item += 1 } }
+        } else if one.thought { let _ = t.add_thought(one.text, one.took ?? 0) } else { t.reply(one.text) }
+    }
+    let p = parts.len()
+    while p > 0 {
+        p -= 1
+        let kept = false
+        for place in places { if place == .Some(p) { kept = true } }
+        if !kept { t.discard(parts[p].at) }
+    }
+}
+
+/// A block as it was committed.
+priv fn Transcript.fill(mut t: Transcript, at: ThoughtAt, said: Written) {
+    if said.took is .Some(took) { t.time(at, took) }
+    if at.call is .Some(c) {
+        if t.items[at.item].calls[c].target == said.text { return }
+        t.items[at.item].calls[c].target = said.text.clone()
+    } else {
+        if t.items[at.item].text == said.text { return }
+        t.items[at.item].text = said.text.clone()
+    }
+    t.touch(at.item)
+}
+
+/// Takes back what was streamed. An item that others follow stays, without rows.
+priv fn Transcript.discard(mut t: Transcript, at: ThoughtAt) {
+    if t.found is .Some(f) && f.item == at.item && (at.call.is_none() || at.call == .Some(f.call)) { t.found = .None }
+    if at.call is .Some(c) { let _ = t.items[at.item].calls.try_remove(c) }
+    else if at.item + 1 == t.items.len() { t.drop_last(); return }
+    else { t.items[at.item].text = "" }
+    t.touch(at.item)
+}
+
+/// Puts a block that was not streamed before item `i`.
+priv fn Transcript.insert(mut t: Transcript, i: u64, said: Written) {
+    let kind = if said.thought { ItemKind.Thought } else { ItemKind.Reply }
+    let item = Item { kind, text: said.text.clone(), took: said.took ?? 0, calls: [], turn: t.turn, open: .None, rows: Block.new(), joined: false, stale: true, version: t.revision }
+    t.items.insert(i, move item) ?? ()
+    // The rows on screen are still those of the last layout, where it has none.
+    if i < t.tops.len() { let top = t.tops[i].top; t.tops.insert(i, Extent { top, end: top }) ?? () }
+    // What came in while the reply was written moves down.
+    for s in 0..t.shells.len() { if t.shells[s].item >= i { t.shells[s].item += 1 } }
+    t.inserted.push(i)
+    if t.found is .Some(f) && f.item >= i { t.found = .Some(Found { item: f.item + 1, ..f }) }
+    t.touch(i)
+    t.touch(i + 1)
+}
+
+/// When the seconds shown for a thought or a running call change next; 0 for never.
+pub fn Transcript.next_second(t: Transcript, now: u64) -> u64 {
+    let due = t.watch.next_second(now)
+    let last = t.items.len() - 1
+    if t.live && t.items[last].kind == .Run {
+        for call in t.items[last].calls { due = earlier(due, call.watch.next_second(now)) }
+    }
+    due
+}
+
+pub fn Transcript.show(mut t: Transcript, look: Look) {
+    t.look = look
+    t.revision += 1
+    // Every row may move.
+    t.width = 0
+}
+
+/// What comes in next came at `now`, however long ago the last frame was.
+pub fn Transcript.tick(mut t: Transcript, now: u64) { if now > t.now { t.now = now } }
+
+/// Brings the clock up to `now`: running dots pulse, and running work shows its seconds. Calls named
+/// in `held` wait for the user, which does not count.
+pub fn Transcript.animate(mut t: Transcript, now: u64, light: bool, held: [str]) {
+    let before = t.drawn
+    t.now = now
+    t.drawn = now
+    let last = t.items.len() - 1
+    if t.thought is .Some(at) && t.watch.elapsed(before) / SECOND_NS != t.watch.elapsed(now) / SECOND_NS { t.touch(at.item) }
+    let turned = light != t.bright
+    t.bright = light
+    if t.items[last].kind == .Pending { if turned { t.touch(last) }; return }
+    if !t.live || t.items[last].kind != .Run { return }
+    if turned { t.touch(last) }
+    for c in 0..t.items[last].calls.len() {
+        if t.items[last].calls[c].output.is_some() || t.items[last].calls[c].kind == .Thought { continue }
+        let old = t.items[last].calls[c].watch.elapsed(before) / SECOND_NS
+        if one_of(t.items[last].calls[c].id, held) { t.items[last].calls[c].watch.pause(now) } else { t.items[last].calls[c].watch.run(now) }
+        if old != t.items[last].calls[c].watch.elapsed(now) / SECOND_NS { t.touch(last) }
+    }
+}
+
+pub fn Transcript.set_live(mut t: Transcript, live: bool) {
+    if t.live == live { return }
+    t.live = live
+    t.touch_last()
+}
+
+pub fn Transcript.call(mut t: Transcript, id: str, name: str, arguments: str) {
+    t.prepare("")
+    if !t.in_run() { t.push(.Run, "") }
+    let last = t.items.len() - 1
+    let call = Call.new(id, name, arguments)
+    t.arrived.1 += 1
+    if t.live { call.watch.run(t.now) }
+    t.items[last].calls.push(move call)
+    t.touch(last)
+}
+
+/// Records a call's result. A result for an unknown call is ignored.
+pub fn Transcript.result(mut t: Transcript, id: str, output: str, failed: bool, diff: Option<Applied>) {
+    let i = t.items.len()
+    while i > 0 {
+        i -= 1
+        for c in 0..t.items[i].calls.len() {
+            if t.items[i].calls[c].id != id { continue }
+            t.items[i].calls[c].output = .Some(output.clone())
+            t.items[i].calls[c].failed = failed
+            t.items[i].calls[c].watch.pause(t.now)
+            t.items[i].calls[c].diff = diff.clone()
+            t.touch(i)
+            return
+        }
+    }
+}
+
+priv const CARET: str = "▍"
+
+pub const TITLE: str = "dsh-blood"
+
+priv fn lay_header(mut out: Block, cwd: str, width: u64) {
+    out.put("›_ ", bold(fg(ACCENT)))
+    for i in 0..TITLE.len() { out.put(TITLE[i..i + 1], bold(fg(blend(ACCENT, TOOL, i, TITLE.len() - 1)))) }
+    if width >= 21 && cwd.len() > 0 {
+        out.put("  ·  ", fg(MUTED))
+        out.put(truncate(cwd, width - 19), fg(MUTED))
+    }
+    out.end_row()
+    out.end_row()
+}
+
+/// The prompt on its band, one wrapped paragraph per line.
+priv fn lay_user(mut out: Block, text: str, width: u64, steer: bool) {
+    let band = on(plain(), BAND)
+    let rest = Ink.of("   ", band)
+    let first = Ink.of(" ", band)
+    first.push("› ", on(bold(fg(ACCENT)), BAND))
+    let start = true
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let ink = Ink.of(lines[i].replace("\t", "    "), on(fg(TEXT), BAND))
+        if steer && i + 1 == lines.len() { ink.push(" ↳ steer", on(fg(MUTED), BAND)) }
+        // The last column stays free, as in dshrs, but keeps the band.
+        let fill = Fill { style: band, width }
+        let _ = wrap_limited(
+            mut out, ink, width - 1, if start { first } else { rest }, rest, std.u64.MAX, .Some(fill),
+        )
+        start = false
+    }
+}
+
+priv fn lay_led(mut out: Block, text: str, width: u64, style: terminal.Style, lead: Ink) {
+    let _ = wrap(mut out, Ink.of(text, style), width, lead, Ink.of("  ", plain()))
+}
+
+/// Lays out item `i` and says whether it follows the one before without a blank row.
+priv fn Transcript.lay_item(mut t: Transcript, i: u64, lay: Lay) -> (Block, bool) {
+    let out = Block.new()
+    let width = lay.width
+    let item = t.items[i]
+    let run = t.run_at(i)
+    let joined = false
+    let open = false
+    if run is .Some((first, _)) {
+        joined = first != i
+        open = t.is_open(first)
+        // Between two runs that are folded into one.
+        if joined && item.kind != .Run && !open { return (move out, true) }
+    }
+    let streaming = if t.thought is .Some(s) && s.item == i { Option.Some(s) } else { Option<ThoughtAt>.None }
+    match item.kind {
+        .Header => lay_header(mut out, item.text, width),
+        .User => lay_user(mut out, item.text, width, false),
+        .Steer => lay_user(mut out, item.text, width, true),
+        .Reply => if item.text.trim().len() > 0 { lay_reply(mut out, item.text, width) },
+        .Thought => {
+            out.hit = HIT_THOUGHT
+            if streaming.is_some() {
+                let wrap = std.mem.replace(mut t.thought_wrap, ThoughtWrap.new())
+                lay_thought(mut out, mut wrap, item.text, item.took, lay.opened(item.open ?? false), if joined { 2 } else { 0 }, true)
+                t.thought_wrap = move wrap
+            } else {
+                let wrap = ThoughtWrap.new()
+                lay_thought(mut out, mut wrap, item.text, item.took, lay.opened(item.open ?? false), if joined { 2 } else { 0 }, false)
+            }
+        },
+        .Run => {
+            let (first, last) = run ?? (i, i)
+            let live = lay.live && i == last
+            if i == first {
+                let s = Summary.new()
+                for k in first..last + 1 { s.add(t.items[k].calls, lay.look.diffs) }
+                lay_summary(mut out, s, Lay { live: t.live && last + 1 == t.items.len(), ..lay })
+            }
+            let wrap = if streaming.is_some() { std.mem.replace(mut t.thought_wrap, ThoughtWrap.new()) } else { ThoughtWrap.new() }
+            lay_calls(mut out, item.calls, open, Lay { live, ..lay }, t.preparing, if streaming is .Some(s) { s.call } else { .None }, t.found_in(i), mut wrap)
+            if streaming.is_some() { t.thought_wrap = move wrap }
+        },
+        .Shell => for s in t.shells {
+            if s.item != i { continue }
+            let here = if t.found is .Some(f) && f.item == i { t.found } else { Option<Found>.None }
+            lay_shell(mut out, item.text, s, width, t.is_open(i) || (here is .Some(f) && f.field == .Result), here)
+        },
+        .Pending => {
+            out.put("● ", fg(if lay.bright { TEXT } else { MUTED }))
+            out.put(truncate(item.text, less(width, 2)), fg(MUTED))
+            out.end_row()
+        },
+        .Told => {
+            let said = item.text.clone()
+            let cut = std.bytes.find_byte(said, 0, said.len(), 10)
+            let who = said[0..cut].clone()
+            let what = said[cut + 1..said.len()].clone()
+            out.put(" From ", fg(MUTED))
+            out.put(truncate(who, less(width, 6)), bold(fg(ACCENT)))
+            out.end_row()
+            let bar = Ink.of("│ ", fg(CHROME))
+            for line in what.split("\n") { let _ = wrap(mut out, Ink.of(line.replace("\t", "    "), fg(TEXT)), width, bar, bar) }
+        },
+        .Agent => lay_led(mut out, "Subagent ${item.text}", width, bold(fg(ACCENT)), Ink.of("◈ ", bold(fg(ACCENT)))),
+        .Settled => lay_led(mut out, item.text, width, fg(TEXT), Ink.of("◈ ", bold(fg(if item.took == ENDED_WELL { GOOD } else if item.took == ENDED_STOPPED { WARN } else { BAD })))),
+        .Note => lay_led(mut out, item.text, width, fg(SUBDUED), Ink.of("· ", fg(MUTED))),
+        .Error => lay_led(mut out, item.text, width, fg(BAD), Ink.of("✕ ", bold(fg(BAD)))),
+    }
+    (move out, joined)
+}
+
+/// Brings the rows up to date for `width` and returns the total height.
+pub fn Transcript.layout(mut t: Transcript, width: u64) -> u64 {
+    let n = t.items.len()
+    let all = t.width != width
+    let from = if all { 0 } else { t.stale_from }
+    t.width = width
+    if all { t.flow = Flow.new() }
+    for i in from..n {
+        if t.open == .Some(i) && (all || t.items[i].stale) {
+            let rows = std.mem.replace(mut t.items[i].rows, Block.new())
+            let (first, rest) = reply_leads()
+            t.flow.lay(mut rows, t.items[i].text, width, first, rest)
+            // The caret of a reply that is still arriving.
+            rows.extend(CARET, fg(ACCENT))
+            t.items[i].rows = move rows
+            t.items[i].stale = false
+        } else if all || t.items[i].stale {
+            let live = t.live && i + 1 == n
+            let lay = Lay { width, live, look: t.look, bright: t.bright, now: t.now, elapsed: t.watch.elapsed(t.now) }
+            let (rows, follows) = t.lay_item(i, lay)
+            if t.found is .Some(f) && f.item == i && f.field == .Text { rows.light(f.from, f.to) }
+            t.items[i].rows = rows
+            t.items[i].joined = follows
+            t.items[i].stale = false
+        }
+        // What has no rows takes no blank row either.
+        let above: u64 = if i == 0 { 0 } else { t.tops[i - 1].end }
+        let height = t.items[i].rows.height()
+        let top = if height == 0 || above == 0 || t.items[i].joined { above } else { above + 1 }
+        let place = Extent { top, end: top + height }
+        if i < t.tops.len() { t.tops[i] = place } else { t.tops.push(place) }
+    }
+    t.stale_from = n
+    t.height()
+}
+
+/// The height of the last layout.
+pub fn Transcript.height(t: Transcript) -> u64 { if t.tops.len() == 0 { 0 } else { t.tops[t.tops.len() - 1].end } }
+
+/// The item that holds row `row`, or one before the blank row there.
+pub fn Transcript.item_at(t: Transcript, row: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = t.tops.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if t.tops[mid].top <= row { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Transcript.held(t: Transcript, row: u64) -> Held {
+    // In a window too small to draw, nothing has been laid out yet.
+    if t.tops.len() == 0 { return Held.plain(0, 0) }
+    let i = t.item_at(row)
+    let local = row - t.tops[i].top
+    let h = Held.plain(i, local)
+    if t.items[i].kind != .Run || local >= t.items[i].rows.height() { return h }
+    let k = local
+    while k > 0 && t.items[i].rows.rows[k].hit == 0 { k -= 1 }
+    let hit = t.items[i].rows.rows[k].hit
+    if hit == 0 || hit >= HIT_LIVE { return h }
+    let .Some((first, result, _)) = t.items[i].rows.call_rows(hit) else { return h }
+    h.hit = hit
+    h.result = local >= result
+    h.into = local - (if h.result { result } else { first })
+    h
+}
+
+/// The first row of call `hit`, the first of its result, and the end of both. Without a result the last two are the same.
+priv fn Block.call_rows(b: Block, hit: u16) -> Option<(u64, u64, u64)> {
+    let n = b.height()
+    let first: u64 = 0
+    while first < n && b.rows[first].hit != hit { first += 1 }
+    if first == n { return .None }
+    let result = n
+    let end = first + 1
+    while end < n && (b.rows[end].hit == 0 || b.rows[end].hit == hit) {
+        let at = b.rows[end - 1].end
+        if result == n && b.rows[end].end > at {
+            let lead = b.segs[at.to_u64()]
+            if b.text[lead.start..lead.end].contains("⎿") { result = end }
+        }
+        end += 1
+    }
+    .Some((first, std.num.min<u64>(result, end), end))
+}
+
+/// Where a held row is now.
+pub fn Transcript.row_of(t: Transcript, h: Held) -> u64 {
+    if t.tops.len() == 0 { return 0 }
+    let i = std.num.min<u64>(h.item, t.tops.len() - 1)
+    let at = t.tops[i]
+    if h.hit != 0 && t.items[i].rows.call_rows(h.hit) is .Some((first, result, end)) {
+        return at.top + std.num.min<u64>((if h.result && result < end { result } else { first }) + h.into, end - 1)
+    }
+    at.top + std.num.min<u64>(h.row, at.end - at.top)
+}
+
+/// What a click at row `row`, column `col` opens: an item, and what in it.
+pub fn Transcript.hit(t: Transcript, row: u64, col: u64) -> Option<(u64, u16)> {
+    if row >= t.height() { return .None }
+    let i = t.item_at(row)
+    let local = row - t.tops[i].top
+    if local >= t.items[i].rows.height() { return .None }
+    let r = t.items[i].rows.rows[local]
+    if r.hit == 0 || !(r.quiet() || col < r.lead.to_u64()) { return .None }
+    if r.hit != HIT_LIVE { return .Some((i, r.hit)) }
+    if (col == 4 || col == 5) && t.thought is .Some(s) && s.item == i && s.call is .Some(c) && t.preparing.len() == 0 { return .Some((i, (c + 1).to_u16())) }
+    .Some((i, HIT_RUN))
+}
+
+/// Row `row` as it is copied. A blank row between items is an empty line.
+pub fn Transcript.line(t: Transcript, row: u64) -> Line {
+    let i = t.item_at(row)
+    let local = row - t.tops[i].top
+    if local >= t.items[i].rows.height() { return Line { text: "", lead: 0, join: .None, shown: true } }
+    let line = t.items[i].rows.line(local)
+    // The caret of a reply that is still arriving is not part of it.
+    if t.open == .Some(i) && line.text.ends_with(CARET) { line.text = "${line.text[0..line.text.len() - CARET.len()]}" }
+    line
+}
+
+/// Whether rows `from..to` have a `:`, which every address does, apart from white space cut out of them.
+pub fn Transcript.may_link(t: Transcript, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    for i in t.item_at(from)..t.items.len() {
+        if t.tops[i].top >= to { return false }
+        let b = t.items[i].rows
+        let n = b.height()
+        if n == 0 { continue }
+        let first = less(from, t.tops[i].top)
+        if first >= n { continue }
+        let last = std.num.min<u64>(to - t.tops[i].top, n)
+        let one: u64 = if first == 0 { 0 } else { b.rows[first - 1].end.to_u64() }
+        let two = b.rows[last - 1].end.to_u64()
+        if one >= two { continue }
+        let (at, end) = (b.segs[one].start, b.segs[two - 1].end)
+        while at < end {
+            at = std.bytes.find_byte(b.text, at, end, ':')
+            if at < end && (at + 1 == end || b.text.byte(at + 1) == '/') { return true }
+            at += 1
+        }
+    }
+    false
+}
+
+/// Opens or closes what was hit. Of the calls only one is open at a time.
+pub fn Transcript.toggle(mut t: Transcript, i: u64, hit: u16) {
+    if i >= t.items.len() { return }
+    if hit == HIT_THOUGHT { t.items[i].open = .Some(!(t.items[i].open ?? false)); t.touch(i); return }
+    if hit == HIT_RUN {
+        let (first, last) = t.run_at(i) ?? (i, i)
+        t.items[first].open = .Some(!t.is_open(first))
+        for k in first..last + 1 { t.touch(k) }
+        return
+    }
+    let c = hit.to_u64() - 1
+    if c >= t.items[i].calls.len() { return }
+    let open = !t.items[i].calls[c].open
+    if open && t.items[i].calls[c].kind != .Thought {
+        for k in 0..t.items.len() {
+            for m in 0..t.items[k].calls.len() {
+                if t.items[k].calls[m].open && t.items[k].calls[m].kind != .Thought { t.items[k].calls[m].open = false; t.touch(k) }
+            }
+        }
+    }
+    t.items[i].calls[c].open = open
+    t.touch(i)
+}
+
+/// The item and the place in it of the call named `id`.
+pub fn Transcript.find_call(t: Transcript, id: str) -> Option<(u64, u16)> {
+    let i = t.items.len()
+    while i > 0 {
+        i -= 1
+        for c in 0..t.items[i].calls.len() { if t.items[i].calls[c].id == id && id.len() > 0 { return .Some((i, (c + 1).to_u16())) } }
+    }
+    .None
+}
+
+/// The first row that `hit` of item `i` has.
+pub fn Transcript.row_with(t: Transcript, i: u64, hit: u16) -> u64 {
+    if i >= t.tops.len() { return t.height() }
+    for k in 0..t.items[i].rows.height() { if t.items[i].rows.rows[k].hit == hit { return t.tops[i].top + k } }
+    t.tops[i].top
+}
+
+/// Draws `rows` rows from row `top` at `(x, y)`.
+pub fn Transcript.draw(t: Transcript, mut g: terminal.Grid, top: u64, x: u64, y: u64, cols: u64, rows: u64) {
+    if t.tops.len() == 0 { return }
+    let end = std.num.min<u64>(top + rows, t.height())
+    let i = t.item_at(top)
+    let row = top
+    while row < end {
+        let local = row - t.tops[i].top
+        if local < t.items[i].rows.height() {
+            t.items[i].rows.draw(mut g, local, x, y + row - top, cols)
+            row += 1
+            continue
+        }
+        // Past this item, and the blank row before the next one if there is one.
+        i += 1
+        row = t.tops[i].top
+    }
+}

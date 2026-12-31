@@ -1,0 +1,281 @@
+/// A list to choose from: the `/` menu above the composer, and the sessions over the transcript.
+namespace dshblood
+
+@derive(Copy, Eq, Show)
+pub enum Listing { Closed, Menu, Sessions, Models, Efforts, Thinking, Permissions, Context, Cache, Enter, History, Files, Views, Results, Runs, Skills, Themes, Providers }
+
+/// It completes what is being typed, so the keys still go to the draft.
+pub fn Listing.completes(k: Listing) -> bool { k == .Menu || k == .Files }
+
+/// Above the composer and as wide; the others float over the transcript.
+priv fn Listing.docked(k: Listing) -> bool { !(k == .Sessions || k == .Models || k == .Results || k == .Runs || k == .Skills || k == .Providers) }
+
+/// `mark` is green; it says which entry is in use.
+pub struct Choice { value: str, label: str, mark: str, detail: str }
+
+pub struct Picker {
+    kind: Listing
+    items: Vec<Choice>
+    /// All entries, even when `items` holds only the newest page.
+    total: u64
+    /// The items that match `query`, best first.
+    shown: Vec<u64>
+    query: str
+    at: u64
+    /// The provider whose actions or models these are, or the session whose subagents.
+    about: str
+    /// What the title says about them.
+    note: str
+    /// Why there is nothing to choose.
+    empty: str
+    /// What is known of each session's title, and whether some are being read.
+    titles: Vec<Title>
+    /// The request that reads some; 0 for none.
+    reading: u64
+    /// How many entries there was room for when it was last drawn.
+    fits: u64
+}
+
+/// `Old`: from the last time the list was open; another window may have changed it.
+@derive(Copy, Eq, Show)
+pub enum Title { None, Old, Read }
+
+pub fn Picker.new() -> Picker {
+    Picker { kind: .Closed, items: [], total: 0, shown: [], query: "", at: 0, about: "", note: "", empty: "", titles: [], reading: 0, fits: 0 }
+}
+
+pub fn Picker.open(mut p: Picker, kind: Listing, move items: Vec<Choice>, empty: str) {
+    p.kind = kind
+    p.total = items.len()
+    p.items = move items
+    p.empty = empty.clone()
+    p.query = ""
+    p.about = ""
+    p.note = ""
+    p.at = 0
+    p.titles = []
+    p.reading = 0
+    p.filter()
+}
+
+pub fn Picker.close(mut p: Picker) { p.kind = .Closed; p.items = []; p.titles = []; p.total = 0; p.shown = [] }
+
+/// Entries that begin with the query come before those that contain it.
+priv fn Picker.filter(mut p: Picker) {
+    let want = p.query.lower()
+    let words = want.split(" ")
+    let rest: Vec<u64> = []
+    let shown: Vec<u64> = []
+    for i in 0..p.items.len() {
+        let label = p.items[i].label.lower()
+        // Past prompts stay in their order.
+        if p.kind == .History { if label.contains(want) { shown.push(i) }; continue }
+        // A whole name comes first, so `/session` does not run `/sessions`.
+        if label == want { shown.insert(0, i) ?? () }
+        else if label.starts_with(want) { shown.push(i) }
+        else {
+            let text = if p.kind == .Menu { label } else { "$label ${p.items[i].detail.lower()}" }
+            let all = true
+            for w in words { if !text.contains(w) { all = false } }
+            if all { rest.push(i) }
+        }
+    }
+    for i in rest { shown.push(i) }
+    p.shown = move shown
+    if p.at >= p.shown.len() { p.at = 0 }
+}
+
+pub fn Picker.search(mut p: Picker, query: str) {
+    if p.query == query { return }
+    p.query = query.clone()
+    p.at = 0
+    p.filter()
+}
+
+/// Puts new entries in the place of the old, keeping the selection on the entry it was on.
+pub fn Picker.renew(mut p: Picker, move items: Vec<Choice>) {
+    let kept = p.chosen()
+    p.total = items.len()
+    p.items = move items
+    p.filter()
+    for i in 0..p.shown.len() { if kept is .Some(v) && p.items[p.shown[i]].value == v { p.at = i } }
+}
+
+/// Names sessions, and keeps the selection.
+pub fn Picker.name(mut p: Picker, named: Vec<(str, str)>) {
+    let changed = false
+    for i in 0..p.items.len() {
+        for (value, label) in named { if p.items[i].value == value && p.items[i].label != label { p.items[i].label = label.clone(); changed = true } }
+    }
+    if !changed { return }
+    let kept = p.chosen()
+    p.filter()
+    for i in 0..p.shown.len() { if kept is .Some(v) && p.items[p.shown[i]].value == v { p.at = i } }
+}
+
+/// How many titles to read at once.
+priv const TITLES: u64 = 10
+
+/// The sessions whose titles to read next, as JSON: those on screen, or while something is looked for any, as
+/// it may be the one. Harness reads a whole log for each that has changed.
+pub fn Picker.untitled(mut p: Picker) -> str {
+    if p.titles.len() == 0 || p.reading != 0 { return "" }
+    let out = ""
+    let n: u64 = 0
+    let finds = p.query.len() > 0
+    let page = std.num.max<u64>(p.fits, 1)
+    let from = if finds { 0 } else { p.first(page) }
+    let to = if finds { p.items.len() } else { std.num.min<u64>(from + page, p.shown.len()) }
+    // What has no title at all comes first.
+    for want in [Title.None, Title.Old] {
+        for k in from..to {
+            if n == TITLES { break }
+            let i = if finds { k } else { p.shown[k] }
+            if p.titles[i] != want { continue }
+            p.titles[i] = .Read
+            if n > 0 { out.push(",") }
+            out.push(quoted(p.items[i].value))
+            n += 1
+        }
+    }
+    out
+}
+
+/// The first entry on screen, if `page` of them are.
+priv fn Picker.first(p: Picker, page: u64) -> u64 { if p.at >= page { p.at + 1 - page } else { 0 } }
+
+/// How many entries of two rows, or one, there is room for above row `bottom`, and the rows of the search line.
+pub fn Picker.room(p: Picker, bottom: u64) -> (u64, u64) {
+    let tall: u64 = if p.kind == .Sessions || p.kind == .Runs { 2 } else { 1 }
+    let finder: u64 = if (p.kind == .History || (!p.kind.docked() && p.query.len() > 0)) && bottom >= 8 { 2 } else { 0 }
+    (less(bottom, 2 + finder) / tall, finder)
+}
+
+/// Selects the entry `value`, if it is there.
+pub fn Picker.select(mut p: Picker, value: str) {
+    for i in 0..p.shown.len() { if p.items[p.shown[i]].value == value { p.at = i } }
+}
+
+pub fn Picker.chosen(p: Picker) -> Option<str> {
+    if p.at < p.shown.len() { .Some(p.items[p.shown[p.at]].value.clone()) } else { .None }
+}
+
+/// Moves the selection. One step wraps around the ends; more stop there.
+pub fn Picker.step(mut p: Picker, down: bool, by: u64) {
+    let n = p.shown.len()
+    if n == 0 { return }
+    if by == 1 { p.at = if down { (p.at + 1) % n } else { (p.at + n - 1) % n }; return }
+    p.at = if down { std.num.min<u64>(p.at + by, n - 1) } else { less(p.at, by) }
+}
+
+/// The most entries on screen at once.
+priv const MENU_ROWS: u64 = 8
+
+/// Draws the list so that it ends above row `bottom`.
+pub fn Picker.draw(p: Picker, mut g: terminal.Grid, mut spots: Spots, bottom: u64) {
+    if p.kind == .Closed || bottom < 4 { return }
+    let menu = p.kind.docked()
+    let tall: u64 = if p.kind == .Sessions || p.kind == .Runs { 2 } else { 1 }
+    let past = p.kind == .History
+    let (fits, finder) = p.room(bottom)
+    let page = std.num.max<u64>(std.num.min<u64>(p.shown.len(), if menu { std.num.min<u64>(if past { 10 } else { MENU_ROWS }, fits) } else { fits }), 1)
+    if fits == 0 { return }
+    let w = if menu { std.num.min<u64>(g.cols, DOCK_COLS) } else { std.num.min<u64>(g.cols - 2, 96) }
+    let x = if menu { 0 } else { (g.cols - w) / 2 }
+    let h = page * tall + 2 + finder
+    let y = if menu { bottom - h } else { (bottom - h) / 2 }
+    if menu { dock(mut g, mut spots, y, h) } else { veil(mut g) }
+    let total = p.items.len()
+    let title = match p.kind {
+        .Menu | .Closed => "Commands",
+        .Efforts => "Reasoning effort",
+        .Thinking => "Thinking",
+        .Models => if p.about.len() > 0 { "Models · ${p.about}" } else { "Models" },
+        .Permissions => "Permission presets",
+        .Context => "Context",
+        .Cache => "Cache",
+        .Enter => "Enter while busy",
+        .Files => "Files",
+        .Views => "Transcript view",
+        .Results => "Tool results",
+        .Runs => "Tool runs",
+        .Skills => "Skills",
+        .Themes => "Theme",
+        .Providers => if p.about.len() > 0 { "${p.about} · actions" } else { "Providers" },
+        .History => "Prompt history",
+        .Sessions => if p.about.len() > 0 { "Subagents of ${p.note} · ${p.total} shown" } else { "Sessions · ${p.total} ${if p.total == 1 { "root" } else { "roots" }}${if p.total > total { " · latest $total" } else { "" }}${p.note}" },
+    }
+    let keys = match p.kind {
+        .Menu | .Closed => [("enter", " run"), ("tab", " complete"), ("esc", " close")],
+        .Files => [("enter", " insert"), ("↑↓", " select"), ("esc", " close")],
+        .Permissions => [("enter", " apply"), ("↑↓", " select"), ("esc", " close")],
+        .Results => [("enter", " jump & toggle"), ("ctrl+t", " runs"), ("esc", " close")],
+        .Runs => [("enter", " open/fold"), ("ctrl+t", " results"), ("esc", " close")],
+        .Views => [("enter", " choose"), ("ctrl+o", " toggles detailed"), ("esc", " close")],
+        .Efforts | .Thinking | .Context | .Cache | .Enter => [("enter", " choose"), ("↑↓", " select"), ("esc", " close")],
+        .History => [("↑↓", " select"), ("enter/tab", " recall"), ("esc", " cancel")],
+        .Models => [("enter", " switch model"), ("", "type to filter"), ("esc", " close")],
+        .Themes => [("↑↓", " preview"), ("enter", " keep"), ("esc", " restore")],
+        .Providers => [("enter", if p.about.len() > 0 { " run" } else { " actions" }), ("f5", " reload"), ("esc", " close")],
+        .Skills => [("enter", " write"), ("", "type to filter"), ("esc", " close")],
+        .Sessions => if p.about.len() > 0 { [("enter", " opens root"), ("ctrl+s", " roots"), ("esc", " back")] } else { [("enter", " switch"), ("ctrl+s", " subagents"), ("esc", " close")] },
+    }
+    if !p.kind.completes() { spots.clear() }
+    let count = if p.shown.len() > page { "${p.at + 1}/${p.shown.len()}" } else { "" }
+    frame(mut g, mut spots, area_of(x, y, w, h), SUBDUED, bold(fg(ACCENT)), title, count, keys)
+    let room = less(w, 6)
+    if finder > 0 {
+        let find = Ink.of("⌕ ", fg(ACCENT))
+        if p.query.len() > 0 { find.push(p.query, fg(TEXT)) } else { find.push("Search prompts…", fg(MUTED)) }
+        draw_ink(mut g, x + 2, y + 1, w - 4, find)
+        if past { terminal.set_cursor(mut g, std.num.min<u64>(x + 4 + std.text.str_width(p.query), x + w - 2), y + 1, true) }
+        let _ = terminal.put_str(mut g, x + 2, y + 2, repeat("─", w - 4), fg(CHROME))
+    }
+    let first = y + 1 + finder
+    if p.shown.len() == 0 {
+        let said = if total == 0 { p.empty.clone() } else { "No matches" }
+        let _ = terminal.put_str_clipped(mut g, x + 4, first, room, said, fg(MUTED))
+        return
+    }
+    let widest: u64 = 0
+    let marks: u64 = 0
+    for i in p.shown {
+        widest = std.num.max<u64>(widest, std.text.str_width(p.items[i].label))
+        marks = std.num.max<u64>(marks, std.text.str_width(p.items[i].mark))
+    }
+    if marks > 0 { marks += 2 }
+    // Marks have a column only where every entry has one; a single one would push the others' details away.
+    for item in p.items { if item.mark.len() == 0 { marks = 0; break } }
+    let from = p.first(page)
+    for i in 0..page {
+        let here = from + i == p.at
+        let item = p.items[p.shown[from + i]]
+        let back = ground(here)
+        let top = first + i * tall
+        let line = pointer(here)
+        let name = terminal.Style { fg: TEXT, ..back }
+        line.push(truncate(item.label, room), if here { bold(name) } else { name })
+        let quiet = terminal.Style { fg: if here { SUBDUED } else { MUTED }, ..back }
+        if tall == 1 {
+            line.push(spaces(widest - std.text.str_width(item.label) + 2), back)
+            line.push(item.mark, terminal.Style { fg: if item.mark.starts_with("✓") { GOOD } else if item.mark == UNAVAILABLE { BAD } else { ACCENT }, ..back })
+            if marks > 0 { line.push(spaces(marks - std.text.str_width(item.mark)), back) }
+            else if item.mark.len() > 0 && item.detail.len() > 0 { line.push(" · ", quiet) }
+            line.push(truncate(item.detail, less(w - 4, line.width())), quiet)
+        } else {
+            let under = Ink.of("  ", back)
+            under.push(item.mark, terminal.Style { fg: if item.mark.starts_with("✓") { GOOD } else { ACCENT }, ..back })
+            under.push(truncate("${if item.mark.len() > 0 { " · " } else { "" }}${item.detail}", less(room, std.text.str_width(item.mark))), quiet)
+            fill(mut g, x + 2, top + 1, w - 4, under, back)
+        }
+        fill(mut g, x + 2, top, w - 4, line, back)
+        for k in 0..tall { spots.add(x + 2, top + k, w - 4, .Row(from + i), mark(item.value)) }
+    }
+}
+
+/// Draws `line` and paints the rest of its `w` columns.
+pub fn fill(mut g: terminal.Grid, x: u64, y: u64, w: u64, line: Ink, back: terminal.Style) {
+    draw_ink(mut g, x, y, w, line)
+    let used = line.width()
+    if used < w { let _ = terminal.put_str(mut g, x + used, y, spaces(w - used), back) }
+}

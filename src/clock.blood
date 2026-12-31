@@ -1,0 +1,85 @@
+/// Time as the screen shows it: durations, stopwatches and the steps of what moves.
+namespace dshblood
+
+pub const SECOND_NS: u64 = 1_000_000_000
+pub const MS: u64 = 1_000_000
+/// One step of the light that sweeps over what Harness is doing.
+pub const SHIMMER_NS: u64 = 60 * MS
+/// A running dot is bright for this long, then dim. A multiple of the step, so it adds no frame.
+pub const PULSE_NS: u64 = 600 * MS
+pub const SPIN_NS: u64 = 120 * MS
+priv const SPINNER: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+/// How long something has gone on, not counting pauses. `since` is 0 while it is paused.
+@derive(Copy)
+pub struct Stopwatch { spent: u64, since: u64 }
+
+pub fn Stopwatch.new() -> Stopwatch { Stopwatch { spent: 0, since: 0 } }
+
+pub fn Stopwatch.run(mut w: Stopwatch, now: u64) { if w.since == 0 { w.since = now } }
+
+pub fn Stopwatch.pause(mut w: Stopwatch, now: u64) {
+    w.spent = w.elapsed(now)
+    w.since = 0
+}
+
+pub fn Stopwatch.elapsed(w: Stopwatch, now: u64) -> u64 { w.spent + (if w.since == 0 { 0 } else { less(now, w.since) }) }
+
+/// When the whole seconds shown change next; 0 while paused.
+pub fn Stopwatch.next_second(w: Stopwatch, now: u64) -> u64 {
+    if w.since == 0 { 0 } else { now + SECOND_NS - w.elapsed(now) % SECOND_NS }
+}
+
+/// The earlier of two times, of which 0 means never.
+pub fn earlier(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 || a < b { a } else { b } }
+
+/// `9s`, `3m 07s`, `1h 02m`.
+pub fn duration(seconds: u64) -> str {
+    let (big, small, unit) = if seconds < 3600 { (seconds / 60, seconds % 60, ("m", "s")) } else { (seconds / 3600, seconds % 3600 / 60, ("h", "m")) }
+    if big == 0 { return "${small}s" }
+    if small == 0 { return "$big${unit.0}" }
+    "$big${unit.0} ${if small < 10 { "0" } else { "" }}$small${unit.1}"
+}
+
+/// When the step of `step` that began at `since` ends.
+pub fn next_step(since: u64, now: u64, step: u64) -> u64 { now + step - less(now, since) % step }
+
+pub fn bright(since: u64, now: u64) -> bool { since == 0 || less(now, since) / PULSE_NS % 2 == 0 }
+
+pub fn spinner(since: u64, now: u64) -> str { SPINNER[less(now, since) / SPIN_NS % 10].clone() }
+
+/// The steps from the light's middle to where it ends.
+pub const SWEEP: u64 = 4
+
+/// A light in the text colour sweeps over `text`.
+pub fn shimmer(mut out: Ink, text: str, since: u64, now: u64) {
+    let n = std.text.str_width(text)
+    let center = less(now, since) / SHIMMER_NS % ((n + 1) * 2 + 1)
+    let from: u64 = 0
+    let at: u64 = 0
+    while from < text.len() {
+        at += 2
+        let next = std.text.next_grapheme(text, from)
+        let far = if at > center { at - center } else { center - at }
+        out.push(text[from..next], bold(fg(blend(ACCENT, TEXT, SWEEP - std.num.min<u64>(far, SWEEP), SWEEP))))
+        from = next
+    }
+}
+
+/// The local time of day, `3:29 PM`, or nothing if the system cannot say.
+pub fn time_of_day() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset: Result<i64, std.sys.IoError> = try std.sys.Clock.zone_offset(now)
+    let .Ok(east) = offset else { return "" }
+    clock_text(now.ns / 1_000_000_000 + east)
+}
+
+/// `seconds` since midnight of some day, as `3:29 PM`.
+pub fn clock_text(seconds: i64) -> str {
+    let day: i64 = 86_400
+    let minutes = (((seconds % day) + day) % day / 60).to_u64()
+    let hour = minutes / 60
+    let small = minutes % 60
+    let shown = if hour % 12 == 0 { 12 } else { hour % 12 }
+    "$shown:${if small < 10 { "0" } else { "" }}$small ${if hour < 12 { "AM" } else { "PM" }}"
+}

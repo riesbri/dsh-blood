@@ -1,0 +1,603 @@
+namespace dshblood
+
+/// The text of row `row`.
+priv fn row_text(b: Block, row: u64) -> str {
+    let first = if row == 0 { 0 } else { b.rows[row - 1].end.to_u64() }
+    let out = ""
+    for i in first..b.rows[row].end.to_u64() {
+        let seg = b.segs[i]
+        out.push(b.text[seg.start..seg.end])
+    }
+    out
+}
+
+priv fn rows_of(b: Block) -> str {
+    let out = ""
+    for i in 0..b.height() { out.push(row_text(b, i)); out.push("\n") }
+    out
+}
+
+priv fn wrapped(text: str, width: u64) -> str {
+    let b = Block.new()
+    let _ = wrap(mut b, Ink.of(text, plain()), width, Ink.of("> ", plain()), Ink.of("  ", plain()))
+    rows_of(b)
+}
+
+test "words wrap under the lead, and the break's space goes" {
+    assert wrapped("one two three", 9) == "> one two\n  three\n"
+    assert wrapped("", 9) == "> \n"
+}
+
+test "indentation survives the first row only" {
+    assert wrapped("    let a = 1", 12) == ">     let a\n  = 1\n"
+}
+
+test "a word wider than a row splits between graphemes" {
+    assert wrapped("日本語", 6) == "> 日本\n  語\n"
+    assert wrapped("ab 日本語", 7) == "> ab\n  日本\n  語\n"
+}
+
+test "a style change inside a word does not move the break" {
+    let ink = Ink.of("aa b", plain())
+    ink.push("bb", bold(plain()))
+    let b = Block.new()
+    let _ = wrap(mut b, ink, 5, Ink.new(), Ink.new())
+    assert rows_of(b) == "aa\nbbb\n"
+}
+
+test "a limit stops the wrap and says so" {
+    let b = Block.new()
+    let done = wrap_limited(mut b, Ink.of("a b c d", plain()), 1, Ink.new(), Ink.new(), 2, .None)
+    assert done.rows == 2 && done.more
+}
+
+test "truncation keeps the width and marks the cut" {
+    assert truncate("hello", 5) == "hello"
+    assert truncate("hello world", 7) == "hello…"
+    assert truncate("日本語", 4) == "日…"
+    assert truncate("abc", 0) == ""
+}
+
+priv fn marks(old: str, new: str) -> str {
+    let out = ""
+    for l in diff_lines(old, new) {
+        out.push(match l.mark { .Added => "+", .Removed => "-", .Context => " " })
+        out.push(l.text)
+        out.push("|")
+    }
+    out
+}
+
+test "a diff keeps the lines in common as context" {
+    assert marks("a\nx\nkeep\ny\nb", "a\nX\nkeep\nY\nb") == " a|-x|+X| keep|-y|+Y| b|"
+    assert marks("", "one\ntwo") == "+one|+two|"
+    assert marks("gone", "") == "-gone|"
+    assert marks("", "") == ""
+}
+
+test "tool names decide their kind by whole words" {
+    assert kind_of("read_file") == .Read
+    assert kind_of("mcp__slack__post") == .Mcp
+    assert kind_of("Bash") == .Shell
+    assert kind_of("spreadsheet") == .Other
+}
+
+test "a run counts files once and names its failures" {
+    let calls: Vec<Call> = []
+    for id in ["1", "2"] {
+        let call = Call.new(id, "read_file", "{\"path\": \"a.py\"}")
+        call.output = .Some("x")
+        calls.push(move call)
+    }
+    let bad = Call.new("3", "bash", "{\"command\": \"false\"}")
+    bad.output = .Some("boom")
+    bad.failed = true
+    calls.push(move bad)
+    let b = Block.new()
+    lay_run(mut b, calls, lay_at(80, false))
+    assert rows_of(b) == "● Read 1 file, ran 1 shell command · 1 failed\n  ❯ Bash false\n    ⎿ boom\n"
+}
+
+test "a running call reads in the present and ends in a live row" {
+    let b = Block.new()
+    lay_run(mut b, [Call.new("1", "bash", "{\"command\": \"make\"}")], lay_at(80, true))
+    assert rows_of(b) == "❯ Running 1 shell command…\n  ⎿ make\n"
+}
+
+priv fn md_rows(src: str) -> str {
+    let b = Block.new()
+    markdown(mut b, src, 40, Ink.of("● ", plain()), Ink.of("  ", plain()))
+    rows_of(b)
+}
+
+test "unfinished markup still draws while a reply streams" {
+    for src in ["", "**bo", "```py\nx = ", "| a | b", "[li", "- ", "> ", "see [1]"] {
+        assert md_rows(src).starts_with("●")
+    }
+    assert md_rows("```\n```") == "● │ \n"
+}
+
+test "code that wraps keeps its bar and its indentation, up to half the room" {
+    assert md_rows("```\n    let total = first_value + second_value\n```") == "● │     let total = first_value +\n  │     second_value\n"
+    let deep = md_rows("```\n${spaces(30)}one two\n```")
+    assert deep == "● │ ${spaces(30)}one\n  │ ${spaces(18)}two\n"
+}
+
+test "a wide table wraps inside its cells, the widest column first" {
+    let src = "| Stage | What it does |\n|:--|:--|\n| read | Splits the raw text into `readings` and more |\n| b | c |"
+    assert md_rows(src) == """
+        ● Stage │ What it does
+          ──────┼───────────────────────────────
+          read  │ Splits the raw text into
+                │ readings and more
+          b     │ c
+
+        """
+}
+
+test "cells keep their styles, also on the rows they wrap to" {
+    let b = Block.new()
+    markdown(mut b, "| a | b |\n|---|---|\n| x | plain words, then **bold ones that go on** |", 24, Ink.new(), Ink.new())
+    let found: u64 = 0
+    for seg in b.segs { if b.text[seg.start..seg.end].contains("on") && seg.style == bold(fg(TEXT)) { found += 1 } }
+    assert b.height() > 3 && found > 0
+}
+
+test "columns shrink evenly, down to what they need" {
+    let widths: Vec<u64> = [4, 40, 30]
+    assert shrink(mut widths, [4, 8, 8], 35) && widths == [4, 16, 15]
+    let widths: Vec<u64> = [4, 40, 30]
+    assert shrink(mut widths, [4, 25, 8], 40) && widths == [4, 25, 11]
+    assert !shrink(mut widths, [4, 8, 8], 19)
+}
+
+test "a table without room for its columns becomes a list of values" {
+    let src = "| Name | Address |\n|---|---|\n| one | https://example.com/a/long/path/x |\n| two | |"
+    assert md_rows(src) == "● Name: one\n  Address:\n    https://example.com/a/long/path/x\n\n  Name: two\n  Address: \n"
+}
+
+priv fn edited(old: str, new: str, open: bool) -> str {
+    let call = Call.new("1", "edit_file", "{\"path\": \"a.py\"}")
+    call.output = .Some("ok")
+    let diff = Applied.new()
+    diff.add("a.py", old, new)
+    call.diff = .Some(move diff)
+    let b = Block.new()
+    lay_call(mut b, call, 5, lay_at(60, false), .None, open)
+    // Everything that is left out can be clicked for, and what an open one only counts does not close it.
+    for i in 0..b.height() { if row_text(b, i).contains("⋮") || row_text(b, i).contains("click") { assert b.rows[i].hit == (if open { 0 } else { 5 }) && b.rows[i].quiet() } }
+    rows_of(b)
+}
+
+test "two places in one file are set apart, also after lines that are only counted" {
+    let call = Call.new("1", "edit_file", "{\"path\": \"a.py\"}")
+    call.output = .Some("ok")
+    let diff = Applied.new()
+    diff.add("a.py", numbered(12, []), numbered(12, [0]))
+    diff.add("a.py", "far", "away")
+    call.diff = .Some(move diff)
+    let b = Block.new()
+    lay_call(mut b, call, 5, lay_at(60, false), .None, false)
+    assert rows_of(b).contains("⋮ 8 unchanged lines\n      ⋮\n      - far")
+}
+
+priv fn numbered(count: u64, change: [u64]) -> str {
+    let out = ""
+    for i in 0..count {
+        if i > 0 { out.push("\n") }
+        out.push("line $i")
+        for c in change { if c == i { out.push(" new") } }
+    }
+    out
+}
+
+test "a closed diff shows its changes, and counts the lines far from them" {
+    let old = numbered(40, [])
+    let late = edited(old, numbered(40, [30]), false)
+    assert late.contains("      ⋮ 27 unchanged lines\n        line 27\n") && late.contains("+ line 30 new")
+    assert late.contains("        line 33\n      ⋮ 6 unchanged lines\n") && !late.contains("line 26\n") && !late.contains("click")
+    let all = edited(old, numbered(40, [30]), true)
+    assert all.contains("line 0\n") && all.contains("line 39") && !all.contains("⋮")
+    // One too long to show whole still shows every change that the closed one does.
+    let long = edited(numbered(500, []), numbered(500, [450]), true)
+    assert long.contains("+ line 450 new") && long.contains("unchanged lines are only counted") && !long.contains("truncated")
+    // One line takes as much room as its count.
+    let near = edited(numbered(9, []), numbered(9, [4]), false)
+    assert near.contains("line 0\n") && near.contains("line 8\n") && !near.contains("⋮")
+    // Lines that were counted already are not counted again where the rows end.
+    let two = edited(old, numbered(40, [10, 20, 30]), false)
+    assert two.contains("⋮ 7 unchanged lines") && two.contains("⋮ 3 unchanged lines")
+    let last = two.split("\n")
+    assert last[last.len() - 2].contains("… +17 lines · click to expand")
+}
+
+test "streaming a reply lays out the same rows as the whole" {
+    let text = "Some **bold** text.\n\n- one\n- two\n\n```py\nx = 1\n```"
+    let whole = Transcript.new("")
+    whole.reply(text)
+    let pieces = Transcript.new("")
+    pieces.stream(1, "S")
+    for i in 1..text.len() {
+        pieces.stream(1, text[i..i + 1].clone())
+        let _ = pieces.layout(40)
+    }
+    pieces.end_stream()
+    assert pieces.layout(40) == whole.layout(40)
+    assert rows_of(pieces.items[1].rows) == rows_of(whole.items[1].rows)
+}
+
+test "only a changed item is laid out again" {
+    let t = Transcript.new("")
+    t.reply("one")
+    t.stream(1, "two")
+    let _ = t.layout(40)
+    t.stream(1, " more")
+    assert !t.items[1].stale && t.items[2].stale && t.stale_from == 2
+}
+
+test "a user band wraps before the last column and fills it" {
+    let t = Transcript.new("~")
+    t.user("abcdefghij")
+    let _ = t.layout(8)
+    assert rows_of(t.items[1].rows) == " › abcd \n   efgh \n   ij   \n"
+}
+
+test "the header names dsh-blood" {
+    let t = Transcript.new("~/weather")
+    let _ = t.layout(40)
+    assert rows_of(t.items[0].rows) == "›_ dsh-blood  ·  ~/weather\n\n"
+    let narrow = Transcript.new("~/weather")
+    let _ = narrow.layout(20)
+    assert rows_of(narrow.items[0].rows) == "›_ dsh-blood\n\n"
+}
+
+priv fn lay_run(mut b: Block, calls: [Call], lay: Lay) {
+    let s = Summary.new()
+    s.add(calls, true)
+    lay_summary(mut b, s, lay)
+    let wrap = ThoughtWrap.new()
+    lay_calls(mut b, calls, false, lay, "", .None, .None, mut wrap)
+}
+
+priv fn same_block(a: Block, b: Block) -> bool {
+    if a.text != b.text || a.rows.len() != b.rows.len() || a.segs.len() != b.segs.len() { return false }
+    for i in 0..a.rows.len() { if a.rows[i] != b.rows[i] { return false } }
+    for i in 0..a.segs.len() {
+        if a.segs[i].start != b.segs[i].start || a.segs[i].end != b.segs[i].end || a.segs[i].style != b.segs[i].style { return false }
+    }
+    true
+}
+
+priv fn lay_at(width: u64, live: bool) -> Lay {
+    Lay { width, live, look: Look.new(), bright: true, now: 0, elapsed: 0 }
+}
+
+priv fn drawn(mut app: App, now: u64) -> str {
+    let g = terminal.new_grid(80, 24)
+    app.draw(mut g, now)
+    let out = ""
+    for y in 0..g.rows {
+        for x in 0..g.cols { if terminal.cell_width(g, x, y) > 0 { out.push(terminal.cell_text(g, x, y)) } }
+        out.push("\n")
+    }
+    out
+}
+
+test "a thought shows what is written now, then its first line and time" {
+    let app = App.new("~")
+    app.turn = .Running
+    app.since = 1
+    app.log.set_live(true)
+    app.log.animate(1, true, [])
+    app.log.think(0, "First, the parser.\nThen its callers")
+    assert drawn(mut app, 1).contains("✻ Then its callers")
+    assert drawn(mut app, 3 * SECOND_NS).contains("✻ Thinking 2s · Then its callers")
+    app.log.settle(wrote("First, the parser.\nThen its callers", "Done."))
+    let after = drawn(mut app, 9 * SECOND_NS)
+    assert after.contains("✻ Thought for 2s · First, the parser. …") && after.contains("● Done.")
+    app.set_thinking("hidden")
+    let hidden = drawn(mut app, 9 * SECOND_NS)
+    assert !hidden.contains("✻") && app.log.height() == 4
+    app.set_thinking("full")
+    assert drawn(mut app, 9 * SECOND_NS).contains("  Then its callers")
+}
+
+test "a thought between calls belongs to their run" {
+    let app = App.new("~")
+    app.turn = .Running
+    app.since = 1
+    app.log.set_live(true)
+    app.log.animate(1, true, [])
+    app.log.call("1", "bash", "{\"command\": \"make\"}")
+    assert drawn(mut app, 1 + 2 * SECOND_NS).contains("⎿ make · 2s")
+    // Waiting for an approval does not count.
+    app.log.animate(1 + 2 * SECOND_NS, true, ["1"])
+    app.log.animate(9 * SECOND_NS, true, ["1"])
+    app.log.result("1", "ok", false, .None)
+    assert drawn(mut app, 9 * SECOND_NS).contains("⎿ ✓ make · 2s")
+    app.log.think(0, "It built.")
+    assert app.log.items.len() == 2 && drawn(mut app, 9 * SECOND_NS).contains("⎿ ✻ It built.")
+    app.log.prepare("Preparing Read File…")
+    assert drawn(mut app, 9 * SECOND_NS).contains("⎿ Preparing Read File…")
+    app.log.settle(wrote("It built.", ""))
+    app.log.call("2", "read_file", "{\"path\": \"a\"}")
+    assert app.log.items.len() == 2 && app.log.items[1].calls.len() == 3
+    // The next turn starts a run of its own.
+    app.log.begin_turn()
+    app.log.think(0, "Again")
+    assert app.log.items.len() == 3
+}
+
+test "a call that is being written starts the new turn's run, not one more of the last turn's" {
+    let app = App.new("~")
+    app.log.call("1", "bash", "{\"command\": \"make\"}")
+    app.log.result("1", "ok", false, .None)
+    app.log.begin_turn()
+    app.log.prepare("Preparing Bash…")
+    app.log.prepare("Preparing Bash… · 2 KB")
+    assert app.log.items.len() == 3 && app.log.items[2].kind == .Pending
+    app.log.call("2", "bash", "{\"command\": \"test\"}")
+    assert app.log.items.len() == 3 && app.log.items[1].calls.len() == 1 && app.log.items[2].calls.len() == 1
+}
+
+test "what comes in after a long wait does not count the wait" {
+    let app = App.new("~")
+    app.turn = .Running
+    app.log.set_live(true)
+    let _ = drawn(mut app, SECOND_NS)
+    app.log.tick(60 * SECOND_NS)
+    app.log.think(0, "Now")
+    app.log.tick(63 * SECOND_NS)
+    app.log.settle(wrote("Now", ""))
+    app.log.call("1", "bash", "{\"command\": \"make\"}")
+    app.log.tick(65 * SECOND_NS)
+    app.log.result("1", "ok", false, .None)
+    app.log.toggle(app.log.items.len() - 1, HIT_RUN)
+    let after = drawn(mut app, 90 * SECOND_NS)
+    assert after.contains("✻ Thought for 3s · Now") && after.contains("Bash make · 2s")
+}
+
+/// A message with one thought and one reply.
+pub fn wrote(thought: str, text: str) -> Vec<Written> {
+    [Written { thought: true, text: thought.clone(), took: .None }, Written { thought: false, text: text.clone(), took: .None }]
+}
+
+priv fn kinds(t: Transcript) -> str {
+    let out = ""
+    for item in t.items { if item.text.len() > 0 { out.push(if item.kind == .Thought { "T:" } else if item.kind == .Reply { "R:" } else { "-:" }); out.push("${item.text} ") } }
+    out
+}
+
+test "each thought of a message has its place and its time, also while it is streamed" {
+    let app = App.new("~")
+    app.turn = .Running
+    app.since = 1
+    app.log.set_live(true)
+    let _ = drawn(mut app, SECOND_NS)
+    app.log.think(0, "First")
+    app.log.tick(3 * SECOND_NS)
+    // White space between two blocks is no reply.
+    app.log.stream(1, "\n")
+    app.log.stream(1, "One")
+    app.log.tick(9 * SECOND_NS)
+    app.log.think(2, "Second")
+    let now = drawn(mut app, 12 * SECOND_NS)
+    assert now.contains("✻ Thought for 2s · First") && now.contains("● One") && now.contains("✻ Thinking 3s · Second")
+    app.log.stream(3, "Two")
+    let n = app.log.items.len()
+    app.log.settle([
+        Written { thought: true, text: "First", took: .None }, Written { thought: false, text: "One.", took: .None },
+        Written { thought: true, text: "Second", took: .Some(5 * SECOND_NS) }, Written { thought: false, text: "Two.", took: .None },
+    ])
+    assert app.log.items.len() == n && kinds(app.log).ends_with("T:First R:One. T:Second R:Two. ")
+    // Harness's own time counts, if there is one.
+    let after = drawn(mut app, 20 * SECOND_NS)
+    assert after.contains("✻ Thought for 2s · First") && after.contains("✻ Thought for 5s · Second")
+    // The next message counts its blocks from the start again.
+    app.log.think(0, "Third")
+    assert app.log.items.len() == n + 1
+}
+
+test "a message fits what was streamed of it, however much that was" {
+    let message = wrote("a", "b")
+    for one in wrote("c", "d") { message.push(one.clone()) }
+    // Each bit is a block that was streamed.
+    for seen in 0..16 {
+        let t = Transcript.new("")
+        let bit: u64 = 1
+        for block in 0..4 {
+            let there = seen / bit % 2 == 1
+            bit *= 2
+            if !there { continue }
+            if block % 2 == 0 { t.think(block, "x") } else { t.stream(block, "x") }
+        }
+        t.settle(message)
+        assert kinds(t) == "T:a R:b T:c R:d "
+    }
+    // Blocks that the message does not have go, also from between others.
+    let t = Transcript.new("")
+    let empty = t.layout(40)
+    t.think(0, "x")
+    t.stream(1, "y")
+    t.note("n")
+    t.think(2, "z")
+    t.settle([Written { thought: true, text: "a", took: .None }])
+    assert kinds(t) == "-:n T:a " && t.layout(40) == empty + 4
+    // A block that goes on after another one began is still the same.
+    let t = Transcript.new("")
+    t.think(0, "a")
+    t.stream(1, "b")
+    t.think(0, "c")
+    t.stream(1, "d")
+    assert kinds(t) == "T:ac R:bd "
+    // White space first, and its text only after the next block began.
+    let t = Transcript.new("")
+    t.stream(0, " ")
+    t.think(1, "b")
+    t.stream(0, "a")
+    t.settle([Written { thought: false, text: "a", took: .None }, Written { thought: true, text: "b", took: .None }])
+    assert kinds(t) == "R:a T:b "
+}
+
+test "a thought that was missed goes between a run's calls, and one that is taken back leaves the run whole" {
+    let t = Transcript.new("")
+    t.call("1", "bash", "{\"command\": \"make\"}")
+    t.think(1, "two")
+    t.settle([Written { thought: true, text: "one", took: .None }, Written { thought: true, text: "two.", took: .Some(0) }])
+    assert t.items.len() == 2 && t.items[1].calls.len() == 3
+    assert t.items[1].calls[0].id == "1" && t.items[1].calls[1].target == "one" && t.items[1].calls[2].target == "two."
+    t.think(0, "again")
+    t.found = .Some(Found { item: 1, call: 3, field: .Target, from: 0, to: 1 })
+    t.settle([])
+    assert t.items[1].calls.len() == 3 && t.found.is_none()
+}
+
+test "thoughts of a stored message take the times that Harness recorded" {
+    let app = App.new("~")
+    let content = "\"message\":{\"content\":[{\"type\":\"reasoning\",\"text\":\"one\"},{\"type\":\"text\",\"text\":\"yes\"},{\"type\":\"reasoning\",\"text\":\"two\"}]}"
+    let first = "{\"type\":\"reasoning-chunks\",\"index\":0,\"time0\":1000,\"dt\":[1500,500]},{\"type\":\"text-chunks\",\"index\":1,\"time0\":4000,\"dt\":[9]}"
+    let second = "{\"type\":\"reasoning-chunks\",\"index\":2,\"time0\":5000,\"dt\":[]},{\"type\":\"reasoning-chunks\",\"index\":2,\"time0\":7000,\"dt\":[1000]}"
+    let data = "{$content,\"stream\":[$first,$second]}"
+    app.event("assistant/message", std.json.Cursor.new(std.bytes.of_str(data).view_of())) ?? ()
+    let all = drawn(mut app, 1)
+    assert all.contains("✻ Thought for 2s · one") && all.contains("● yes") && all.contains("✻ Thought for 3s · two")
+    // A gap that is no number does not count, and a record that is broken costs only the times.
+    let strange = "{$content,\"stream\":[$first,{\"type\":\"reasoning-chunks\",\"index\":2,\"time0\":1,\"dt\":[\"x\",null,-5,1.5,4000]}]}"
+    app.event("assistant/message", std.json.Cursor.new(std.bytes.of_str(strange).view_of())) ?? ()
+    assert app.log.items[app.log.items.len() - 1].took == 4 * SECOND_NS
+    let broken = "{$content,\"stream\":[$first,{\"type\":\"reasoning-chunks\",\"index\":\"x\"}]}"
+    app.event("assistant/message", std.json.Cursor.new(std.bytes.of_str(broken).view_of())) ?? ()
+    assert app.log.items[app.log.items.len() - 1].text == "two" && app.log.items[app.log.items.len() - 1].took == 0
+    // Times that do not match the thoughts are none.
+    let odd = "{$content,\"stream\":[$first]}"
+    app.event("assistant/message", std.json.Cursor.new(std.bytes.of_str(odd).view_of())) ?? ()
+    assert app.log.items[app.log.items.len() - 1].took == 0 && app.log.items[app.log.items.len() - 3].took == 0
+}
+
+test "a thought that comes late goes before the reply, and what follows keeps its place" {
+    let app = App.new("~")
+    app.log.stream(1, "Hello")
+    app.log.start_shell(7, "ls")
+    app.log.shell_output(7, "one-file")
+    app.log.settle(wrote("Hm", "Hello"))
+    assert app.log.items[1].kind == .Thought && app.log.items[2].kind == .Reply && app.log.items[3].kind == .Shell
+    assert drawn(mut app, 1).contains("one-file")
+}
+
+test "what the last turn did goes when the next prompt is begun" {
+    let app = App.new("~")
+    app.phase = .Ready
+    app.act.done = "Thought for 5s"
+    let acts: Vec<Act> = []
+    assert drawn(mut app, 1).contains("✻ Thought for 5s")
+    app.key('a', 0, 1, mut acts)
+    assert !drawn(mut app, 1).contains("✻ Thought for 5s")
+}
+
+test "a failed attempt leaves nothing behind" {
+    let app = App.new("~")
+    let before = app.log.items.len()
+    app.log.think(0, "hm")
+    app.log.stream(1, "part")
+    app.log.settle([])
+    app.log.prepare("Preparing Bash…")
+    app.log.prepare("")
+    assert app.log.items.len() == before && app.log.layout(40) == 2
+}
+
+test "a thought's row breaks at words, whatever the width" {
+    assert last_row("ab cd", 5) == "ab cd" && last_row("ab cd ef", 5) == "ef"
+    assert last_row("one\n\n  two 漢字漢字 \n", 4) == "漢字" && last_row("漢字", 1) == "字" && last_row(" \n", 9) == ""
+    for width in 1..30 { assert std.text.str_width(last_row("look at averyveryverylongidentifier and 漢字漢字", width)) <= width + 1 }
+}
+
+test "a streaming thought's last row is kept as it grows" {
+    let docs = [
+        "ab cd ef gh", "look at averyveryverylongidentifier and 漢字漢字", "one\n\n  two 漢字漢字 \n",
+        "   leading words", "words   and   spaces", "漢字漢字 e\u{301} 🇪🇸", "no newline but averyverylongword",
+    ]
+    for doc in docs {
+        for width in [1u64, 2, 3, 4, 5, 8, 13, 30] {
+            let w = ThoughtWrap.new()
+            let at: u64 = 0
+            while at < doc.len() {
+                at += 1
+                while !doc.is_char_boundary(at) { at += 1 }
+                let text = doc[0..at].clone()
+                assert last_row_cached(mut w, text, width) == last_row(text, width)
+            }
+            let more = "${doc}   "
+            assert last_row_cached(mut w, more, width) == last_row(more, width)
+            let finished = "${more}tail"
+            assert last_row_cached(mut w, finished, width) == last_row(finished, width)
+        }
+    }
+}
+
+test "a streaming full thought rewraps only what grew" {
+    let docs = [
+        "The parser reads one word at a time and keeps a list of every word before it breaks a row. A second sentence keeps going.",
+        "first line\nsecond line with words and 漢字漢字\nthird line after newline",
+        "tab\tinside and\ttrailing   \n\nlast",
+    ]
+    for doc in docs {
+        for width in [8u64, 18, 29] {
+            let lay = Lay { width, live: true, look: Look { thinking: .Full, ..Look.new() }, bright: true, now: 0, elapsed: 0 }
+            let wrap = ThoughtWrap.new()
+            let at: u64 = 0
+            while at < doc.len() {
+                at += 1
+                while !doc.is_char_boundary(at) { at += 1 }
+                let text = doc[0..at].clone()
+                let rows = Block.new()
+                lay_thought(mut rows, mut wrap, text, 0, lay, 2, true)
+                let fresh = Block.new()
+                let plain_wrap = ThoughtWrap.new()
+                lay_thought(mut fresh, mut plain_wrap, text, 0, lay, 2, false)
+                assert same_block(rows, fresh)
+            }
+            assert wrap.full_valid && wrap.full_wraps <= 2 * doc.len() + 4
+        }
+    }
+    // A replacement, a width change and a finished thought all fall back cleanly.
+    let lay = Lay { width: 20, live: true, look: Look { thinking: .Full, ..Look.new() }, bright: true, now: 0, elapsed: 0 }
+    let wrap = ThoughtWrap.new()
+    let rows = Block.new()
+    lay_thought(mut rows, mut wrap, "one two three four five six seven eight", 0, lay, 2, true)
+    let replaced = Block.new()
+    lay_thought(mut replaced, mut wrap, "short", 0, lay, 2, true)
+    let fresh = Block.new()
+    let plain_wrap = ThoughtWrap.new()
+    lay_thought(mut fresh, mut plain_wrap, "short", 0, lay, 2, true)
+    assert same_block(replaced, fresh)
+    let grown = Block.new()
+    lay_thought(mut grown, mut wrap, "short\nbut longer now with more words", 0, lay, 2, true)
+    let wider = Lay { width: 11, ..lay }
+    let wider_rows = Block.new()
+    lay_thought(mut wider_rows, mut wrap, "short\nbut longer now with more words", 0, wider, 2, true)
+    let wider_fresh = Block.new()
+    let plain_wrap = ThoughtWrap.new()
+    lay_thought(mut wider_fresh, mut plain_wrap, "short\nbut longer now with more words", 0, wider, 2, true)
+    assert same_block(wider_rows, wider_fresh)
+}
+
+test "a finished turn says what it mostly did" {
+    let app = App.new("~")
+    app.turn = .Running
+    assert !app.track(SECOND_NS)
+    app.act.output = .Thought
+    assert !app.track(2 * SECOND_NS)
+    app.act.output = .Text
+    assert !app.track(5 * SECOND_NS)
+    app.turn = .Idle
+    assert app.track(6 * SECOND_NS) && app.act.done == "Thought for 5s"
+    assert clock_text(0) == "12:00 AM" && clock_text(55_740) == "3:29 PM" && clock_text(-60) == "11:59 PM"
+}
+
+test "the light sweeps over any text" {
+    for step in 0..60 {
+        let out = Ink.new()
+        shimmer(mut out, "Compacting context… 漢", 0, step * SHIMMER_NS)
+        assert out.text == "Compacting context… 漢"
+    }
+}

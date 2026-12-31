@@ -1,0 +1,101 @@
+/// Which model answers, and how hard it thinks. The choice is this window's own: Harness's default
+/// and dshrs's saved one stay as they are.
+namespace dshblood
+
+/// `effort` is empty for whatever the provider does by itself.
+pub struct Route { model: str, effort: str }
+
+pub fn Route.clone_of(r: Route) -> Route { Route { model: r.model.clone(), effort: r.effort.clone() } }
+
+pub fn Route.same(a: Route, b: Route) -> bool { a.model == b.model && a.effort == b.effort }
+
+/// The JSON fields that name a route, without braces.
+pub fn Route.fields(r: Route) -> str {
+    let slash = std.bytes.find_byte(r.model, 0, r.model.len(), 47)
+    let rest = std.num.min<u64>(slash + 1, r.model.len())
+    let out = "\"provider\":${quoted(r.model[0..slash])},\"model\":${quoted(r.model[rest..r.model.len()])}"
+    if r.effort.len() > 0 { out.push(",\"reasoningEffort\":${quoted(r.effort)}") }
+    out
+}
+
+pub fn Route.read(from: std.json.Cursor) -> Route fails { std.json.Bad } {
+    Route {
+        model: "${from.str_or("provider", "")?}/${from.str_or("model", "")?}",
+        effort: from.str_or("reasoningEffort", "")?,
+    }
+}
+
+/// The model dshrs starts with, if it has saved one.
+pub fn dshrs_setting(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let folder = "${data_dir()}/dshrs/state"
+    if !std.os.macos() {
+        let base = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+        if base.len() == 0 { base = "${std.sys.Env.var("HOME") ?? ""}/.local/state" }
+        folder = "$base/dshrs"
+    }
+    let text = std.sys.Fs.read_text("$folder/config.json") ?? ""
+    std.json.Cursor.new(text).str_or(name, "") ?? ""
+}
+
+pub const UNAVAILABLE: str = "unavailable"
+
+/// The entries of a `live/models` message: every model of every provider that is set up.
+pub fn model_choices(params: std.json.Cursor, current: str) -> Vec<Choice> fails { std.json.Bad } {
+    let out: Vec<Choice> = []
+    let .Some(found) = params.get_field("models")? else { return out }
+    let all = found
+    while all.next_elem()? is .Some(one) {
+        // A provider that did not answer can be seen, but not chosen.
+        let down = one.str_or("down", "")?
+        if down.len() > 0 { out.push(Choice { value: "", label: down, mark: UNAVAILABLE, detail: one.str_or("why", "")? }); continue }
+        let route = one.str_or("route", "")?
+        let name = one.str_or("name", "")?
+        out.push(Choice {
+            value: "/model $route", label: route.clone(), mark: if route == current { "✓ current" } else { "" },
+            detail: if route.ends_with("/$name") { "" } else { name },
+        })
+    }
+    out
+}
+
+/// The entries of a `live/efforts` message, weakest first.
+pub fn effort_choices(params: std.json.Cursor) -> Vec<Choice> fails { std.json.Bad } {
+    let out: Vec<Choice> = []
+    let .Some(found) = params.get_field("efforts")? else { return out }
+    let all = found
+    let usual = params.str_or("usual", "")?
+    while all.next_elem()? is .Some(one) {
+        let id = one.str_or("id", "")?
+        out.push(Choice {
+            value: "/reasoning $id", label: one.str_or("name", "")?, mark: if id == usual { "✓ default" } else { "" },
+            detail: one.str_or("description", "")?,
+        })
+    }
+    out
+}
+
+/// The list of reasoning levels, with the one in use marked.
+pub fn App.open_efforts(mut app: App) {
+    let items = app.efforts.clone()
+    if items.len() == 0 { app.log.note("${app.route.model} advertises no reasoning levels."); return }
+    items.push(Choice {
+        value: "/reasoning default", label: "Default", mark: "", detail: "Whatever the provider does when nothing is set",
+    })
+    let now = "/reasoning ${if app.route.effort.len() > 0 { app.route.effort } else { "default" }}"
+    let at: u64 = 0
+    for i in 0..items.len() { if items[i].value == now { items[i].mark = "✓ current"; at = i } }
+    app.list.open(.Efforts, move items, "")
+    app.list.at = at
+}
+
+/// The level after the one in use. With none set, `low`, or else the first.
+pub fn App.next_effort(app: App) -> Option<str> {
+    let n = app.efforts.len()
+    if n == 0 { return .None }
+    let low: u64 = 0
+    for i in 0..n {
+        if app.efforts[i].value == "/reasoning ${app.route.effort}" { return .Some(app.efforts[(i + 1) % n].value.clone()) }
+        if app.efforts[i].value == "/reasoning low" { low = i }
+    }
+    .Some(app.efforts[low].value.clone())
+}

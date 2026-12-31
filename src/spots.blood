@@ -1,0 +1,177 @@
+/// What can be clicked. Drawing says where each thing is, so a click always means what is on screen.
+namespace dshblood
+
+/// A screen that a part of the title or the footer opens; `Latest` goes back to the end of the transcript.
+@derive(Copy, Eq, Show)
+pub enum Chip { Model, Reasoning, Permissions, Context, Cache, Usage, Shortcuts, Latest, Work }
+
+/// `Row` is an entry of the list in front, and `Key` the key a hint names.
+@derive(Copy, Eq, Show)
+pub enum Target { Row(u64), Key { code: u32, mods: u8 }, Open(Chip), Link, Kid(u64) }
+
+/// `id` stands for the content, so that an entry that took another's place is something else.
+@derive(Copy, Eq)
+pub struct Spot { x: u64, y: u64, w: u64, target: Target, id: u64 }
+
+/// A row of a dialog that goes on in the next one, at column `lead` there.
+pub struct SoftRow { y: u64, lead: u64, join: str }
+
+pub struct Spots {
+    all: Vec<Spot>
+    /// Where a dialog, the title or the footer has text to select.
+    texts: Vec<Window>
+    soft: Vec<SoftRow>
+    links: Vec<str>
+}
+
+pub fn Spots.new() -> Spots { Spots { all: [], texts: [], soft: [], links: [] } }
+
+/// Nothing drawn before can be clicked any more.
+pub fn Spots.clear(mut s: Spots) {
+    s.all.clear()
+    s.texts.clear()
+    s.soft.clear()
+    s.links.clear()
+}
+
+/// Nothing drawn before in these rows can be clicked any more.
+pub fn Spots.cover(mut s: Spots, y: u64, h: u64) {
+    let kept: Vec<Spot> = []
+    for one in s.all { if one.y < y || one.y >= y + h { kept.push(one) } }
+    s.all = move kept
+}
+
+/// A number that stands for `text`.
+pub fn mark(text: str) -> u64 { std.hash.fnv1a(std.bytes.of_str(text)) }
+
+pub fn Spots.add(mut s: Spots, x: u64, y: u64, w: u64, target: Target, id: u64) {
+    if w > 0 { s.all.push(Spot { x, y, w, target, id }) }
+}
+
+pub fn Spots.text(mut s: Spots, x: u64, y: u64, w: u64, h: u64) {
+    if w > 0 && h > 0 { s.texts.push(Window { x, y, cols: w, page: h, top: 0, total: h }) }
+}
+
+pub fn Spots.find(s: Spots, x: u64, y: u64) -> Option<Spot> {
+    let i = s.all.len()
+    while i > 0 {
+        i -= 1
+        let one = s.all[i]
+        if one.y == y && x >= one.x && x < one.x + one.w { return .Some(one) }
+    }
+    .None
+}
+
+pub fn Spots.text_at(s: Spots, x: u64, y: u64) -> Option<Window> {
+    for w in s.texts { if w.at(x, y).is_some() { return .Some(w) } }
+    .None
+}
+
+/// Makes the keys of a hint such as ` enter choose · esc close ` clickable. It starts at `x` and is cut
+/// at `right`.
+pub fn Spots.hints(mut s: Spots, x: u64, y: u64, right: u64, text: str) {
+    let col = x
+    for part in text.split(" · ") {
+        let shown = part.trim()
+        let from = col + std.text.str_width(part) - std.text.str_width(part.trim_start())
+        let to = std.num.min<u64>(from + std.text.str_width(shown), right)
+        if key_named(shown.split(" ")[0]) is .Some((code, mods)) && from < to { s.add(from, y, to - from, .Key { code, mods }, 0) }
+        col += std.text.str_width(part) + 3
+    }
+}
+
+/// The key a hint names, if pressing it once is all the hint means.
+priv fn key_named(name: str) -> Option<(u32, u8)> {
+    match name {
+        "enter" => .Some((terminal.KEY_ENTER, 0)),
+        "esc" => .Some((terminal.KEY_ESCAPE, 0)),
+        "tab" => .Some((terminal.KEY_TAB, 0)),
+        "space" => .Some((' ', 0)),
+        _ => if name.starts_with("ctrl+") && name.len() == 6 { .Some((name.byte(5).to_u32(), terminal.MOD_CTRL)) } else { .None },
+    }
+}
+
+/// Draws row `row` of a dialog's text and notes whether it goes on in the next.
+pub fn Block.draw_in(b: Block, mut g: terminal.Grid, mut s: Spots, row: u64, at: Window) {
+    b.draw(mut g, row, at.x, at.y, at.cols)
+    let line = b.line(row)
+    if line.join is .Some(join) { s.soft.push(SoftRow { y: at.y, lead: b.rows[row + 1].lead.to_u64(), join: join.clone() }) }
+}
+
+@derive(Copy, Eq)
+pub enum Paint { Selected, Linked, Rested, Underlined, Dimmed }
+
+/// Changes the look of `w` cells, not what they show. It works on the packed cells, since dimming goes over
+/// the whole screen in every frame.
+pub fn paint(mut g: terminal.Grid, x: u64, y: u64, w: u64, how: Paint) {
+    if y >= g.rows { return }
+    // A wide character changes as a whole, with the column in which it begins.
+    let col = x
+    while col < g.cols && terminal.cell_width(g, col, y) == 0 { col += 1 }
+    let line = y * g.cols
+    let changed = false
+    let known = false
+    let (attrs, colors): (u16, u64) = (0, 0)
+    let (style, after): (terminal.Style, u64) = (plain(), 0)
+    while col < g.cols {
+        let i = line + col
+        let a = g.next_a.get(i)
+        let wide = terminal.unpack_width(a)
+        if col >= x + w && wide != 0 { break }
+        let b = g.next_b.get(i)
+        let bits = terminal.unpack_attr(a).bits
+        // Neighbours mostly look the same.
+        if !known || bits != attrs || b != colors {
+            let old = terminal.unpack_style(a, b)
+            style = match how {
+                .Selected => bold(terminal.Style { fg: ACCENT, bg: BAND, attr: old.attr }),
+                .Linked => with(tint(old, LINK), terminal.ATTR_UNDERLINE),
+                .Rested => on(old, BAND),
+                .Underlined => with(old, terminal.ATTR_UNDERLINE),
+                .Dimmed => terminal.Style { fg: CHROME, bg: plain().bg, attr: terminal.attr_without(old.attr, terminal.ATTR_BOLD) },
+            }
+            after = terminal.pack_cell_b(style.fg, style.bg)
+            attrs = bits
+            colors = b
+            known = true
+        }
+        if style.attr.bits != bits { g.next_a.set(i, terminal.pack_cell_a_flags(terminal.unpack_glyph(a), style.attr, wide, terminal.unpack_flags(a))) }
+        if after != b { g.next_b.set(i, after) }
+        changed = changed || after != b || style.attr.bits != bits
+        col += 1
+    }
+    if changed { terminal.mark_row_damaged(mut g, y) }
+}
+
+/// Does what was clicked, on the path of its key where it has one.
+pub fn App.activate(mut app: App, spot: Spot, now: u64, mut acts: Vec<Act>) {
+    match spot.target {
+        .Link => for url in app.mouse.spots.links { if mark(url) == spot.id { acts.push(.Browse(url.clone())); return } },
+        .Open(chip) => match chip {
+            .Model => acts.push(.Send("/model")),
+            .Reasoning => acts.push(.Send("/reasoning")),
+            .Permissions => acts.push(.Send("/permissions")),
+            .Context => app.show_panel(.Context),
+            .Cache => app.show_panel(.Cache),
+            .Usage => app.show_panel(.Usage),
+            .Shortcuts => app.help = true,
+            .Latest => app.view.to_end(now),
+            .Work => app.open_board(),
+        },
+        .Kid(i) => app.click_kid(i, spot.id, mut acts),
+        .Key { code, mods } => app.key(code, mods, now, mut acts),
+        .Row(i) => {
+            if app.surface() == .Work { app.click_board(i, mut acts); return }
+            if app.surface() == .Setup { app.click_setup(i); return }
+            if app.surface() == .Review { app.click_review(i, mut acts); return }
+            if app.surface() == .Ask { app.click_asked(i); return }
+            let code = terminal.KEY_ENTER
+            match app.surface() {
+                .Approval => { if !app.asks[0].guard.open(now) { return }; app.asks[0].yes = i == 0 },
+                .Question => if !app.inquiries[0].guard.open(now) { return } else if app.inquiries[0].point(i) { code = ' ' },
+                _ => app.list.at = i,
+            }
+            app.key(code, 0, now, mut acts)
+        },
+    }
+}

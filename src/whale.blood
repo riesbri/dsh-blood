@@ -1,0 +1,161 @@
+/// The welcome whale: one breach on a fresh page, then the page is clear. Its frames are the artwork
+/// that Harness ships, which the plugin packs when it is needed, so dshblood holds them only meanwhile.
+namespace dshblood
+
+/// The size of a frame in dots. Its last twelve rows are empty water.
+priv const DOT_COLS: u64 = 192
+priv const DOT_ROWS: u64 = 96
+priv const POSES: u64 = 102
+/// Several times what the artwork takes.
+priv const MOST_BYTES: u64 = 1_048_576
+priv const POSE_NS: u64 = 41_666_666
+/// The pose of the still.
+priv const APEX: u64 = 40
+/// The rows at which one dot of a frame is one on screen.
+priv const NATIVE_ROWS: u64 = 24
+priv const LEAST_ROWS: u64 = 12
+
+@derive(std.Eq, Copy)
+pub enum Showing { Hidden, Wanted, Asked, Ready, Playing, Still }
+
+pub struct Whale {
+    /// `off`, `static` or anything else, as in dshrs's `DSHRS_WHALE`.
+    how: str
+    enabled: bool
+    showing: Showing
+    /// An index of offsets, then runs of dots; a frame does not need the ones before it.
+    frames: Vec<u8>
+    dots: Vec<u8>
+    since: u64
+    /// Names the request, so frames that came too late are not used.
+    asked: u64
+    /// When it moves next; 0 while it is not on screen.
+    next: u64
+}
+
+pub fn Whale.new() -> Whale { Whale { how: "", enabled: true, showing: .Wanted, frames: [], dots: [], since: 0, asked: 0, next: 0 } }
+
+pub fn Whale.hide(mut w: Whale) { w.showing = .Hidden; w.frames = []; w.dots = []; w.next = 0 }
+
+pub fn Whale.start(mut w: Whale) { w.hide(); w.showing = .Wanted }
+
+/// Step `level` of 8 from the band to the colour of quiet text. Most of them are dim.
+pub fn whale_ink(level: u64, from: terminal.Color, to: terminal.Color) -> terminal.Color { blend(from, to, level * (16 + 3 * level), 320) }
+
+/// The frames, as the plugin sends them. Without them there is no whale.
+pub fn App.got_whale(mut app: App, params: std.json.Cursor) fails { std.json.Bad } {
+    if app.whale.showing != .Asked || params.u64_or("n", 0)? != app.whale.asked { return }
+    app.whale.frames = std.enc.base64_decode_vec(std.bytes.of_str(params.str_or("frames", "")?), .Standard) ?? []
+    if app.whale.whole() { app.whale.showing = .Ready } else { app.whale.hide() }
+}
+
+/// Every pose begins where the one before it ends, and the last one ends with the data.
+pub fn Whale.whole(w: Whale) -> bool {
+    if w.frames.len() <= (POSES + 1) * 4 || w.frames.len() > MOST_BYTES { return false }
+    let last = (POSES + 1) * 4
+    if w.offset(0) != last { return false }
+    for pose in 1..POSES + 1 { let at = w.offset(pose); if at <= last { return false }; last = at }
+    last == w.frames.len()
+}
+
+/// Where the data of a pose begins.
+priv fn Whale.offset(w: Whale, pose: u64) -> u64 {
+    let at: u64 = 0
+    for i in 0..4 { at += w.frames[pose * 4 + i].to_u64() << (8 * i) }
+    (POSES + 1) * 4 + at
+}
+
+/// Fills `dots` with a pose. Returns false if the data is not what it should be.
+priv fn Whale.unpack(mut w: Whale, pose: u64) -> bool {
+    let (from, to) = (w.offset(pose), w.offset(pose + 1))
+    if to > w.frames.len() { return false }
+    let dots = std.mem.take(mut w.dots)
+    dots.clear()
+    dots.reserve(DOT_COLS * DOT_ROWS + 128)
+    // The empty water at the end is not needed.
+    for i in from..to {
+        if dots.len() >= DOT_COLS * DOT_ROWS { break }
+        let run = w.frames[i]
+        let (n, dot): (u64, u8) = if run < 128 { (run.to_u64() + 1, 0) } else { (((run >> 4) & 7).to_u64() + 1, run & 15) }
+        for _ in 0..n { dots.push(dot) }
+    }
+    let whole = dots.len() >= DOT_COLS * DOT_ROWS
+    w.dots = move dots
+    whole
+}
+
+/// Where dot `p` of the screen falls among `length` of a frame, in 256ths.
+priv fn scaled(p: u64, height: u64, length: u64) -> u64 {
+    std.num.min<u64>(less((2 * p + 1) * NATIVE_ROWS * 128 / height, 128), (length - 1) * 256 - 1)
+}
+
+/// The dots of one cell as a mask, and how bright they are, of 15.
+pub fn Whale.cell(w: Whale, x: u64, y: u64, height: u64) -> (u8, u64) {
+    let all: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let peak: u64 = 0
+    for i in 0..8 {
+        let u = scaled(x * 2 + i % 2, height, DOT_COLS)
+        let v = scaled(y * 4 + i / 2, height, DOT_ROWS)
+        let at = v / 256 * DOT_COLS + u / 256
+        let (fx, fy) = (u % 256, v % 256)
+        let upper = w.dots[at].to_u64() * (256 - fx) + w.dots[at + 1].to_u64() * fx
+        let lower = w.dots[at + DOT_COLS].to_u64() * (256 - fx) + w.dots[at + DOT_COLS + 1].to_u64() * fx
+        all[i] = (upper * (256 - fy) + lower * fy + 32768) >> 16
+        peak = std.num.max<u64>(peak, all[i])
+    }
+    let mask: u8 = 0
+    let sum: u64 = 0
+    let n: u64 = 0
+    // The bright back must not drown the faint spray, so what counts depends on the cell.
+    for i in 0..8 { if all[i] >= std.num.max<u64>(3, peak / 3) { mask |= 1u8 << i.to_u8(); sum += all[i]; n += 1 } }
+    (mask, (peak + sum / std.num.max<u64>(n, 1)) / 2)
+}
+
+/// Whether the page is new and nothing covers it.
+priv fn App.shows_whale(app: App) -> bool {
+    app.whale.enabled && app.whale.showing != .Hidden && app.shown_theme() < CONTRAST && app.phase == .Ready && app.turn == .Idle &&
+        app.log.items.len() <= 1 && app.find.is_none() && app.list.kind == .Closed && !app.help && !app.viewing() && app.surface() == .Composer
+}
+
+/// Draws it on the page, under the header. Only decoration: it is never scrolled, found or copied.
+pub fn App.draw_whale(mut app: App, mut g: terminal.Grid, page: u64, now: u64) {
+    app.whale.next = 0
+    if app.log.items.len() > 1 { app.whale.hide() }
+    // Its frames are not kept for a theme without its colours, nor once its time is over behind something else.
+    let over = app.whale.showing == .Playing && now >= app.whale.since + POSES * POSE_NS
+    if over || (app.theme >= CONTRAST && app.whale.showing != .Wanted) { app.whale.hide() }
+    if !app.shows_whale() { return }
+    let room = less(page, 2)
+    let fit = std.num.min<u64>(room, g.cols / 4)
+    // Its own size in a modest window; in a larger one with a margin around it.
+    let height = std.num.min<u64>(fit, std.num.max<u64>(NATIVE_ROWS, fit * 4 / 5))
+    if height < LEAST_ROWS { return }
+    if app.whale.showing == .Wanted {
+        if app.whale.how == "off" || app.whale.how == "0" { app.whale.hide(); return }
+        app.whale.showing = .Asked
+        app.whale.asked += 1
+        app.post.push(("whale", ",\"n\":${app.whale.asked}"))
+        return
+    }
+    if app.whale.showing == .Asked { return }
+    if app.whale.showing == .Ready {
+        app.whale.showing = if app.whale.how == "static" { .Still } else { .Playing }
+        app.whale.since = now
+    }
+    let still = app.whale.showing == .Still
+    let step = if still { APEX } else { (now - app.whale.since) / POSE_NS }
+    if step >= POSES || !app.whale.unpack(step) { app.whale.hide(); return }
+    if !still { app.whale.next = app.whale.since + (step + 1) * POSE_NS }
+    // The still is centred, as it needs no space to land.
+    let (inset, light): (u64, u64) = if still { (height / 4, 7) } else { (0, 8) }
+    let left = (g.cols - height * 4) / 2
+    let top = 2 + (room - height) / 2
+    for y in 0..height {
+        for x in inset..height * 4 {
+            let (mask, level) = app.whale.cell(x, y, height)
+            let shade = (level * light * 2 + 15) / 30
+            if mask == 0 || shade == 0 { continue }
+            terminal.put_char(mut g, left + x - inset, top + y, std.text.Char(terminal.braille_char(mask)), fg(whale_ink(shade, BAND, SUBDUED)))
+        }
+    }
+}

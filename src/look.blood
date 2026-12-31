@@ -1,0 +1,191 @@
+/// How much of the transcript shows: the views, and opening a run, a call or a thought in place.
+namespace dshblood
+
+/// `Focus` folds a turn's runs, and the replies between them, into one row. `Detailed` opens every run.
+@derive(Copy, Eq, Show)
+pub enum Display { Focus, Normal, Detailed }
+
+/// What the user chose to see. `steps` is whether commands go by the model's descriptions of them.
+@derive(Copy, Eq)
+pub struct Look { display: Display, thinking: Thinking, diffs: bool, steps: bool }
+
+pub fn Look.new() -> Look { Look { display: .Normal, thinking: .Collapsed, diffs: true, steps: true } }
+
+/// A place on the screen and a time.
+@derive(Copy)
+pub struct Press { x: u64, y: u64, at: u64 }
+
+/// Another click this soon and this near belongs to the one before.
+priv const REPEAT_NS: u64 = 350_000_000
+
+pub fn near(a: u64, b: u64, by: u64) -> bool { a <= b + by && b <= a + by }
+
+pub fn Press.repeats(p: Press, before: Press) -> bool {
+    p.at < before.at + REPEAT_NS && near(p.x, before.x, 2) && near(p.y, before.y, 1)
+}
+
+priv const VIEWS: [(str, Display, str); 3] = [
+    ("focus", .Focus, "One summary per turn: interim replies fold with the tools"),
+    ("normal", .Normal, "One summary line per tool run; failures listed; click to open"),
+    ("detailed", .Detailed, "Tool runs open: every call with its output preview"),
+]
+
+/// Changes what shows. What is being read stays in place.
+pub fn App.show(mut app: App, look: Look) {
+    if look == app.log.look { return }
+    if app.view.below() > 0 { app.keep_place() }
+    app.log.show(look)
+}
+
+/// Keeps the row at the top there through the next layout.
+pub fn App.keep_place(mut app: App) { app.hold = .Some(app.log.held(app.view.top())) }
+
+priv fn Held.after(h: Held, at: u64) -> Held { if h.item >= at { Held { item: h.item + 1, ..h } } else { h } }
+
+/// Items were put in between others: what points at those that moved goes with them.
+pub fn App.follow_items(mut app: App) {
+    for at in std.mem.take(mut app.log.inserted) {
+        if app.hold is .Some(h) { app.hold = .Some(h.after(at)) }
+        if app.jump is .Some((item, hit)) && item >= at { app.jump = .Some((item + 1, hit)) }
+        if std.mem.take(mut app.find) is .Some(open) { let f = move open; f.origin = f.origin.after(at); app.find = .Some(move f) }
+        if app.reading() {
+            app.mouse.sel.from.at = app.mouse.sel.from.at.after(at)
+            app.mouse.sel.to.at = app.mouse.sel.to.at.after(at)
+            app.mouse.sel.top = app.mouse.sel.top.after(at)
+        }
+    }
+}
+
+/// Brings the scroll position up to date with a new layout.
+pub fn App.settle_view(mut app: App) {
+    app.follow_items()
+    if std.mem.take(mut app.hold) is .Some(h) { app.view.place(app.log.row_of(h)) }
+    if std.mem.take(mut app.jump) is .Some((item, hit)) { app.view.place(less(app.log.row_with(item, hit), 1)) }
+    if app.reading() { app.view.place(app.log.row_of(app.mouse.sel.top)) }
+    let runs = app.list.kind == .Runs
+    if (runs || app.list.kind == .Results) && app.listed != app.log.revision {
+        app.listed = app.log.revision
+        app.list.renew(if runs { app.log.runs() } else { app.log.results() })
+    }
+}
+
+/// `/view`: without a name it lists the views.
+pub fn App.set_display(mut app: App, name: str) {
+    for (id, display, what) in VIEWS {
+        if id != name { continue }
+        if display != .Detailed { app.display_before = display }
+        app.show(Look { display, ..app.log.look })
+        app.say("View: $id · $what${if display == .Detailed { " · ctrl+o returns" } else { "" }}", ACCENT)
+        return
+    }
+    if name.len() > 0 { app.say("Usage: /view [focus|normal|detailed]", WARN); return }
+    let items: Vec<Choice> = []
+    let at: u64 = 0
+    for i in 0..VIEWS.len {
+        let (id, display, what) = VIEWS[i]
+        let now = display == app.log.look.display
+        if now { at = i }
+        items.push(Choice { value: "/view $id", label: id.clone(), mark: if now { "✓ current" } else { "" }, detail: what.clone() })
+    }
+    app.list.open(.Views, move items, "")
+    app.list.at = at
+}
+
+/// Ctrl+O: the detailed view, or back to the one before.
+pub fn App.flip_detailed(mut app: App) {
+    let to: Display = if app.log.look.display == .Detailed { app.display_before } else { .Detailed }
+    for (id, display, _) in VIEWS { if display == to { app.set_display(id) } }
+}
+
+/// `/diffs [on|off]`; alone it changes over.
+pub fn App.set_diffs(mut app: App, name: str) {
+    if name.len() > 0 && name != "on" && name != "off" { app.say("Usage: /diffs [on|off]", WARN); return }
+    let diffs = if name.len() == 0 { !app.log.look.diffs } else { name == "on" }
+    app.show(Look { diffs, ..app.log.look })
+    app.prefer("diffs", if diffs { "on" } else { "off" })
+    app.say(if diffs { "Diffs: on · applied edits show their changes" } else { "Diffs: off · edits show as calls and summaries" }, ACCENT)
+}
+
+/// `/steps [on|off]`; alone it changes over. Without them commands look as they do in dshrs.
+pub fn App.set_steps(mut app: App, name: str) {
+    if name.len() > 0 && name != "on" && name != "off" { app.say("Usage: /steps [on|off]", WARN); return }
+    let steps = if name.len() == 0 { !app.log.look.steps } else { name == "on" }
+    app.show(Look { steps, ..app.log.look })
+    app.prefer("steps", if steps { "on" } else { "off" })
+    app.say(if steps { "Steps: on · commands show what they are for" } else { "Steps: off · commands show as they were run" }, ACCENT)
+}
+
+/// Ctrl+T: the calls that have ended, or the runs, newest first.
+pub fn App.list_calls(mut app: App, runs: bool) {
+    app.listed = app.log.revision
+    if runs { app.list.open(.Runs, app.log.runs(), "No tool runs") }
+    else { app.list.open(.Results, app.log.results(), "No completed tool results") }
+}
+
+/// Opens or closes the call chosen from a list, or the run it is in, and shows it.
+pub fn App.open_listed(mut app: App, id: str, run: bool) {
+    let .Some((item, hit)) = app.log.find_call(id) else { app.say("That call is no longer in the transcript", WARN); return }
+    let what = if run { HIT_RUN } else { hit }
+    app.log.toggle(item, what)
+    app.jump = .Some((item, what))
+}
+
+pub fn Transcript.results(t: Transcript) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let i = t.items.len()
+    while i > 0 {
+        i -= 1
+        let c = t.items[i].calls.len()
+        while c > 0 {
+            c -= 1
+            let call = t.items[i].calls[c]
+            if call.output.is_none() || call.id.len() == 0 { continue }
+            out.push(Choice { value: call.id.clone(), label: call.label.clone(), mark: if call.open { "expanded" } else { "" }, detail: call.target.clone() })
+        }
+    }
+    out
+}
+
+pub fn Transcript.runs(t: Transcript) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let i: u64 = 0
+    let turn: u64 = 0
+    let nth: u64 = 0
+    while i < t.items.len() {
+        let at = i
+        i += 1
+        if t.items[at].kind != .Run { continue }
+        let (first, last) = t.run_at(at) ?? (at, at)
+        i = last + 1
+        nth = if t.items[first].turn == turn { nth + 1 } else { 1 }
+        turn = t.items[first].turn
+        let live = t.live && i == t.items.len()
+        let s = Summary.new()
+        let waiting: Vec<str> = []
+        let failed: Vec<str> = []
+        let done: Vec<str> = []
+        let missing: u64 = 0
+        for k in first..i {
+            s.add(t.items[k].calls, t.look.diffs)
+            for call in t.items[k].calls {
+                if call.kind == .Thought { continue }
+                let name = if call.target.len() > 0 { call.target.clone() } else { call.label.clone() }
+                if call.output.is_some() { if call.failed { failed.push("$name (failed)") } else { done.push(name) }; continue }
+                if !live { missing += 1 }
+                waiting.push("$name (${if live { "running" } else { "no result" }})")
+            }
+        }
+        // What needs attention first, so that a narrow list shows it.
+        for one in failed { waiting.push(one.clone()) }
+        for one in done { waiting.push(one.clone()) }
+        let facts = if t.is_open(first) { "▾ open" } else { "▸ closed" }
+        if s.failed > 0 { facts = "$facts · ${s.failed} failed" }
+        if missing > 0 { facts = "$facts · ${if missing == 1 { "" } else { "$missing " }}no result" }
+        out.push(Choice {
+            value: t.items[first].calls[0].id.clone(), label: "$facts · ${s.phrase()}", mark: "",
+            detail: "${std.text.join(waiting, ", ")} · run $nth · turn $turn",
+        })
+    }
+    out.reverse()
+    out
+}

@@ -1,0 +1,340 @@
+/// What the plugin needs from the user on the way to a provider: a key, a choice, or something to do in a browser.
+namespace dshblood
+
+/// A choice, or a line of a form.
+pub struct AskRow {
+    id: str
+    label: str
+    detail: str
+    mark: str
+    /// It takes text, which `detail` hints at while there is none.
+    field: bool
+    secret: bool
+    value: str
+    /// Chosen, where several can be.
+    on: bool
+}
+
+pub struct Asked {
+    id: u64
+    title: str
+    text: str
+    url: str
+    code: str
+    hint: str
+    /// It takes text, which is not shown when it is `secret`. In a list the text filters.
+    typed: bool
+    secret: bool
+    rows: Vec<AskRow>
+    /// Its rows are a form, whose answer names what to do and what every field says.
+    form: bool
+    /// Several can be chosen.
+    many: bool
+    at: u64
+    input: str
+    /// Said at the bottom, in the colour of a warning.
+    notice: str
+    /// Another question follows the answer, so this one stays until then. Text typed meanwhile waits for it.
+    more: bool
+    /// The user is signing in to a provider.
+    sign_in: bool
+    waits: bool
+    since: u64
+    held: str
+}
+
+/// The most text a line takes, as in dshrs.
+priv const LINE_MOST: u64 = 4096
+/// An answer that takes longer than this says so.
+priv const PROMPTLY_NS: u64 = 250 * MS
+
+/// A question that arrives takes the place of the one before it; `gone` takes one back.
+pub fn App.asked_for(mut app: App, params: std.json.Cursor) fails { std.json.Bad } {
+    let id = params.u64_or("id", 0)?
+    if params.bool_or("gone", false)? {
+        let mine = if app.asked is .Some(q) { q.id == id } else { false }
+        if !mine { return }
+        let .Some(old) = std.mem.take(mut app.asked) else { return }
+        // What was typed after the last answer was meant for the prompt.
+        if old.held.len() > 0 { app.back_to_draft(); app.draft.insert(old.held) }
+        app.sync_menu()
+        return
+    }
+    let rows: Vec<AskRow> = []
+    let first = params.str_or("at", "")?
+    let at: u64 = 0
+    if params.get_field("options")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(one) {
+            let row = one.str_or("id", "")?
+            if row == first { at = rows.len() }
+            rows.push(AskRow {
+                id: row, label: one.str_or("label", "")?, detail: one.str_or("detail", "")?, mark: one.str_or("mark", "")?, field: one.bool_or("field", false)?,
+                secret: one.bool_or("secret", false)?, value: one.str_or("value", "")?, on: one.bool_or("on", false)?,
+            })
+        }
+    }
+    app.list.close()
+    let held = if std.mem.take(mut app.asked) is .Some(old) { old.held.clone() } else { "" }
+    app.asked = .Some(Asked {
+        id, title: params.str_or("title", "")?, text: params.str_or("text", "")?, url: params.str_or("url", "")?, code: params.str_or("code", "")?,
+        hint: params.str_or("hint", "")?, typed: params.bool_or("typed", false)?, secret: params.bool_or("secret", false)?, rows: move rows,
+        form: params.bool_or("form", false)?, many: params.bool_or("many", false)?, at, input: "", notice: params.str_or("notice", "")?,
+        more: params.bool_or("more", false)?, sign_in: params.bool_or("signIn", false)?, waits: false, since: 0, held: "",
+    })
+    if held.len() > 0 { app.asked_paste(held) }
+}
+
+/// Adds to a line, unless that makes it too long.
+priv fn Asked.write(mut q: Asked, text: str) {
+    let form = q.form
+    if form && (q.at >= q.rows.len() || !q.rows[q.at].field) { return }
+    if !form && !q.typed { return }
+    let before = if form { q.rows[q.at].value.len() } else { q.input.len() }
+    if before + text.len() > LINE_MOST { q.notice = "That is too long: a line takes at most $LINE_MOST characters."; return }
+    if form { q.rows[q.at].value.push(text) } else { q.input.push(text); q.at = 0 }
+}
+
+/// Answers, or gives up when there is no `value`.
+priv fn App.reply_asked(mut app: App, value: Option<str>) {
+    let .Some(open) = std.mem.take(mut app.asked) else { return }
+    let q = move open
+    app.post.push(("answer", ",\"id\":${q.id}${if value is .Some(v) { ",\"value\":${quoted(v)}" } else { "" }}"))
+    if q.more { q.waits = true; q.since = std.perf.now_ns(); app.asked = .Some(move q) }
+}
+
+/// The rows on screen: in a list that takes text, the ones that match it.
+priv fn Asked.shown(q: Asked) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..q.rows.len() { if q.form || !q.typed || has_words("${q.rows[i].label} ${q.rows[i].detail}", q.input) { out.push(i) } }
+    out
+}
+
+/// A form's answer.
+priv fn Asked.filled(q: Asked, act: str) -> str {
+    let fields: Vec<str> = []
+    for r in q.rows { if r.field { fields.push("${quoted(r.id)}:${quoted(r.value)}") } }
+    "{\"act\":${quoted(act)},\"fields\":{${std.text.join(fields, ",")}}}"
+}
+
+priv fn Asked.chosen(q: Asked) -> str {
+    let ids: Vec<str> = []
+    for r in q.rows { if r.on { ids.push(quoted(r.id)) } }
+    "[${std.text.join(ids, ",")}]"
+}
+
+/// A key of a form: what it answers, if it does.
+priv fn Asked.form_key(mut q: Asked, code: u32, mods: u8) -> Option<str> {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let last = less(q.rows.len(), 1)
+    if code == terminal.KEY_ESCAPE || (ctrl && code == 'c') { return .Some(q.filled("close")) }
+    if ctrl && code == 's' { return .Some(q.filled("save")) }
+    if code == terminal.KEY_F1 + 4 { return .Some(q.filled("reload")) }
+    if q.rows.len() == 0 { return .None }
+    let at = std.num.min<u64>(q.at, last)
+    let id = q.rows[at].id.clone()
+    let field = q.rows[at].field
+    if code == terminal.KEY_UP || (code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0) { q.at = if at == 0 { last } else { at - 1 } }
+    else if code == terminal.KEY_DOWN || code == terminal.KEY_TAB || (code == terminal.KEY_ENTER && field && q.rows[at].mark.len() == 0) { q.at = if at == last { 0 } else { at + 1 } }
+    else if code == terminal.KEY_ENTER { return .Some(q.filled(id)) }
+    else if field {
+        if ctrl && code == 'u' { q.rows[at].value = "" }
+        else if code == terminal.KEY_BACKSPACE {
+            let text = q.rows[at].value.clone()
+            if text.len() > 0 { let _ = cut_last(mut text) }
+            q.rows[at].value = move text
+        }
+        else if !ctrl && typed(code) is .Some(piece) { q.write(piece) }
+    }
+    else if code == terminal.KEY_LEFT { return .Some(q.filled("< $id")) }
+    else if code == terminal.KEY_RIGHT { return .Some(q.filled("> $id")) }
+    else if code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE { return .Some(q.filled("drop $id")) }
+    .None
+}
+
+/// Selects a row, or clears it.
+priv fn Asked.flip(mut q: Asked) {
+    let shown = q.shown()
+    if shown.len() == 0 { return }
+    let i = shown[std.num.min<u64>(q.at, shown.len() - 1)]
+    q.rows[i].on = !q.rows[i].on
+}
+
+pub fn App.asked_key(mut app: App, code: u32, mods: u8, mut acts: Vec<Act>) {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let .Some(open) = std.mem.take(mut app.asked) else { return }
+    let q = move open
+    // Only text waits for the next question, as any other key could decide it unread. Ctrl+C leads out.
+    if q.waits {
+        if ctrl && code == 'c' { app.post.push(("answer", ",\"id\":${q.id},\"left\":true")); if q.held.len() > 0 { app.back_to_draft(); app.draft.insert(q.held) }; app.sync_menu(); return }
+        if code == terminal.KEY_BACKSPACE { if q.held.len() > 0 { let _ = cut_last(mut q.held) } }
+        else if !ctrl && typed(code) is .Some(piece) && q.held.len() + piece.len() <= LINE_MOST { q.held.push(piece) }
+        app.asked = .Some(move q)
+        return
+    }
+    if q.form {
+        let said = q.form_key(code, mods)
+        app.asked = .Some(move q)
+        if said is .Some(value) { app.reply_asked(.Some(value)) }
+        return
+    }
+    if code == terminal.KEY_ESCAPE || (ctrl && code == 'c') { app.asked = .Some(move q); app.reply_asked(.None); return }
+    let done: Option<str> = .None
+    let opens = ctrl && code == 'o'
+    let shown = q.shown()
+    if q.many && code == terminal.KEY_ENTER { q.flip() }
+    else if q.many && ctrl && code == 's' { done = .Some(q.chosen()) }
+    else if q.many && ctrl && code == 'd' {
+        let all = true
+        for i in shown { if !q.rows[i].on { all = false } }
+        for i in shown { q.rows[i].on = !all }
+    }
+    else if code == terminal.KEY_ENTER {
+        if q.rows.len() > 0 { if shown.len() > 0 { done = .Some(q.rows[shown[std.num.min<u64>(q.at, shown.len() - 1)]].id.clone()) } }
+        else if q.typed { let text = q.input.trim().clone(); if text.len() > 0 { done = .Some(text) } else { opens = true } }
+        else { opens = true }
+    }
+    else if ctrl && code == 'y' && q.url.len() > 0 { acts.push(.Copy(q.url.clone())) }
+    else if ctrl && code == 'u' { q.input = "" }
+    else if code == terminal.KEY_UP { q.at = less(q.at, 1) }
+    else if code == terminal.KEY_DOWN { q.at = std.num.min<u64>(q.at + 1, less(shown.len(), 1)) }
+    else if code == terminal.KEY_PAGE_UP { q.at = less(q.at, 10) }
+    else if code == terminal.KEY_PAGE_DOWN { q.at = std.num.min<u64>(q.at + 10, less(shown.len(), 1)) }
+    else if code == terminal.KEY_BACKSPACE { if q.input.len() > 0 { let _ = cut_last(mut q.input); q.at = 0 } }
+    else if !ctrl && typed(code) is .Some(piece) { q.write(piece) }
+    if opens && q.url.len() > 0 { acts.push(.Browse(q.url.clone())) }
+    app.asked = .Some(move q)
+    if done is .Some(value) { app.reply_asked(.Some(value)) }
+}
+
+pub fn App.asked_paste(mut app: App, text: str) {
+    let .Some(open) = std.mem.take(mut app.asked) else { return }
+    let q = move open
+    if q.waits { if q.held.len() + text.len() <= LINE_MOST { q.held.push(text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")) } }
+    else { q.write(text.trim().replace("\n", "").replace("\r", "")) }
+    app.asked = .Some(move q)
+}
+
+/// A click on a choice takes it. In a form, one on a field goes there.
+pub fn App.click_asked(mut app: App, i: u64) {
+    let .Some(open) = std.mem.take(mut app.asked) else { return }
+    let q = move open
+    let picked: Option<str> = .None
+    if !q.waits && i < q.rows.len() {
+        if q.many { q.rows[i].on = !q.rows[i].on }
+        else if q.form { q.at = i; if !q.rows[i].field { picked = .Some(q.filled(q.rows[i].id)) } }
+        else { picked = .Some(q.rows[i].id.clone()) }
+    }
+    app.asked = .Some(move q)
+    if picked.is_some() { app.reply_asked(picked) }
+}
+
+pub fn App.wheel_asked(mut app: App, down: bool) {
+    let .Some(open) = std.mem.take(mut app.asked) else { return }
+    let q = move open
+    q.at = if down { std.num.min<u64>(q.at + 1, less(q.shown().len(), 1)) } else { less(q.at, 1) }
+    app.asked = .Some(move q)
+}
+
+/// The end of what is being written, as much of it as fits.
+priv fn tail_of(text: str, secret: bool, width: u64) -> str {
+    let whole = if secret { repeat("•", std.text.grapheme_count(text)) } else { text.clone() }
+    while std.text.str_width(whole) > width { whole = whole[std.text.next_grapheme(whole, 0)..whole.len()].clone() }
+    whole
+}
+
+/// The width of a form's names.
+priv const NAMES: u64 = 16
+
+/// One row, and the column of the cursor if it is there.
+priv fn Asked.line(q: Asked, i: u64, here: bool, room: u64) -> (Ink, Option<u64>) {
+    let r = q.rows[i]
+    if !q.form {
+        let label = if q.many { "${if r.on { "✓" } else { " " }} ${r.label}" } else { r.label.clone() }
+        return (set_line(here, label, if r.detail.len() > 0 { "  ${r.detail}" } else { "" }, "", MUTED, room), .None)
+    }
+    let back = ground(here)
+    let ink = pointer(here)
+    let name = if here { bold(terminal.Style { fg: TEXT, ..back }) } else { fg(SUBDUED) }
+    // Something to do stands by itself.
+    if !r.field && r.detail.len() == 0 { ink.push(truncate(r.label, less(room, 2)), if here { name } else { fg(TEXT) }); return (ink, .None) }
+    ink.push(truncate(r.label, less(room, 2)), name)
+    ink.push(spaces(std.num.max<u64>(less(NAMES, std.text.str_width(r.label)), 1)), back)
+    let left = less(room, ink.width() + 1)
+    if !r.field { ink.push(truncate(r.detail, left), terminal.Style { fg: TEXT, ..back }); return (ink, .None) }
+    let from = ink.width()
+    if r.value.len() == 0 { ink.push(truncate(r.detail, left), terminal.Style { fg: if here { SUBDUED } else { MUTED }, ..back }); return (ink, if here { .Some(from) } else { .None }) }
+    ink.push(tail_of(r.value, r.secret, left), terminal.Style { fg: TEXT, ..back })
+    let end = ink.width()
+    (ink, if here { .Some(end) } else { .None })
+}
+
+pub fn App.draw_asked(app: App, mut g: terminal.Grid, mut spots: Spots, now: u64) {
+    let .Some(q) = app.asked else { return }
+    terminal.hide_cursor(mut g)
+    veil(mut g)
+    let w = std.num.min<u64>(g.cols - 2, 84)
+    let room = w - 4
+    let none = Ink.new()
+    let top = Block.new()
+    for line in q.text.split("\n") { if line.len() > 0 { let _ = wrap(mut top, Ink.of(line, fg(TEXT)), room, none, none) } }
+    if q.code.len() > 0 { top.put("Code: ", fg(MUTED)); top.put(truncate(q.code, less(room, 6)), bold(fg(ACCENT))); top.end_row() }
+    if q.url.len() > 0 { let _ = wrap(mut top, Ink.of(q.url, fg(ACCENT)), room, none, none) }
+    if top.height() > 0 { top.end_row() }
+    let cursor: Option<(u64, u64)> = .None
+    if q.typed {
+        let shown = tail_of(q.input, q.secret, less(room, 4))
+        cursor = .Some((2 + std.text.str_width(shown), top.height()))
+        top.put(if q.rows.len() > 0 { "⌕ " } else { "› " }, fg(ACCENT))
+        if shown.len() > 0 { top.put(shown, fg(TEXT)) } else { top.put(truncate(q.hint, less(room, 4)), fg(MUTED)) }
+        top.end_row()
+    }
+    let tail = Block.new()
+    if q.notice.len() > 0 { tail.end_row(); let _ = wrap(mut tail, Ink.of(q.notice, fg(WARN)), room, none, none) }
+    // The list gives way first, and keeps the selected row in view.
+    let shown = q.shown()
+    let count = if q.typed && q.rows.len() > 0 { std.num.max<u64>(shown.len(), 1) } else { shown.len() }
+    let inner = std.num.min<u64>(top.height() + count + tail.height(), g.rows - 2)
+    let page = std.num.min<u64>(less(inner, top.height() + tail.height()), count)
+    let at = std.num.min<u64>(q.at, less(shown.len(), 1))
+    let from = std.num.min<u64>(less(at + 1, std.num.max<u64>(page, 1)), less(shown.len(), page))
+    let (x, y) = ((g.cols - w) / 2, (g.rows - inner - 2) / 3)
+    let keys: Vec<(str, str)> = []
+    let slow = q.waits && now >= q.since + PROMPTLY_NS
+    if slow { keys = [("ctrl+c", " leave")] }
+    else if q.form { keys = [("tab", " next"), ("enter", if at < q.rows.len() && q.rows[at].field && q.rows[at].mark.len() == 0 { " next" } else { " select" }), ("ctrl+s", " save"), ("f5", " reload")] }
+    else if q.many { keys = [("enter", " toggle"), ("ctrl+d", if q.input.len() > 0 { " all matches" } else { " all" }), ("ctrl+s", " confirm")] }
+    else if q.rows.len() > 0 { keys.push(("enter", " choose")) }
+    else if q.typed { keys.push(("enter", if q.secret { " save" } else { " send" })) }
+    if q.url.len() > 0 && !slow { keys.push((if q.typed || q.rows.len() > 0 { "ctrl+o" } else { "enter" }, " open link")); keys.push(("ctrl+y", " copy it")) }
+    if !slow { keys.push(("esc", if q.form { " close" } else { " cancel" })) }
+    draw_frame(mut g, mut spots, area_of(x, y, w, inner + 2), q.title, if slow { "working…" } else if shown.len() > page && page > 0 { "${at + 1}/${shown.len()}" } else { "" }, keys)
+    let row = y + 1
+    for k in 0..std.num.min<u64>(top.height(), inner) { top.draw_in(mut g, mut spots, k, Window { x: x + 2, y: row, cols: room, page: 1, top: 0, total: 1 }); row += 1 }
+    if shown.len() == 0 && page > 0 { let _ = terminal.put_str(mut g, x + 2, row, "Nothing matches.", fg(MUTED)) }
+    for k in 0..std.num.min<u64>(page, shown.len()) {
+        let i = shown[from + k]
+        let (line, column) = q.line(i, from + k == at, room)
+        fill(mut g, x + 2, row + k, room, line, ground(from + k == at))
+        spots.add(x + 2, row + k, room, .Row(i), i)
+        if column is .Some(c) { cursor = .Some((c, row + k - y - 1)) }
+    }
+    row += page
+    for k in 0..std.num.min<u64>(tail.height(), less(y + 1 + inner, row)) { tail.draw_in(mut g, mut spots, k, Window { x: x + 2, y: row, cols: room, page: 1, top: 0, total: 1 }); row += 1 }
+    if cursor is .Some((c, r)) && !q.waits { terminal.set_cursor(mut g, x + 2 + c, y + 1 + r, true) }
+}
+
+/// When the dialog begins to say that the answer takes a while.
+pub fn App.asked_tick(app: App, now: u64) -> u64 { if app.asked is .Some(q) && q.waits && now < q.since + PROMPTLY_NS { q.since + PROMPTLY_NS } else { 0 } }
+
+/// What a provider that was changed still offers. Without the model in use, prompts wait for another.
+pub fn App.left(mut app: App, params: std.json.Cursor) fails { std.json.Bad } {
+    let lead = "${params.str_or("provider", "")?}/"
+    if !app.route.model.starts_with(lead) { return }
+    if params.get_field("models")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(one) { if "$lead${one.as_str()?}" == app.route.model { app.gone = ""; return } }
+    }
+    app.gone = app.route.model.clone()
+    app.log.note("The model in use is gone · choose another with /model")
+}

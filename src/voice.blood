@@ -1,0 +1,205 @@
+/// Dictation. The plugin records and transcribes; here are the key, the row above the composer and the text.
+namespace dshblood
+
+@derive(Copy, Eq, Show)
+pub enum VoiceMode { Off, Hold, Tap }
+
+@derive(Copy, Eq, Show)
+pub enum VoiceState { Ready, Recording, Finalizing }
+
+pub struct Voice {
+    mode: VoiceMode
+    state: VoiceState
+    /// When Space went down, while it may still be a space (0: it is not down).
+    pressed: u64
+    /// Space started a recording that it has not stopped.
+    talking: bool
+    /// The terminal tells when a key is let go.
+    releases: bool
+    /// Names the recording, so what a dropped one still says is ignored.
+    run: u64
+    /// How loud it is, in percent.
+    level: u64
+    partial: str
+    error: str
+}
+
+pub fn Voice.new() -> Voice {
+    Voice { mode: .Off, state: .Ready, pressed: 0, talking: false, releases: false, run: 0, level: 0, partial: "", error: "" }
+}
+
+/// Space held this long talks; let go earlier, it is a space.
+priv const HOLD_NS: u64 = 350_000_000
+priv const METER: u64 = 12
+priv const LEAST_METER: u64 = 8
+
+/// The prompt has the keys, so what is said has somewhere to go.
+priv fn App.listens(app: App) -> bool { app.surface() == .Composer && app.find.is_none() && app.phase == .Ready && app.turn != .Opening }
+
+/// A command is typed, not spoken.
+priv fn App.commanding(app: App) -> bool { app.shell_draft() || (app.draft.text.starts_with("/") && app.draft.plain_line()) }
+
+/// `/voice on|off|status|tap`
+pub fn App.set_voice(mut app: App, how: str) {
+    let mode: VoiceMode = match how {
+        "" | "on" => .Hold,
+        "tap" => .Tap,
+        "off" => .Off,
+        "status" => {
+            let name = match app.voice.mode { .Off => "off", .Hold => "on, hold Space", .Tap => "on, tap Space" }
+            app.say("Voice $name · Deepgram, with DEEPGRAM_API_KEY", ACCENT)
+            return
+        },
+        _ => { app.say("Usage: /voice [on|off|status|tap]", WARN); return },
+    }
+    app.drop_voice()
+    app.voice.mode = mode
+    app.say(match mode { .Off => "Voice disabled", .Hold => "Voice enabled · hold Space to talk", .Tap => "Voice enabled · press Space to start/stop" }, ACCENT)
+}
+
+/// Ends a recording without its text.
+pub fn App.drop_voice(mut app: App) {
+    if app.voice.state != .Ready { app.post.push(("voice", ",\"run\":${app.voice.run},\"on\":false,\"drop\":true")) }
+    app.voice.state = .Ready
+    app.voice.pressed = 0
+    app.voice.talking = false
+    app.voice.level = 0
+    app.voice.partial = ""
+    app.voice.error = ""
+}
+
+priv fn App.talk(mut app: App) {
+    app.voice.pressed = 0
+    // The last words of the one before are still to come.
+    if app.voice.state != .Ready { app.voice.talking = false; return }
+    app.crew.focused = false
+    app.voice.talking = true
+    app.voice.state = .Recording
+    app.voice.run += 1
+    app.voice.level = 0
+    app.voice.partial = ""
+    app.voice.error = ""
+    app.post.push(("voice", ",\"run\":${app.voice.run},\"on\":true"))
+}
+
+priv fn App.hush(mut app: App) {
+    app.voice.talking = false
+    app.voice.pressed = 0
+    if app.voice.state != .Recording { return }
+    app.voice.state = .Finalizing
+    app.voice.level = 0
+    app.post.push(("voice", ",\"run\":${app.voice.run},\"on\":false"))
+}
+
+/// What was held was a space. It goes to the prompt, also from the list of subagents.
+priv fn App.type_space(mut app: App, now: u64, mut acts: Vec<Act>) {
+    app.voice.pressed = 0
+    app.crew.focused = false
+    app.key(' ', 0, now, mut acts)
+}
+
+/// Any key event, before the prompt has it. Returns true if it was for the voice.
+pub fn App.voice_key(mut app: App, code: u32, mods: u8, kind: u8, now: u64, mut acts: Vec<Act>) -> bool {
+    let up = kind == terminal.KEY_RELEASE
+    if up { app.voice.releases = true }
+    if app.voice.mode == .Off { return false }
+    if code != ' ' || mods != 0 {
+        // The next letter came before Space was let go, so it was a space.
+        if !up && app.voice.pressed > 0 { app.type_space(now, mut acts) }
+        return false
+    }
+    if !app.listens() || (app.commanding() && !up) { return false }
+    if app.voice.mode == .Tap {
+        if kind == terminal.KEY_PRESS { if app.voice.talking { app.hush() } else { app.talk() } }
+        return true
+    }
+    // Without releases a recording would have no end.
+    if !app.voice.releases { return false }
+    // A repeat belongs to a press that something else has had.
+    if !up { if kind == terminal.KEY_PRESS && !app.voice.talking { app.voice.pressed = now }; return true }
+    if app.voice.talking { app.hush(); return true }
+    if app.voice.pressed == 0 { return false }
+    app.type_space(now, mut acts)
+    true
+}
+
+/// Starts talking once Space was held long enough, and stops when something covers the prompt. Returns whether anything changed.
+pub fn App.voice_on(mut app: App, now: u64) -> bool {
+    if app.voice.pressed == 0 && app.voice.state == .Ready { return false }
+    if !app.listens() { app.drop_voice(); return true }
+    if app.voice.pressed == 0 || now < app.voice.pressed + HOLD_NS { return false }
+    app.talk()
+    true
+}
+
+/// When `voice_on` has something to do.
+pub fn Voice.due(v: Voice) -> u64 { if v.pressed > 0 { v.pressed + HOLD_NS } else { 0 } }
+
+/// What the plugin says about the recording.
+pub fn App.heard(mut app: App, params: std.json.Cursor) fails { std.json.Bad } {
+    if params.u64_or("run", 0)? != app.voice.run || app.voice.state == .Ready || !app.listens() { return }
+    let recording = app.voice.state == .Recording
+    if recording { app.voice.level = params.u64_or("level", app.voice.level)? }
+    if recording && params.opt_str("partial")? is .Some(text) { app.voice.partial = text }
+    if params.opt_str("final")? is .Some(text) {
+        if text.trim().len() > 0 {
+            if app.commanding() { app.say("Not added to the command: ${truncate(text, 40)}", WARN) } else {
+                app.drop_selected()
+                if !app.draft.paste("$text ") { app.say("Paste exceeds the composer limit · draft unchanged", WARN) }
+                app.sync_menu()
+            }
+            app.voice.partial = ""
+        }
+    }
+    let bad = params.str_or("bad", "")?
+    if bad.len() == 0 && !params.bool_or("done", false)? { return }
+    app.end_voice(bad)
+}
+
+/// The plugin has ended the recording, perhaps because of a problem.
+pub fn App.end_voice(mut app: App, problem: str) {
+    if app.voice.state == .Ready { return }
+    app.voice.state = .Ready
+    app.drop_voice()
+    app.voice.error = problem.clone()
+}
+
+/// The row is there while voice is on, and for what went wrong.
+pub fn Voice.shows(v: Voice) -> bool { v.mode != .Off || v.error.len() > 0 }
+
+/// ` · text`, cut to the room that is left.
+priv fn voice_detail(mut line: Ink, cols: u64, text: str, style: terminal.Style) {
+    if text.len() == 0 || cols <= line.width() + 3 { return }
+    line.push(" · ", fg(CHROME))
+    line.push(truncate(text, cols - line.width()), style)
+}
+
+pub fn Voice.draw(v: Voice, mut g: terminal.Grid, y: u64) {
+    let line = Ink.of(" ", plain())
+    let cols = g.cols
+    if v.error.len() > 0 {
+        line.push("! ", fg(BAD))
+        line.push(truncate(v.error, less(cols, 3)), fg(BAD))
+    } else if v.state == .Recording {
+        line.push("● ", fg(ACCENT))
+        line.push("Listening", fg(SUBDUED))
+        let kept = if v.partial.len() == 0 { 0 } else { 3 + std.num.min<u64>(std.text.str_width(v.partial), 5) }
+        let cells = std.num.min<u64>(less(cols, line.width() + kept + 1), METER)
+        if cells >= LEAST_METER {
+            let full = std.num.min<u64>((v.level * cells + 50) / 100, cells)
+            line.push(" ", plain())
+            line.push(repeat("━", full), fg(ACCENT))
+            line.push(repeat("─", cells - full), fg(CHROME))
+        }
+        voice_detail(mut line, cols, v.partial, fg(SUBDUED))
+    } else if v.state == .Finalizing {
+        line.push("◌ ", fg(ACCENT))
+        line.push("Finalizing", fg(SUBDUED))
+        voice_detail(mut line, cols, v.partial, fg(SUBDUED))
+    } else {
+        line.push("● ", fg(GOOD))
+        line.push("Voice ready", fg(SUBDUED))
+        voice_detail(mut line, cols, if v.mode == .Tap { "tap Space to toggle" } else if v.releases { "hold Space to talk" } else { "this terminal does not tell when Space is let go, use /voice tap" }, fg(MUTED))
+    }
+    draw_ink(mut g, 0, y, cols, line)
+}

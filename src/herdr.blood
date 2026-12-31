@@ -1,0 +1,171 @@
+/// Tells Herdr, a terminal that hosts agents, what this one does and how to come back to it.
+///
+/// It goes straight to Herdr's own socket, as its shipped integrations do: one JSON line on a
+/// connection that never blocks. That costs some microseconds and no process, and what a busy Herdr has
+/// not read yet stays in the socket, also after dshblood has ended.
+namespace dshblood
+
+/// What to report, by urgency. `Untold`: nothing yet, or Herdr may have forgotten it.
+@derive(Copy, Eq, Show)
+pub enum Standing { Untold, Lost, Approval, Plan, Question, SignIn, Working, Idle }
+
+pub struct Herdr {
+    /// Herdr's socket; empty outside it.
+    socket: str
+    /// Our pane, in quotes.
+    pane: str
+    told: Standing
+    /// The last saved session, and the part of a report that brings it back; empty if Herdr would refuse it.
+    session: str
+    back: str
+    moved: bool
+    /// When to try once more what did not get through, and the wait after that; 0 for never.
+    due: u64
+    wait: u64
+    seq: i64
+    /// The last report's connection. It stays open until the next, as Herdr answers on it.
+    sent: Option<std.os.Fd>
+}
+
+/// How long to wait on quitting for Herdr's answer.
+priv const RELEASE_MS: i32 = 300
+/// Herdr takes a command of at most this many words and bytes.
+priv const WORDS_MOST: u64 = 64
+priv const BYTES_MOST: u64 = 8192
+/// Room in the socket for the longest report, as nothing waits for more. macOS gives 8 KiB by itself.
+priv const ROOM: i32 = 65536
+/// Herdr may be starting again. Each wait is twice the one before; after the last, the next change tries.
+priv const FIRST_WAIT: u64 = SECOND_NS
+priv const LAST_WAIT: u64 = 32 * SECOND_NS
+
+/// Only a complete environment counts. Everything else here does nothing without it.
+pub fn Herdr.new() -> Herdr needs { std.sys.Env } {
+    let h = Herdr { socket: "", pane: "", told: .Untold, session: "", back: "", moved: false, due: 0, wait: 0, seq: 0, sent: .None }
+    let pane = std.sys.Env.var("HERDR_PANE_ID") ?? ""
+    if (std.sys.Env.var("HERDR_ENV") ?? "") != "1" || pane.len() == 0 || (std.sys.Env.var("HERDR_BIN_PATH") ?? "").len() == 0 { return h }
+    h.pane = quoted(pane)
+    h.socket = std.sys.Env.var("HERDR_SOCKET_PATH") ?? ""
+    h
+}
+
+/// What the main agent is doing. As in dshrs, a `!` command and compacting between turns leave it idle.
+pub fn App.standing(app: App) -> Standing {
+    // Without Harness nothing else can be answered.
+    if app.phase == .Lost { return .Lost }
+    if app.asks.len() > 0 { return .Approval }
+    if app.inquiries.len() > 0 { return if app.inquiries[0].plan { .Plan } else { .Question } }
+    // The other dialogs of a provider are the user's own errand, for which the agent does not wait.
+    if app.asked is .Some(q) && q.sign_in { return .SignIn }
+    // An open subagent has put its own turn in the place of the main one's.
+    let turn = if app.kid is .Some(k) && k.inside { k.page.turn } else { app.turn }
+    if app.phase == .Starting || turn != .Idle || app.jobs > 0 || app.crew.running() > 0 { .Working } else { .Idle }
+}
+
+/// Herdr's word for it, and why it is blocked.
+pub fn Standing.words(s: Standing) -> (str, str) {
+    match s {
+        .Lost => ("blocked", "Harness disconnected"),
+        .Approval => ("blocked", "Tool approval"),
+        .Plan => ("blocked", "Plan review"),
+        .Question => ("blocked", "Question"),
+        .SignIn => ("blocked", "Sign-in"),
+        .Working => ("working", ""),
+        .Idle | .Untold => ("idle", ""),
+    }
+}
+
+/// The same for any terminal that shows a program's state (OSC 7501).
+pub fn Standing.mark(s: Standing) -> str {
+    let (state, why) = s.words()
+    let msg = if why.len() > 0 { ":msg=${std.enc.base64_str(std.bytes.of_str(why), .Standard)}" } else { "" }
+    "\x1b]7501;state=$state:app=dshblood$msg\x1b\\"
+}
+
+/// The session on screen is saved and Herdr does not know it yet.
+pub fn Herdr.behind(h: Herdr, s: Session) -> bool { h.socket.len() > 0 && s.id != h.session && s.opened.contains(s.id) }
+
+/// `argv` comes back to session `id`. If Herdr would refuse it, it would refuse the state with it.
+pub fn Herdr.follow(mut h: Herdr, id: str, argv: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    h.session = id.clone()
+    h.back = if on_path(argv[0], std.sys.Env.var("PATH") ?? "") { back_to(id, argv) } else { "" }
+    h.moved = true
+}
+
+pub fn back_to(id: str, argv: Vec<str>) -> str {
+    if argv.len() > WORDS_MOST { return "" }
+    let words: Vec<str> = []
+    let bytes: u64 = 0
+    for a in argv {
+        bytes += a.len() + 1
+        for i in 0..a.len() {
+            let b = a.byte(i)
+            // 0xc2 begins the control characters past ASCII.
+            if b < 32 || b == 127 || b == '\'' || (b == 0xc2 && a.byte(i + 1) < 0xa0) { return "" }
+        }
+        words.push(quoted(a))
+    }
+    if bytes > BYTES_MOST { "" } else { ",\"agent_session_id\":${quoted(id)},\"resume_argv\":[${std.text.join(words, ",")}]" }
+}
+
+/// Whether a shell finds the program `name` in `path`. It is often a link, and an empty entry is the current folder.
+pub fn on_path(name: str, path: str) -> bool needs { std.sys.Fs } {
+    for dir in path.split(":") {
+        let at = std.path.OsPath.from_str("${if dir.len() == 0 { "." } else { dir }}/$name")
+        let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(at)
+        if found is .Ok(s) && s.kind is .File && (s.mode & 0o111) != 0 { return true }
+    }
+    false
+}
+
+/// Reports what has changed, if anything, or what did not get through and is due again.
+pub fn Herdr.tell(mut h: Herdr, app: App, mut host: terminal.Host, at: u64) needs { std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if h.socket.len() == 0 { return }
+    let now = app.standing()
+    let news = now != h.told || h.moved
+    if !news && (h.due == 0 || at < h.due) { return }
+    if now != h.told { let _ = host.write(std.bytes.of_str(now.mark())) }
+    h.told = now
+    h.moved = false
+    if news { h.wait = FIRST_WAIT }
+    h.push(at)
+}
+
+/// Sends the report. If it does not get through, `due` says when to try again.
+pub fn Herdr.push(mut h: Herdr, at: u64) needs { std.sys.Clock, std.os.Libc } {
+    let through = h.send("report_agent", h.report())
+    h.due = if through || h.wait > LAST_WAIT { 0 } else { at + h.wait }
+    h.wait *= 2
+}
+
+pub fn Herdr.report(h: Herdr) -> str {
+    let (state, why) = h.told.words()
+    let message = if why.len() > 0 { ",\"message\":\"$why\"" } else { "" }
+    ",\"state\":\"$state\"$message${h.back}"
+}
+
+/// Sends a request; `more` is what not all have. False if it did not get through whole.
+pub fn Herdr.send(mut h: Herdr, method: str, more: str) -> bool needs { std.sys.Clock, std.os.Libc } {
+    // Herdr drops what has a lower number than the last, also one of an earlier run.
+    h.seq = std.num.max<i64>(std.sys.Clock.wall().ns / 1000, h.seq + 1)
+    let line = "{\"id\":\"dshblood:${h.seq}\",\"method\":\"pane.$method\",\"params\":{\"pane_id\":${h.pane},\"source\":\"dshblood\",\"agent\":\"dshblood\",\"seq\":${h.seq}$more}}\n"
+    let opened: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect_nonblocking(h.socket)
+    let .Ok(fd) = move opened else { return false }
+    std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, ROOM) ?? ()
+    let took = std.os.send(fd, std.bytes.of_str(line)) ?? 0
+    if std.mem.replace(mut h.sent, .Some(move fd)) is .Some(old) { std.os.close_quiet(move old) }
+    took == line.len()
+}
+
+/// Herdr may have forgotten us while the shell had the terminal.
+pub fn Herdr.again(mut h: Herdr) { h.told = .Untold }
+
+/// Gives the pane back. The terminal must have been restored, as Herdr may take its time.
+pub fn Herdr.close(move h: Herdr) needs { std.sys.Clock, std.os.Libc } {
+    let told = h.seq > 0 && h.send("release_agent", "")
+    let Herdr { sent, .. } = move h
+    let .Some(fd) = move sent else { return }
+    if !told { std.os.close_quiet(move fd); return }
+    let one = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
+    let _ = std.os.Libc.poll(mut one, std.ffi.CNfds.from_u64(1), RELEASE_MS) ?? 0
+    std.os.close_quiet(move fd)
+}

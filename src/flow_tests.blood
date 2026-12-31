@@ -1,0 +1,187 @@
+/// A reply laid out as it arrives must look like the whole laid out at once. The texts are dshrs's.
+namespace dshblood
+
+/// Whether both have the same rows in the same styles, and say the same.
+priv fn same(a: Block, b: Block) -> bool {
+    if a.flat() != b.flat() || a.talls != b.talls || a.pieces != b.pieces { return false }
+    if a.text != b.text || a.rows != b.rows || a.segs.len() != b.segs.len() { return false }
+    for i in 0..a.segs.len() {
+        if a.segs[i].start != b.segs[i].start || a.segs[i].end != b.segs[i].end || a.segs[i].style != b.segs[i].style { return false }
+    }
+    true
+}
+
+/// Feeds `doc` in pieces of `step` bytes and compares every one. Returns how many did not start over.
+priv fn compare(doc: str, width: u64, step: u64) -> u64 {
+    let first = Ink.of("● ", plain())
+    let rest = Ink.of("  ", plain())
+    let flow = Flow.new()
+    let rows = Block.new()
+    let kept: u64 = 0
+    let at: u64 = 0
+    while at < doc.len() {
+        at = std.num.min<u64>(at + step, doc.len())
+        while !doc.is_char_boundary(at) { at += 1 }
+        flow.lay(mut rows, doc[0..at], width, first, rest)
+        let whole = Block.new()
+        markdown(mut whole, doc[0..at], width, first, rest)
+        if !same(rows, whole) { assert "$step, $width: ${doc[0..at]}\n${rows_of(rows)}" == rows_of(whole) }
+        rows.extend("▍", plain())
+        if flow.len > 0 { kept += 1 }
+    }
+    kept
+}
+
+priv const TEXTS: Vec<str> = [
+    "# Title\n\nPara one with **bold**, *em*, ~~gone~~ and `code`.\n\nPara two.\n",
+    "- a\n- b\n\n- c makes it loose\n\nAfter the list.\n\n1. one\n2. two\n\n   para in item\n\n3. three\n\nEnd.\n",
+    "* x\n  * nested\n    * deeper\n\n  back in x\n\nOut.\n\n10. ten\n11. eleven\n\nok\n\n1. a\n\nb\n\n2. c starts again\n",
+    "- item\n\n  ```\n  fenced in item\n\nleaves the item\n\n```rust\nlet a = 1;\n\nlet b = 2;\n```\n\nafter\n",
+    "```rust\nfn a() {}\n\n\nfn b() {}\n```\n\nText.\n\n~~~\ncode ```\n\n~~~\n\nMore.\n\n````\n```\ninner\n```\n````\n\n``` a`b\nnot a fence\n\nlast\n",
+    "| a | b |\n|---|--:|\n| 1 | 2 |\n\nNext\n\n| x |\n|---|\n| y |\n\nh | i\n--|--\nj | k\n\nz\n",
+    "Text.\n\n| Name | `what` it does |\n|:--|--:|\n| one | turns **every reading** into [Celsius](/c) |\n| two | https://example.com/a |\n\nNext\n",
+    "- in a list\n\n  | a | what it does |\n  |:-:|--:|\n  | one two three four | turns averyveryverylongreading into 漢字 and more |\n  | x | y |\n\nNext\n\n| p | q |\n|---|---|\n| some words that go on | and some more of them |\n",
+    "Text.\n\n```py\n    if value.endswith(unit): return value\n\tb = averyveryverylongword + 1\n```\n",
+    "See [the docs][d], [x] and [y][].\n\nMore text.\n\n[d]: https://example.com \"Title\"\n[x]: /x\n\nTail.\n",
+    "Intro [ref].\n\n> quoted\n>\n> [ref]: /in-quote\n\nafter\n",
+    "Intro [item].\n\n- one\n\n  [item]: /in-list\n\nafter\n",
+    "Use [^1] here.\n\n[^1]: a footnote that is a reference definition here\n\nend\n",
+    "Para\n\n[label\nsplit]: /url\n\n[label split]\n",
+    "> quote one\n> line two\n\n> second quote\n\nplain\n\n> lazy\ncontinued\n\nend\n",
+    "<div>\n\nhtml block\n\n</div>\n\n<!-- comment\n\nstill comment\n-->\n\n<script>\nlet x;\n\n</script>\n\ntext <b>inline</b>\n",
+    "Setext\n===\n\nSub\n---\n\n---\n\n***\n\n___\n\nline  \nhard break\\\nagain\n\n- [ ] task\n- [x] done\n\nZ\n",
+    "Tab\tinside\n\n\tindented code\n\n    more code\n\nwide 漢字 🧠 e\u{301} text that should wrap at narrow widths for sure, yes it should\n\nend\n",
+    "Unclosed **bold and `code and [link](htt\n\n| half | table\n|---\n\n```\nnever closed\n\nstill code\n",
+    "crlf line\r\n\r\nnext\r\n\r\n- item\r\n\r\nafter\r\n",
+    "Para\n\n    code after a paragraph\n\n#hashtag\n\n## real\n\n2) paren list\n3) next\n\n(text)\n\n#\n\nafter an empty heading\n",
+    "&amp; &copy; &#35; entities\n\n\\# escaped heading\n\n\\- escaped bullet\n\n[link](https://example.com) at the start\n\n![image](i.png) too\n",
+    "> - quoted list\n>   continued\n\n- list\n  > with quote\n\n> ```\n> fenced in quote\n\nout\n",
+    "```rust\nfn main() {}\n```\n\npara\n",
+    "~~~python\nprint(1)\n~~~\n\n- item\n",
+    "````\n```\ninner\n````\n\n```\nafter fence\n```\n",
+    "```\n\n\n```\n\nend\n",
+    "```\npartial\n``\nmore\n",
+    "```\na\n\n\nb\n",
+    "```rust\nfn x() {\n```\n\nnext\n",
+    "```\nunclosed\n",
+    "```rust\nlet x = 1;\n   ",
+    "```rust\nlet x = 1;\n    ",
+    "```rust\nlet x = 1;\n\n\n",
+    "```rust\nlet x = 1;  \n\n",
+    "```\n\tindent\n```\n",
+    "```\n漢字🧠e\u{301}\n```\n",
+    "Before\n\n```rust\nlet a=1;\n```\n\n[ref]: /url\n\nAfter\n",
+    "```rust\nlet a=1;\n```\n[ref]: /url\n",
+    "```rust\nlet a=1;\n```\nno blank\n",
+    "```rust\nlet a=1;\n```\n```\nsecond\n```\n",
+    "```rust\r\nlet a = 1;\r\n```\r\n\r\nafter\r\n",
+    "```\n   \n```\n",
+    "```\nabc\n    \n```\n",
+    "text\r[r]: /url\rsee [r]\r\rthen [r]\r",
+    "\u{feff}[r]: /url\ntext\n\nsee [r]\n",
+    "- [ ] one\n- [x] two\n\n[a\\]b]: /url\n\nsee [a\\]b]\n"
+]
+
+test "a reply looks the same while it arrives, at every byte" {
+    let kept: u64 = 0
+    let total: u64 = 0
+    for doc in TEXTS {
+        for width in [8u64, 47] { kept += compare(doc, width, 1); total += doc.len() }
+        let _ = compare(doc, 20, 13)
+    }
+    // Most steps must build on the one before, or this would compare whole layouts with themselves.
+    assert kept * 2 > total
+}
+
+/// Lays out all of `doc` as a reply that is still arriving. Returns whether it has to be done whole every time.
+priv fn turns_whole(doc: str) -> bool {
+    let flow = Flow.new()
+    let rows = Block.new()
+    flow.lay(mut rows, doc, 40, plain_ink(), plain_ink())
+    flow.whole
+}
+
+priv fn plain_ink() -> Ink { Ink.new() }
+
+test "brackets that define no link do not slow a reply down" {
+    assert !turns_whole("- [ ] one\n- [x] two\n\n[link](/a) and more\n\nlet x: [u8]: no\n")
+    assert !turns_whole("[1, 2]\n\n```\n[section]\na[0]: b\n```\n")
+    assert turns_whole("a\n\n> [two\n> lines]: /url\n") && turns_whole("a\r[r]: /url") && turns_whole("\u{feff}[r]: /url")
+}
+
+test "a streamed reply keeps up with a new width and a late link definition" {
+    let doc = "See [the docs][d] and a paragraph that wraps when it gets narrow.\n\n| a | b |\n|---|---|\n| one | two |\n\nMore.\n\n[d]: /url\n\nEnd."
+    let app = App.new("~")
+    let at: u64 = 0
+    let width: u64 = 60
+    while at < doc.len() {
+        let end = std.num.min<u64>(at + 7, doc.len())
+        app.log.stream(1, doc[at..end].clone())
+        width = if width == 60 { 23 } else { 60 }
+        let _ = app.log.layout(if end % 3 == 0 { width } else { 60 })
+        at = end
+    }
+    let _ = app.log.layout(60)
+    let whole = Block.new()
+    lay_reply(mut whole, doc, 60)
+    whole.extend("▍", fg(ACCENT))
+    assert same(app.log.items[1].rows, whole)
+}
+
+test "an open code fence keeps its complete lines as it grows" {
+    let first = Ink.of("● ", plain())
+    let rest = Ink.of("  ", plain())
+    let flow = Flow.new()
+    let rows = Block.new()
+    let doc = "```rust\n"
+    for i in 0..120 {
+        doc.push("let value_$i = value_$i + 1;\n")
+        flow.lay(mut rows, doc, 40, first, rest)
+        let whole = Block.new()
+        markdown(mut whole, doc, 40, first, rest)
+        assert same(rows, whole)
+        assert flow.check.active
+    }
+    // Only the line that grew was highlighted and wrapped.
+    assert flow.code_lines == 120
+    // Writing inside the unfinished line touches only that line; earlier rows stay.
+    let before = flow.code_lines
+    doc.push("let unfinished")
+    flow.lay(mut rows, doc, 40, first, rest)
+    assert flow.code_lines == before + 1
+    doc.push(" = 2;\n")
+    flow.lay(mut rows, doc, 40, first, rest)
+    assert flow.code_lines == before + 2
+    let whole = Block.new()
+    markdown(mut whole, doc, 40, first, rest)
+    assert same(rows, whole)
+}
+
+test "a fence checkpoint falls back when its text or layout changes" {
+    let first = Ink.of("● ", plain())
+    let rest = Ink.of("  ", plain())
+    let flow = Flow.new()
+    let rows = Block.new()
+    let doc = "```rust\nlet a = 1;\nlet b = 2;\n"
+    flow.lay(mut rows, doc, 40, first, rest)
+    assert flow.check.active
+    let same_length = "```rust\nlet a = 9;\nlet b = 2;\n"
+    flow.lay(mut rows, same_length, 40, first, rest)
+    let whole = Block.new()
+    markdown(mut whole, same_length, 40, first, rest)
+    assert same(rows, whole)
+    flow.lay(mut rows, same_length, 18, first, rest)
+    let narrow = Block.new()
+    markdown(mut narrow, same_length, 18, first, rest)
+    assert same(rows, narrow)
+    let other_lang = "```html\nlet a = 9;\nlet b = 2;\n"
+    flow.lay(mut rows, other_lang, 18, first, rest)
+    let other = Block.new()
+    markdown(mut other, other_lang, 18, first, rest)
+    assert same(rows, other)
+    let closed = "```html\nlet a = 9;\nlet b = 2;\n```\n\nafter\n"
+    flow.lay(mut rows, closed, 18, first, rest)
+    let done = Block.new()
+    markdown(mut done, closed, 18, first, rest)
+    assert same(rows, done)
+}

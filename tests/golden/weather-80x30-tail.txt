@@ -1,0 +1,30 @@
+ ›_ dsh-blood  ·  ~/weather
+
+
+  › The Fahrenheit test fails. Can you fix it?
+
+ ● The failing test passes a Fahrenheit reading. I'll check how readings are
+   parsed.
+
+ ◇ Read 1 file
+
+ ● The unit is dropped, so Fahrenheit is treated as Celsius.
+
+ ● Edited 1 file +2 −0, ran 1 shell command
+   ◆ Edit forecast.py
+     ⎿ Added 2 lines
+         def parse_temperature(value):
+             """Turn a reading such as "21.5C" into degrees Celsius."""
+             number = float(value[:-1])
+       +     if value.endswith("F"):
+       +         return (number - 32) * 5 / 9
+             return number
+
+ ● Fixed. parse_temperature ignored the unit, so 212F was read as 212 °C. It
+   now converts Fahrenheit, and all three tests pass.
+
+
+╭───────────────────────────────────────────────────────── demo/scripted-model ╮
+│ › Type a message · / menu                                                    │
+╰──────────────────────────────────────────────────────────────────────────────╯
+  ● ready • Enter send  ? shortcuts                     ~/weather • ↑3.6k ↓180

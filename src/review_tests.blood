@@ -1,0 +1,82 @@
+/// Pages of what is saved.
+namespace dshblood
+
+priv fn gets(mut app: App, text: str) { app.got_leaf(std.json.Cursor.new(std.bytes.of_str(text))) ?? () }
+
+test "a list filters and opens, a text pages, and esc goes back one page at a time" {
+    let app = App.new("~")
+    app.phase = .Ready
+    let acts: Vec<Act> = []
+    app.open_leaf("{\"page\":\"turns\"}", "Turns")
+    gets(mut app, "{\"n\":1,\"list\":true,\"rows\":[{\"text\":\"Turn 1\",\"see\":\"{\\\"turn\\\":1}\"},{\"text\":\"Turn 2\",\"detail\":\"fix it\",\"see\":\"{\\\"turn\\\":2}\"}]}")
+    app.key('f', 0, 0, mut acts)
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert app.review.leaves.len() == 2 && app.post[1].1.contains("\"see\":{\"turn\":2}")
+    // Only the answer to the latest question counts.
+    gets(mut app, "{\"n\":1,\"title\":\"late\"}")
+    assert app.review.waits
+    gets(mut app, "{\"n\":2,\"title\":\"Turn 2\",\"older\":\"{\\\"turn\\\":0}\",\"rows\":[{\"kind\":\"diff\",\"text\":\"+a  \"}]}")
+    let g = terminal.new_grid(60, 20)
+    app.draw(mut g, 0)
+    assert app.review.leaves[1].laid.flat().contains("+a··")
+    app.key('[', 0, 0, mut acts)
+    assert app.review.waits && app.review.leaves.len() == 2 && app.review.leaves[1].see == "{\"turn\":0}"
+    app.key(terminal.KEY_ESCAPE, 0, 0, mut acts)
+    assert app.review.leaves.len() == 1 && app.review.leaves[0].typed == "f"
+    app.key(terminal.KEY_ESCAPE, 0, 0, mut acts)
+    assert app.surface() == .Composer
+}
+
+test "a match in another session opens that one first" {
+    let app = App.new("~")
+    app.phase = .Ready
+    app.session = "here"
+    let acts: Vec<Act> = []
+    app.open_leaf("{\"page\":\"found\"}", "Found")
+    gets(mut app, "{\"n\":1,\"list\":true,\"rows\":[{\"text\":\"Other\",\"see\":\"{\\\"at\\\":3,\\\"session\\\":\\\"there\\\"}\"}]}")
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert acts.len() == 1 && acts[0] is .Open(id) && id == "there"
+    assert !app.reviews()
+    app.session = "there"
+    app.review_after()
+    assert app.reviews() && app.review.after.len() == 0
+}
+
+test "a page waits only for its own session, and not for one that did not open" {
+    let app = App.new("~")
+    app.phase = .Ready
+    app.session = "other"
+    app.review.after = "{\"session\":\"there\"}"
+    app.review_after()
+    assert !app.reviews() && app.review.after == ""
+    let s = Session.new("s", "mock/big", Folders { cwd: "/w", home: "/h" })
+    app.review.after = "{\"session\":\"there\"}"
+    app.turn = .Opening
+    s.line(mut app, "{\"id\":\"2\",\"error\":{\"message\":\"gone\"}}") ?? ()
+    assert app.review.after == "" && app.turn == .Idle
+    app.open_leaf("{\"page\":\"older\"}", "Older")
+    s.closed(mut app, "")
+    assert !app.reviews() && !app.review.waits
+}
+
+test "a small window has rows, and a list of one page takes brackets" {
+    let app = App.new("~")
+    app.phase = .Ready
+    let acts: Vec<Act> = []
+    app.open_leaf("{}", "Files")
+    gets(mut app, "{\"n\":1,\"list\":true,\"rows\":[{\"text\":\"[id].ts\"},{\"text\":\"b.ts\"}]}")
+    let g = terminal.new_grid(40, 6)
+    app.draw(mut g, 0)
+    assert on_screen(g).contains("[id].ts") && on_screen(g).contains("esc")
+    app.key('[', 0, 0, mut acts)
+    assert app.review.leaves[0].typed == "["
+    app.review.leaves[0].older = "{\"before\":1}"
+    app.key('[', 0, 0, mut acts)
+    assert app.review.waits && app.review.leaves[0].typed == "["
+}
+
+test "clear lets the plugin forget where the transcript began" {
+    let app = App.new("~")
+    let _ = app.command("/clear", "")
+    assert app.post.len() == 1 && app.post[0].0 == "cleared"
+}

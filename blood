@@ -1,0 +1,13 @@
+#!/bin/sh
+# Runs the pinned Blood toolchain in .toolchain/ with its own cache, so nothing is installed system-wide.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+version=0.0.26
+tool=$root/.toolchain/$version/blood
+if [ ! -x "$tool" ]; then
+  echo "Blood $version is missing. Run scripts/install-toolchain.sh" >&2
+  exit 1
+fi
+export BLOOD_CACHE_DIR="${BLOOD_CACHE_DIR:-$HOME/.cache/dsh-blood}"
+export BLOOD_TOOLCHAIN=local
+exec "$tool" "$@"

@@ -1,0 +1,118 @@
+/// The welcome whale.
+namespace dshblood
+
+/// Frames of which each is two bright rows and then empty water.
+priv fn flat_whale(mut app: App) {
+    let one: Vec<u8> = []
+    for _ in 0..48 { one.push(0xff) }
+    for _ in 0..159 { one.push(127) }
+    let all: Vec<u8> = []
+    for pose in 0..103 { let at = pose * one.len(); for i in 0..4 { all.push(((at >> (8 * i)) & 0xff).to_u8()) } }
+    for _ in 0..102 { for b in one { all.push(b) } }
+    app.whale.frames = move all
+    app.whale.showing = .Ready
+}
+
+priv fn drawn_dots(g: terminal.Grid) -> u64 {
+    let n: u64 = 0
+    for i in 0..g.next_a.len() { if terminal.braille_mask(terminal.unpack_glyph(g.next_a.get(i))).is_some() { n += 1 } }
+    n
+}
+
+test "the whale plays once, in its own time" {
+    let app = App.new("~")
+    app.phase = .Ready
+    let g = terminal.new_grid(100, 40)
+    app.draw(mut g, 1000)
+    assert app.whale.showing == .Asked && app.post.len() == 1 && app.post[0].0 == "whale"
+    flat_whale(mut app)
+    app.draw(mut g, 1000)
+    assert drawn_dots(g) > 90
+    assert app.whale.next == 1000 + 41_666_666
+    app.draw(mut g, 1000 + 102 * 41_666_666)
+    assert drawn_dots(g) == 0 && app.whale.showing == .Hidden && app.whale.frames.len() == 0 && app.whale.next == 0
+}
+
+test "the whale stays away from a small window, a theme without colours and a page with messages" {
+    let app = App.new("~")
+    app.phase = .Ready
+    let small = terminal.new_grid(40, 40)
+    app.draw(mut small, 1000)
+    assert app.whale.showing == .Wanted
+    let g = terminal.new_grid(100, 40)
+    app.theme = CONTRAST
+    app.draw(mut g, 1000)
+    assert app.whale.showing == .Wanted
+    app.theme = 0
+    app.log.user("hi")
+    app.draw(mut g, 1000)
+    assert app.whale.showing == .Hidden && app.post.len() == 0
+}
+
+test "the whale is told from other colours in another theme" {
+    let g = terminal.new_grid(1, 1)
+    let _ = terminal.put_str(mut g, 0, 0, "x", fg(whale_ink(4, BAND, SUBDUED)))
+    recolor(mut g, 1)
+    let now = terminal.unpack_fg(g.next_b.get(0))
+    assert now == whale_ink(4, terminal.Color.Rgb { r: 0x24, g: 0x33, b: 0x4a }, terminal.Color.Rgb { r: 0xb4, g: 0xc4, b: 0xd6 })
+}
+
+test "frames that are late or damaged are not shown, and none are kept for nothing" {
+    let app = App.new("~")
+    app.phase = .Ready
+    let g = terminal.new_grid(100, 40)
+    app.draw(mut g, 1000)
+    app.whale.start()
+    app.draw(mut g, 1000)
+    assert app.whale.asked == 2
+    app.got_whale(std.json.Cursor.new(std.bytes.of_str("{\"n\":1,\"frames\":\"\"}"))) ?? ()
+    assert app.whale.showing == .Asked
+    app.got_whale(std.json.Cursor.new(std.bytes.of_str("{\"n\":2,\"frames\":\"AAAA\"}"))) ?? ()
+    assert app.whale.showing == .Hidden
+    flat_whale(mut app)
+    assert app.whale.whole()
+    app.whale.frames[5] = 0xff
+    assert !app.whale.whole()
+    // A pose without anything in it.
+    flat_whale(mut app)
+    for k in 0..4 { app.whale.frames[4 + k] = app.whale.frames[k] }
+    assert !app.whale.whole()
+    flat_whale(mut app)
+    app.whale.frames.push(0)
+    assert !app.whale.whole()
+    flat_whale(mut app)
+    app.draw(mut g, 1000)
+    app.set_own("whale", "off")
+    assert app.whale.showing == .Hidden && app.whale.frames.len() == 0
+    app.set_own("whale", "on")
+    assert app.whale.showing == .Wanted
+    flat_whale(mut app)
+    app.theme = CONTRAST
+    app.draw(mut g, 1000)
+    assert app.whale.frames.len() == 0
+}
+
+test "the whale leaves with the first message, also one that must wait" {
+    let app = App.new("~")
+    app.phase = .Ready
+    let s = Session.new("s", "mock/big", Folders { cwd: "/w", home: "/h" })
+    flat_whale(mut app)
+    app.shell.running = .Some(1)
+    let _ = s.submit(mut app, "hi")
+    assert app.shell.waiting.len() == 1 && app.whale.showing == .Hidden
+    app.whale.how = "0"
+    app.whale.start()
+    let g = terminal.new_grid(100, 40)
+    app.shell.running = .None
+    app.draw(mut g, 1000)
+    assert app.whale.showing == .Hidden && app.post.len() == 0
+}
+
+test "a cell takes the dots under it" {
+    let w = Whale.new()
+    for i in 0..192 * 96 { w.dots.push(if i % 192 == 2 && i / 192 == 1 { 15 } else { 0 }) }
+    // The dot in the third column and the second row is the left one of the second cell.
+    let (mask, level) = w.cell(1, 0, 24)
+    assert mask == 1u8 << 2 && level == 15
+    assert w.cell(0, 0, 24).0 == 0 && w.cell(1, 1, 24).0 == 0
+}

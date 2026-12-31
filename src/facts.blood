@@ -1,0 +1,126 @@
+/// What Harness knows about the session: permission, plan mode, context, tokens and todos. The plugin
+/// sends all of it whenever any of it changes, so the footer and the panels only read it.
+namespace dshblood
+
+@derive(Copy, Eq, Show)
+pub enum Progress { Pending, Active, Done }
+
+pub struct Todo { text: str, state: Progress }
+
+/// Tokens the session has used so far.
+@derive(Copy)
+pub struct Usage { fresh: u64, read: u64, written: u64, output: u64 }
+
+pub fn Usage.input(u: Usage) -> u64 { u.fresh + u.read + u.written }
+
+pub struct Facts {
+    title: str
+    permission: str
+    plan: bool
+    /// Tokens the next request would take, and the last one took.
+    used: Option<u64>
+    measured: Option<u64>
+    /// The context window of the last request; 0 if there was none.
+    window: u64
+    /// Tokens of the system prompt, the tools and the messages.
+    parts: Option<(u64, u64, u64)>
+    usage: Option<Usage>
+    todos: Vec<Todo>
+}
+
+pub fn Facts.new() -> Facts {
+    Facts { title: "", permission: "", plan: false, used: .None, measured: .None, window: 0, parts: .None, usage: .None, todos: [] }
+}
+
+pub fn Facts.read(c: std.json.Cursor) -> Facts fails { std.json.Bad } {
+    let f = Facts.new()
+    f.title = c.str_or("title", "")?
+    f.permission = c.str_or("permission", "")?
+    f.plan = c.bool_or("plan", false)?
+    if c.get_field("context")? is .Some(at) {
+        f.window = sane(at.u64_or("window", 0)?)
+        if at.get_field("used")? is .Some(_) { f.used = .Some(sane(at.u64_or("used", 0)?)) }
+        if at.get_field("measured")? is .Some(_) { f.measured = .Some(at.u64_or("measured", 0)?) }
+        // A failed request leaves a zero that says nothing.
+        if f.used == .Some(0) && (f.measured ?? 0) == 0 { f.used = .None }
+        if at.get_field("system")? is .Some(_) { f.parts = .Some((at.u64_or("system", 0)?, at.u64_or("tools", 0)?, at.u64_or("messages", 0)?)) }
+    }
+    if c.get_field("usage")? is .Some(u) {
+        let all = Usage { fresh: u.u64_or("fresh", 0)?, read: u.u64_or("read", 0)?, written: u.u64_or("written", 0)?, output: u.u64_or("output", 0)? }
+        // Harness counts from zero before anything was asked.
+        if all.input() + all.output > 0 { f.usage = .Some(all) }
+    }
+    if c.get_field("todos")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(one) {
+            let state = one.str_or("status", "")?
+            f.todos.push(Todo {
+                text: one.str_or("text", "")?,
+                state: if state == "completed" { .Done } else if state == "in_progress" { .Active } else { .Pending },
+            })
+        }
+    }
+    f
+}
+
+/// Takes what Harness says now.
+pub fn App.learn(mut app: App, move facts: Facts, quiet: bool) {
+    if !quiet && app.facts.permission.len() > 0 && facts.permission != app.facts.permission {
+        app.say("Permissions: ${facts.permission}", ACCENT)
+    }
+    app.facts = move facts
+}
+
+/// Plan mode was turned on or off.
+pub fn App.plan_mode(mut app: App, on: bool) {
+    if on == app.facts.plan { return }
+    let said = if on { "Plan mode on" } else { "Plan mode off" }
+    // A command reports the change itself.
+    let asked = false
+    for one in app.sent { if one.how == .Command { asked = true } }
+    if !asked { app.log.note(said) }
+    app.say(said, ACCENT)
+    app.facts.plan = on
+}
+
+/// `1.2k`, `1.23M`.
+pub fn tokens(n: u64) -> str {
+    if n < 1_000_000 { return compact(n) }
+    let part = rounded(n, 10_000) % 100
+    "${rounded(n, 10_000) / 100}.${if part < 10 { "0" } else { "" }}${part}M"
+}
+
+/// `━━━───` for `used` of `window`.
+pub fn meter(used: u64, window: u64, width: u64) -> str {
+    let filled = std.num.min<u64>(if window == 0 { 0 } else { (used * width + window - 1) / window }, width)
+    "${repeat("━", filled)}${repeat("─", width - filled)}"
+}
+
+/// The meter is quiet until the context fills up.
+pub fn Facts.strain(f: Facts) -> terminal.Color {
+    let share = if f.window == 0 { 0 } else { (f.used ?? 0) * 100 / f.window }
+    if share >= 90 { BAD } else if share >= 70 { WARN } else { SUBDUED }
+}
+
+/// How full the context is, for a footer of `cols` columns: the widest form first.
+pub fn Facts.meters(f: Facts, cols: u64) -> Vec<str> {
+    let forms: Vec<str> = []
+    let used = f.used ?? 0
+    if f.used.is_none() || f.window == 0 || cols < 60 { return forms }
+    let share = used * 100 / f.window
+    if cols >= 100 {
+        let label = "${tokens(used)} of ${tokens(f.window)} ($share%)"
+        forms.push("${meter(used, f.window, 20)}  $label")
+        forms.push("${meter(used, f.window, 12)}  $label")
+    }
+    forms.push("ctx ~$share%")
+    forms
+}
+
+/// The share of the input that came from the cache. A miss never rounds up to 100%.
+pub fn Usage.rate(u: Usage) -> Option<str> {
+    if u.read + u.written == 0 { return .None }
+    if u.fresh + u.written == 0 { return .Some("100%") }
+    let tenths = std.num.min<u64>(rounded(u.read * 1000, u.input()), 999)
+    .Some("${tenths / 10}.${tenths % 10}%")
+}

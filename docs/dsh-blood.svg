@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 744 164" width="744" height="164" stroke-linejoin="round">
+  <title>dsh-blood</title>
+  <defs>
+    <linearGradient id="red" x2="0.16" y2="1">
+      <stop stop-color="#ff637a"/><stop offset=".45" stop-color="#f42a4c"/><stop offset="1" stop-color="#b30838"/>
+    </linearGradient>
+    <linearGradient id="ink" x2="0" y2="1">
+      <stop stop-color="#552037"/><stop offset="1" stop-color="#210e1d"/>
+    </linearGradient>
+    <path id="drop" d="M85 11C78 31 37 53 24 83C9 117 32 144 66 144C103 144 127 113 113 78C104 55 90 37 85 11Z"/>
+    <path id="d" fill-rule="evenodd" d="M45 0H72V97H46V90Q40 99 26 99Q0 99 0 70V53Q0 23 27 23Q39 23 45 30ZM28 55V68Q28 78 36 78Q45 78 45 67V54Q45 44 36 44Q28 44 28 55Z"/>
+    <path id="o" fill-rule="evenodd" d="M0 56Q0 23 36 23Q72 23 72 56V66Q72 99 36 99Q0 99 0 66ZM28 54V68Q28 79 36 79Q44 79 44 68V54Q44 43 36 43Q28 43 28 54Z"/>
+    <g id="dsh" transform="translate(153 29) skewX(-11)">
+      <use xlink:href="#d"/>
+      <path d="M141 25V45H110Q105 45 105 48Q105 50 110 51L124 55Q142 59 142 75Q142 97 113 97H78V77H110Q115 77 115 74Q115 72 110 71L96 67Q78 63 78 47Q78 25 107 25Z"/>
+      <path d="M149 0H176V31Q184 23 197 23Q220 23 220 49V97H193V55Q193 45 185 45Q176 45 176 56V97H149Z"/>
+    </g>
+    <g id="blood" transform="translate(153 29) skewX(-11)">
+      <path d="M229 51H272V71H229Z"/>
+      <use xlink:href="#d" transform="translate(353) scale(-1 1)"/>
+      <path d="M360 0H387V97H360Z"/>
+      <use xlink:href="#o" x="394"/><use xlink:href="#o" x="472"/>
+      <use xlink:href="#d" x="550"/>
+    </g>
+    <g id="mark"><use xlink:href="#drop"/><use xlink:href="#dsh"/><use xlink:href="#blood"/></g>
+  </defs>
+  <g transform="scale(.944 1) translate(2 0)">
+    <use xlink:href="#mark" stroke="#250e1c" stroke-width="21" fill="#250e1c" transform="translate(0 6)"/>
+    <use xlink:href="#mark" stroke="#250e1c" stroke-width="21" fill="#250e1c"/>
+    <use xlink:href="#mark" stroke="#fff3e9" stroke-width="16" fill="#fff3e9"/>
+    <use xlink:href="#dsh" fill="url(#ink)"/>
+    <use xlink:href="#blood" fill="#790d30" transform="translate(0 3)"/>
+    <use xlink:href="#blood" fill="url(#red)"/>
+    <use xlink:href="#drop" fill="url(#red)"/>
+    <path d="M23 104Q32 140 74 134Q101 130 116 97C114 126 92 144 66 144Q28 144 23 104" fill="#83072e"/>
+    <path d="M35 79Q41 58 76 35Q59 51 49 73Q43 84 35 79" fill="#ff9ea9"/>
+    <path d="M48 88L60 100L44 112M69 112H88" stroke="#fff5e9" stroke-width="9" stroke-linejoin="miter" stroke-linecap="square" fill="none"/>
+  </g>
+</svg>

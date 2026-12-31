@@ -1,0 +1,139 @@
+/// Shell mode: the draft, what waits, completion, and how output is shown.
+namespace dshblood
+
+priv fn drafted(draft: str) -> App {
+    let app = App.new("~")
+    app.draft.insert(draft)
+    app
+}
+
+priv fn hit(mut app: App, code: u32) -> str {
+    let acts: Vec<Act> = []
+    app.key(code, 0, SECOND_NS, mut acts)
+    let out = ""
+    for act in acts { match act { .Shell(command) => out.push("run $command"), .Send(text) => out.push("send $text"), .Files(query) => out.push("files $query"), .Stop => out.push("stop"), _ => () } }
+    out
+}
+
+priv fn shell_text(run: ShellRun, command: str, open: bool) -> str {
+    let b = Block.new()
+    lay_shell(mut b, command, run, 40, open, .None)
+    let out = ""
+    for row in 0..b.height() {
+        let from: u64 = if row == 0 { 0 } else { b.rows[row - 1].end.to_u64() }
+        for i in from..b.rows[row].end.to_u64() { out.push(b.text[b.segs[i].start..b.segs[i].end]) }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn ended(output: str, move end: Ending) -> ShellRun { ShellRun { output: output.clone(), end: move end, ..ShellRun.new(1) } }
+
+test "a draft that begins with ! runs instead of being sent" {
+    let app = drafted("! git status ")
+    assert app.shell_draft()
+    assert hit(mut app, terminal.KEY_ENTER) == "run git status"
+    assert app.draft.text == ""
+    app.draft.insert("!")
+    assert hit(mut app, terminal.KEY_ENTER) == "" && app.draft.text == "!"
+    let _ = hit(mut app, terminal.KEY_ESCAPE)
+    assert app.draft.text == ""
+}
+
+test "a folded paste never runs" {
+    let app = App.new("~")
+    let text = "!rm\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n"
+    assert app.draft.paste(text) && app.draft.folds.len() == 1
+    assert !app.shell_draft()
+    let mixed = drafted("!cat ")
+    assert mixed.draft.paste(text) && mixed.shell_draft()
+    assert hit(mut mixed, terminal.KEY_ENTER) == "" && mixed.draft.text.starts_with("!cat ")
+}
+
+test "a prompt waits for a command, and up brings back the last" {
+    let app = App.new("~")
+    let s = Session.new("s", "mock/big", Folders { cwd: "/w", home: "/h" })
+    app.phase = .Ready
+    s.shell(mut app, "sleep 1")
+    assert app.shell.running.is_some() && app.shell.waiting.len() == 0
+    assert s.out.len() == 1 && s.out[0].contains("working-directory/get")
+    let _ = s.submit(mut app, "what did it say?")
+    s.shell(mut app, "date")
+    assert app.waiting() == 2 && app.sent.len() == 0 && s.out.len() == 1
+    let _ = hit(mut app, terminal.KEY_UP)
+    assert app.draft.text == "!date" && app.waiting() == 1
+    // Harness's own commands do not wait.
+    app.commands = menu([Choice.command("/compact", "")])
+    let _ = s.submit(mut app, "/compact")
+    assert app.draft.text.starts_with("/compact") && app.sent.len() == 0
+    let id = app.shell.running ?? 0
+    app.shell_ended(ShellRun { end: .Exited(0), ..ShellRun.new(id) })
+    s.advance(mut app)
+    assert app.waiting() == 0 && app.turn == .Sent && s.out.len() == 2
+}
+
+test "stopping reaches a command that has not started" {
+    let app = App.new("~")
+    let s = Session.new("s", "mock/big", Folders { cwd: "/w", home: "/h" })
+    s.shell(mut app, "sleep 1")
+    s.stop(mut app)
+    assert app.shell.stopping && s.out.len() == 1
+    s.line(mut app, "{\"id\":12,\"result\":{\"cwd\":\"/w\"}}") ?? ()
+    assert app.shell.running.is_none() && s.out.len() == 1
+    let failed = false
+    if app.log.shells[0].end is .Failed(why) { failed = why == "Stopped before it started" }
+    assert failed
+}
+
+test "Ctrl+C stops a command, and leaves what is being written" {
+    let app = drafted("next")
+    app.shell.running = .Some(1)
+    let acts: Vec<Act> = []
+    app.key('c', terminal.MOD_CTRL, SECOND_NS, mut acts)
+    assert acts.len() == 1 && acts[0] is .Stop && app.draft.text == "next"
+}
+
+test "tab completes from history, or a path" {
+    let app = drafted("!git st")
+    app.history.add(Prompt.typed("!git status"))
+    let _ = hit(mut app, terminal.KEY_TAB)
+    assert app.draft.text == "!git status"
+    app.draft.replace("!cat my\\ f")
+    assert hit(mut app, terminal.KEY_TAB) == "files my f"
+    app.found_files([FileMatch { path: "my file (1).txt", folder: false }], "")
+    assert app.draft.text == "!cat my\\ file\\ \\(1\\).txt "
+    app.draft.replace("!ls s")
+    assert hit(mut app, terminal.KEY_TAB) == "files s"
+    app.found_files([FileMatch { path: "src", folder: true }, FileMatch { path: "sub", folder: true }], "")
+    assert app.list.kind == .Files && app.draft.text == "!ls s"
+    let _ = hit(mut app, terminal.KEY_ENTER)
+    assert app.draft.text == "!ls src/"
+    // A program's name is no path, and neither is what is quoted.
+    app.draft.replace("!mak")
+    assert hit(mut app, terminal.KEY_TAB) == ""
+    app.draft.replace("!cat 'my f")
+    assert hit(mut app, terminal.KEY_TAB) == ""
+}
+
+test "output is what a terminal would show in the end" {
+    assert settled("\x1b[31mred\x1b[0m\x1b]0;title\x07 10%\r 20%\r100%\r\nab\x08c\n") == "100%\nac\n"
+    assert settled("\x1b[31mred\x1b(B plain") == "red plain"
+    assert settled("\x1b]0;never ends\nnext\tx") == "\nnext    x"
+    assert !settled("a\x01b").contains("\x01")
+}
+
+test "a command shows its start and end, or where it went wrong" {
+    let out = ""
+    for i in 1..31 { out.push("line $i\n") }
+    let good = shell_text(ended(out, .Exited(0)), "make\nall", false)
+    assert good.starts_with(" ! make\n   all\n  ⎿ line 1\n    line 2\n    line 3\n    … 18 lines · click to expand\n    line 22\n")
+    assert good.ends_with("    line 30\n")
+    let bad = shell_text(ShellRun { seconds: 3, ..ended(out, .Exited(2)) }, "make", false)
+    assert bad.starts_with(" ! make\n  ⎿ … 18 earlier lines · click to expand\n    line 19\n") && bad.ends_with("    line 30\n    exit code 2 · took 3s\n")
+    let open = shell_text(ended(out, .Exited(0)), "make", true)
+    assert open.contains("line 15\n") && open.ends_with("▴ collapse\n")
+    assert shell_text(ended("", .Running), "x", false) == " ! x\n  ⎿ running…\n"
+    assert shell_text(ended("", .Exited(0)), "x", false) == " ! x\n  ⎿ no output\n"
+    assert shell_text(ended(out, .Running), "x", false).contains("… 24 earlier lines")
+    assert shell_text(ShellRun { cut: .Some("/tmp/all"), ..ended("end", .Stopped) }, "x", false) == " ! x\n  ⎿ end\n    stopped\n    only the end of the output was kept\n    · all of it:\n    /tmp/all\n"
+}

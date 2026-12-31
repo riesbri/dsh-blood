@@ -1,0 +1,362 @@
+/// The cases dshrs tests its composer with, and generated edits.
+namespace dshblood
+
+priv const WIDE: u64 = 1000
+priv const CTRL: u8 = terminal.MOD_CTRL
+priv const ALT: u8 = terminal.MOD_ALT
+
+/// Presses a key `times` times.
+priv fn press(mut c: Composer, mut k: KillRing, code: u32, mods: u8, times: u64) {
+    for _ in 0..times { let _ = c.key(mut k, code, mods, WIDE) }
+}
+
+priv fn with_text(text: str) -> Composer {
+    let c = Composer.new()
+    c.insert(text)
+    c
+}
+
+/// The drawn rows, with `|` between them.
+priv fn shown(c: Composer, width: u64) -> str {
+    let d = c.rows(width)
+    let out = ""
+    for (from, to) in d.rows {
+        if from != d.rows[0].0 || out.len() > 0 { out.push("|") }
+        out.push(d.text[from..to])
+    }
+    out
+}
+
+priv fn cursor_at(c: Composer, width: u64) -> (u64, u64) { let d = c.rows(width); (d.row, d.col) }
+
+test "the cursor moves and deletes by whole characters" {
+    let c = with_text("a日👩‍🚀")
+    let k = KillRing.new()
+    press(mut c, mut k, terminal.KEY_BACKSPACE, 0, 1)
+    assert c.text == "a日"
+    press(mut c, mut k, terminal.KEY_LEFT, 0, 1)
+    press(mut c, mut k, 'b', 0, 1)
+    assert c.text == "ab日"
+    press(mut c, mut k, 'a', CTRL, 1)
+    press(mut c, mut k, terminal.KEY_DELETE, 0, 1)
+    assert c.text == "b日"
+    press(mut c, mut k, terminal.KEY_END, 0, 1)
+    press(mut c, mut k, terminal.KEY_RIGHT, 0, 1)
+    assert c.cursor == c.text.len()
+}
+
+test "rows break between words, and only long words are split" {
+    let c = with_text("the quick brown fox")
+    assert shown(c, 10) == "the quick|brown fox" && cursor_at(c, 10) == (1, 9)
+    // On the break the cursor starts the next row; on its space it ends the row.
+    c.cursor = 10
+    assert cursor_at(c, 10) == (1, 0)
+    c.cursor = 9
+    assert cursor_at(c, 10) == (0, 9)
+    c.replace("go supercalifragilistic now")
+    assert shown(c, 8) == "go|supercal|ifragili|stic now|"
+    c.cursor = 0
+    assert shown(c, 8) == "go|supercal|ifragili|stic now"
+    c.replace("漢字 漢字漢字")
+    assert shown(c, 6) == "漢字|漢字漢|字" && cursor_at(c, 6) == (2, 2)
+    c.replace("abc def")
+    assert cursor_at(c, 7) == (1, 0)
+    for (text, width, want) in [
+        ("    let x = 1;", 40u64, "    let x = 1;"), ("a\n\n  b", 10, "a||  b"), ("abcd      efgh", 5, "abcd |    |efgh"),
+        ("abcde fgh", 6, "abcde|fgh"), ("ab   cdefg", 6, "ab  |cdefg"), ("cafe\u{301} au lait", 5, "cafe\u{301}|au|lait"),
+        ("🇪🇸🇪🇸x", 3, "🇪🇸|🇪🇸x|"),
+    ] {
+        c.replace(text)
+        assert shown(c, width) == want
+    }
+}
+
+test "Up and Down go by drawn row and keep the column" {
+    let c = with_text("the quick brown fox jumps")
+    assert cursor_at(c, 10) == (2, 5)
+    let k = KillRing.new()
+    assert c.key(mut k, terminal.KEY_UP, 0, 10) == .Done && cursor_at(c, 10) == (1, 5)
+    assert c.key(mut k, terminal.KEY_UP, 0, 10) == .Done && cursor_at(c, 10) == (0, 5)
+    assert c.key(mut k, terminal.KEY_UP, 0, 10) == .Above
+    c.replace("a long first line\nab\nanother long line")
+    c.cursor = 12
+    press(mut c, mut k, terminal.KEY_DOWN, 0, 1)
+    assert cursor_at(c, WIDE) == (1, 2)
+    press(mut c, mut k, terminal.KEY_DOWN, 0, 1)
+    assert cursor_at(c, WIDE) == (2, 12)
+    press(mut c, mut k, terminal.KEY_LEFT, 0, 1)
+    press(mut c, mut k, terminal.KEY_UP, 0, 2)
+    assert cursor_at(c, WIDE) == (0, 11)
+    // Aiming at the middle of a wide character lands before it.
+    c.replace("ab 漢字")
+    c.cursor = 1
+    assert c.key(mut k, terminal.KEY_DOWN, 0, 3) == .Done && cursor_at(c, 3) == (1, 0)
+    assert c.key(mut k, terminal.KEY_DOWN, 0, 3) == .Done && c.key(mut k, terminal.KEY_DOWN, 0, 3) == .Below
+}
+
+test "words stop at punctuation, except for Ctrl+W" {
+    let c = with_text("see src/utils/foo_bar.ts")
+    let k = KillRing.new()
+    for stop in [22u64, 18, 14, 8, 4, 0] {
+        press(mut c, mut k, terminal.KEY_LEFT, CTRL, 1)
+        assert c.cursor == stop
+    }
+    press(mut c, mut k, 'f', ALT, 2)
+    assert c.cursor == 7
+    press(mut c, mut k, 'd', ALT, 1)
+    assert c.text == "see src/foo_bar.ts"
+    press(mut c, mut k, 'e', CTRL, 1)
+    press(mut c, mut k, terminal.KEY_BACKSPACE, ALT, 1)
+    assert c.text == "see src/foo_bar."
+    press(mut c, mut k, 'w', CTRL, 1)
+    assert c.text == "see "
+    c.replace("漢字カタカナひらがなab")
+    c.cursor = 0
+    for stop in [3u64, 6, 18, 30, 32] {
+        press(mut c, mut k, 'f', ALT, 1)
+        assert c.cursor == stop
+    }
+}
+
+test "undo goes back by word and by edit, and redo repeats it" {
+    let c = Composer.new()
+    let k = KillRing.new()
+    let typed_keys: Vec<u32> = ['o', 'n', 'e', ' ', 't', 'w', 'o']
+    for key in typed_keys { press(mut c, mut k, key, 0, 1) }
+    assert c.paste("1\n2\n3\n4")
+    press(mut c, mut k, 'u', CTRL, 1)
+    assert c.text == ""
+    assert c.undo_edit() && c.pasted && c.text == "one two1\n2\n3\n4" && c.folds.len() == 1
+    assert c.undo_edit() && c.text == "one two"
+    assert c.undo_edit() && c.text == "one "
+    assert c.undo_edit() && c.text == "" && !c.undo_edit()
+    assert c.redo_edit() && c.redo_edit() && c.redo_edit() && c.redo_edit() && !c.redo_edit()
+    assert c.undo_edit() && c.folds.len() == 1
+    // Nothing changed, so the redo stays; an edit drops it.
+    press(mut c, mut k, 'a', CTRL, 1)
+    press(mut c, mut k, terminal.KEY_BACKSPACE, 0, 1)
+    assert c.redo_edit() && c.undo_edit()
+    press(mut c, mut k, '?', 0, 1)
+    assert !c.redo_edit()
+    for _ in 0..300 { c.insert("x ") }
+    assert c.undo.len() == 100
+}
+
+test "short pastes stay plain and exact, and others fold" {
+    for text in ["one line\n", "a\nb\nc\n", "a\r\nb\r\nc\r\n", "a\tb", "cafe\u{301}", "ok ❤\u{fe0f}", "👩\u{200d}💻", repeat("x", 800)] {
+        let c = Composer.new()
+        assert c.paste(text) && c.folds.len() == 0 && c.text == text && c.pasted
+    }
+    for text in ["a\nb\nc\nd", repeat("x", 801), "a\rb", "a\x1b[31m", "\u{202e}abc", "\u{301}x", "a\u{200b}b", "a\u{200d}b", "a\u{e0100}b", "a\u{3164}b"] {
+        let c = Composer.new()
+        assert c.paste(text) && c.folds.len() == 1 && c.text == text && !c.plain_line()
+    }
+    let c = Composer.new()
+    assert c.paste("a\r\nb\rc\nd\n") && c.paste("1\n2\n3\n4") && shown(c, WIDE) == "[Pasted text 1: 5 lines][Pasted text 2: 4 lines]"
+    // Again right after it: unfolded. One undo folds it again.
+    assert c.paste("1\n2\n3\n4") && c.folds.len() == 1 && shown(c, WIDE) == "[Pasted text 1: 5 lines]1|2|3|4"
+    assert c.undo_edit() && c.folds.len() == 2
+}
+
+test "a fold is one word, one step and one place" {
+    let c = with_text("ab ")
+    let k = KillRing.new()
+    assert c.paste("1\n2\n3\n4")
+    c.insert(" cd")
+    let end = c.text.len()
+    press(mut c, mut k, 'b', ALT, 2)
+    assert c.cursor == 3
+    press(mut c, mut k, terminal.KEY_RIGHT, 0, 1)
+    assert c.cursor == end - 3
+    // Up on one line belongs to history, however many the fold has.
+    assert c.key(mut k, terminal.KEY_UP, 0, WIDE) == .Above
+    press(mut c, mut k, 'a', CTRL, 1)
+    assert c.cursor == 0
+    press(mut c, mut k, 'e', CTRL, 1)
+    assert c.cursor == end
+    press(mut c, mut k, 'w', CTRL, 1)
+    press(mut c, mut k, terminal.KEY_BACKSPACE, 0, 2)
+    assert c.text == "ab " && c.folds.len() == 0
+}
+
+test "kills in a row come back as they were, and Alt+Y takes older ones" {
+    let c = with_text("one ")
+    let k = KillRing.new()
+    assert c.paste("1\n2\n3\n4")
+    c.insert(" two")
+    let text = c.text.clone()
+    press(mut c, mut k, 'w', CTRL, 9)
+    assert c.text == ""
+    press(mut c, mut k, 'y', CTRL, 1)
+    assert c.text == text && c.folds.len() == 1 && c.folds[0].id == 1 && c.pasted
+    press(mut c, mut k, 'y', CTRL, 1)
+    assert c.folds.len() == 2 && c.folds[1].id == 2
+    let ring = KillRing.new()
+    for word in ["one", "two", "three"] {
+        c.replace(word)
+        press(mut c, mut ring, 'w', CTRL, 1)
+    }
+    c.replace("> ")
+    press(mut c, mut ring, 'y', ALT, 1)
+    assert c.text == "> "
+    press(mut c, mut ring, 'y', CTRL, 1)
+    for want in ["> two", "> one", "> three", "> two"] {
+        press(mut c, mut ring, 'y', ALT, 1)
+        assert c.text == want
+    }
+}
+
+test "what stands beside a fold never joins it" {
+    let beside: Vec<u32> = ['x', '👍', 'y']
+    for first in ["\u{301}", "\u{1f3fd}", "\u{fe0f}", "\u{200d}", "\u{e33}"] {
+        let c = Composer.new()
+        let k = KillRing.new()
+        let inside = "${first}a\nb\nc\né"
+        assert c.paste(inside) && c.folds.len() == 1
+        press(mut c, mut k, 'a', CTRL, 1)
+        for key in beside { press(mut c, mut k, key, 0, 1) }
+        assert c.text == "x👍y$inside" && c.folds[0].from == c.cursor
+        press(mut c, mut k, terminal.KEY_BACKSPACE, 0, 2)
+        press(mut c, mut k, terminal.KEY_DELETE, 0, 1)
+        assert c.text == "x"
+        c.replace("")
+        assert c.paste("1\n2\n3\n4")
+        c.insert(first)
+        press(mut c, mut k, terminal.KEY_LEFT, 0, 1)
+        assert c.cursor == 7 && cursor_at(c, 80).1 == 24
+    }
+}
+
+/// Folds are in order and cut no character, and the cursor is where it can be.
+priv fn sound(c: Composer) -> bool {
+    let at: u64 = 0
+    for f in c.folds {
+        if f.from < at || f.to <= f.from || f.to > c.text.len() || !c.text.is_char_boundary(f.from) || !c.text.is_char_boundary(f.to) { return false }
+        if f.from < c.cursor && c.cursor < f.to { return false }
+        at = f.to
+    }
+    c.cursor <= c.text.len() && c.text.is_char_boundary(c.cursor)
+}
+
+@overflow(wrap)
+priv fn roll(mut seed: u64, n: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    (seed >> 33) % n
+}
+
+test "generated edits keep the folds, the cursor and every row sound" {
+    let pieces = ["a", "word ", "  ", "\n", "漢", "e\u{301}", "👩\u{200d}💻", "\u{301}", "supercalifragilistic", "\t", "\r\n", "1\n2\n3\n4", "\x1b[1m", "🇪🇸"]
+    let keys: Vec<(u32, u8)> = [
+        (terminal.KEY_LEFT, 0u8), (terminal.KEY_RIGHT, 0), (terminal.KEY_UP, 0), (terminal.KEY_DOWN, 0), (terminal.KEY_LEFT, CTRL), (terminal.KEY_RIGHT, CTRL),
+        (terminal.KEY_BACKSPACE, 0), (terminal.KEY_DELETE, 0), ('w', CTRL), ('u', CTRL), ('k', CTRL), ('y', CTRL), ('y', ALT), ('d', ALT), ('a', CTRL), ('e', CTRL),
+        ('x', 0), (' ', 0), (terminal.KEY_ENTER, ALT),
+    ]
+    for start in 0..60 {
+        let seed: u64 = start
+        let c = Composer.new()
+        let k = KillRing.new()
+        for _ in 0..60 {
+            let width = roll(mut seed, 30)
+            let what = roll(mut seed, 10)
+            if what < 3 { assert c.paste(pieces[roll(mut seed, pieces.len)]) }
+            else if what == 3 { let _ = c.undo_edit() }
+            else if what == 4 { let _ = c.redo_edit() }
+            else {
+                let (code, mods) = keys[roll(mut seed, keys.len())]
+                let _ = c.key(mut k, code, mods, width)
+            }
+            assert sound(c)
+            let d = c.rows(width)
+            assert d.row < d.rows.len() && d.col <= std.num.max<u64>(width, 1)
+            for (from, to) in d.rows { assert from <= to && d.text.is_char_boundary(from) && d.text.is_char_boundary(to) }
+        }
+        // Up always reaches the first row, and Down the last.
+        let steps: u64 = 0
+        while c.key(mut k, terminal.KEY_UP, 0, 7) == .Done { steps += 1; assert steps < 5000 }
+        while c.key(mut k, terminal.KEY_DOWN, 0, 7) == .Done { steps += 1; assert steps < 10000 }
+        while c.undo_edit() { assert sound(c) }
+    }
+}
+
+priv fn typing(mut app: App, code: u32, mods: u8) { let _ = on_key(mut app, code, mods, 1) }
+
+test "Up walks back through history and keeps the draft and the edits" {
+    let app = App.new("~")
+    for text in ["first", "1\n2\n3\n4", "a\nb"] {
+        app.draft.insert(text)
+        if text.len() == 7 { app.draft.replace(""); let _ = app.draft.paste(text) }
+        assert app.send_draft() == text
+    }
+    app.draft.insert("draft")
+    typing(mut app, terminal.KEY_UP, 0)
+    assert app.draft.text == "a\nb" && app.recalled()
+    typing(mut app, terminal.KEY_UP, 0)
+    typing(mut app, terminal.KEY_UP, 0)
+    // It comes back folded.
+    assert app.draft.text == "1\n2\n3\n4" && app.draft.folds.len() == 1
+    typing(mut app, '!', 0)
+    typing(mut app, terminal.KEY_UP, 0)
+    typing(mut app, terminal.KEY_UP, 0)
+    assert app.draft.text == "first"
+    typing(mut app, terminal.KEY_DOWN, 0)
+    assert app.draft.text == "1\n2\n3\n4!" && app.history.all[1].text == "1\n2\n3\n4"
+    for _ in 0..4 { typing(mut app, terminal.KEY_DOWN, 0) }
+    assert app.draft.text == "draft" && !app.recalled()
+    // Undo takes back a recall too.
+    typing(mut app, terminal.KEY_UP, 0)
+    typing(mut app, '_', CTRL)
+    assert app.draft.text == "draft"
+}
+
+test "Esc twice clears the draft into history, and quitting takes two keys" {
+    let app = App.new("~")
+    app.draft.insert("precious")
+    typing(mut app, terminal.KEY_ESCAPE, 0)
+    typing(mut app, 'x', 0)
+    typing(mut app, terminal.KEY_ESCAPE, 0)
+    assert app.draft.text == "preciousx"
+    typing(mut app, terminal.KEY_ESCAPE, 0)
+    assert app.draft.text == ""
+    typing(mut app, terminal.KEY_UP, 0)
+    assert app.draft.text == "preciousx"
+    typing(mut app, 's', CTRL)
+    assert app.draft.text == ""
+    typing(mut app, 's', CTRL)
+    assert app.draft.text == "preciousx"
+    typing(mut app, 'c', CTRL)
+    assert on_key(mut app, 'c', CTRL, 1).is_none()
+    typing(mut app, 'a', CTRL)
+    assert on_key(mut app, 'c', CTRL, 1).is_none() && on_key(mut app, 'c', CTRL, 2) is .Some(.Quit)
+}
+
+test "stored prompts come back as they looked, and damage never hides text" {
+    let c = with_text("see ")
+    assert c.paste("1\n\"2\"\n3\n4")
+    let line = Prompt.of(c).json("/w")
+    let .Some(p) = Prompt.read(line, "/w") ?? .None else { assert false; return }
+    let back = p.compose()
+    assert back.text == c.text && back.folds == c.folds && back.pasted
+    assert (Prompt.read(line, "/other") ?? .None).is_none()
+    for bad in ["[[2,1]]", "[[0,99]]", "[[0,2],[1,3]]", "[[1]]"] {
+        let .Some(q) = Prompt.read("{\"cwd\":\"/w\",\"text\":\"abc\",\"blocks\":$bad}", "/w") ?? .None else { assert false; return }
+        assert !q.known && q.compose().folds.len() == 0
+    }
+    // An escape outside a fold is folded, not drawn.
+    let .Some(q) = Prompt.read("{\"cwd\":\"/w\",\"text\":\"a\\u001b[2Jb\",\"blocks\":[]}", "/w") ?? .None else { assert false; return }
+    assert q.compose().folds.len() == 1
+}
+
+test "a command must be readable, and leaves the draft it was typed over" {
+    let app = App.new("~")
+    app.commands = menu([])
+    app.phase = .Ready
+    app.draft.insert("/help")
+    assert app.draft.paste("\n\n\n\n")
+    assert on_key(mut app, terminal.KEY_ENTER, 0, 1).is_none() && app.draft.folds.len() == 1
+    app.draft.replace("old")
+    let _ = app.send_draft()
+    app.draft.insert("mine")
+    typing(mut app, terminal.KEY_UP, 0)
+    app.draft.replace("/usage")
+    assert on_key(mut app, terminal.KEY_ENTER, 0, 1) is .Some(.Send(_)) && app.draft.text == "mine"
+}

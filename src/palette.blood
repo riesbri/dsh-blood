@@ -1,0 +1,115 @@
+/// The other themes. Everything is drawn in Blood's colours; another theme changes the finished frame,
+/// so the usual one costs nothing and nothing has to be laid out again.
+namespace dshblood
+
+/// The colours each theme has another for, in the order of a `Shades`.
+priv const ROLES: [terminal.Color; 14] = [TEXT, ACCENT, TOOL, GOOD, BAD, WARN, CHROME, MUTED, SUBDUED, LINK, BAND, ADDED, REMOVED, CODE]
+
+/// The first theme without colours that can be mixed.
+pub const CONTRAST: u64 = 4
+priv const BLOOD_ID: str = "blood"
+/// The index of the theme without colours, which only `NO_COLOR` chooses.
+pub const PLAIN: u64 = 5
+
+/// Its id, its name and what to say about it.
+priv const THEMES: [(str, str, str); 5] = [
+    ("blood", "Blood", "Blood's red on dark"),
+    ("tide", "Tide", "Cool blues, after dshrs"),
+    ("ember", "Ember", "Warm amber on dark"),
+    ("paper", "Paper", "For light terminals"),
+    ("contrast", "High contrast", "Bright sixteen-colour palette that avoids dim and grey"),
+]
+
+priv fn rgb(hex: u32) -> terminal.Color {
+    terminal.Color.Rgb { r: (hex >> 16).to_u8(), g: ((hex >> 8) & 0xff).to_u8(), b: (hex & 0xff).to_u8() }
+}
+
+priv const TIDE_HEX: [u32; 14] = [0xf0f5fa, 0x7ab8f5, 0xab9cf7, 0x6fdcae, 0xf5807e, 0xe8cb74, 0x5e6e82, 0x8e9eb2, 0xb4c4d6, 0x6aa8ff, 0x24334a, 0x0e3e42, 0x581c18, 0xa8d4ff]
+priv const EMBER_HEX: [u32; 14] = [0xece0d4, 0xf0a868, 0xc9a227, 0xa3c76d, 0xe5646b, 0xe8a33d, 0x6d5d52, 0x8a7767, 0xa99686, 0x6ea8fe, 0x2c241f, 0x28381e, 0x4e2222, 0xf7cfa0]
+priv const PAPER_HEX: [u32; 14] = [0x1c1c1c, 0x0b5cad, 0x6a3fa0, 0x1f7a3d, 0xb3261e, 0x8a5a00, 0x9a9a9a, 0x6e6e6e, 0x4a4a4a, 0x0952cc, 0xe8eef6, 0xdaf4e0, 0xfce2e0, 0x0f6674]
+/// Of the terminal's own sixteen; 255 stands for its default.
+priv const CONTRAST_ANSI: [u8; 14] = [15, 14, 12, 10, 9, 11, 7, 7, 7, 12, 255, 255, 255, 13]
+
+/// The colours of theme `at` in the order of `ROLES`.
+priv fn shades(at: u64) -> Vec<terminal.Color> {
+    let out: Vec<terminal.Color> = []
+    for i in 0..ROLES.len {
+        out.push(match at {
+            1 => rgb(TIDE_HEX[i]),
+            2 => rgb(EMBER_HEX[i]),
+            3 => rgb(PAPER_HEX[i]),
+            4 => if CONTRAST_ANSI[i] == 255 { terminal.Color.Default } else { terminal.Color.Ansi { idx: CONTRAST_ANSI[i] } },
+            _ => terminal.Color.Default,
+        })
+    }
+    out
+}
+
+/// What `color` is in the theme. One of the moving light or of the title is a blend there too.
+priv fn shade(color: terminal.Color, to: Vec<terminal.Color>) -> terminal.Color {
+    for i in 0..ROLES.len { if ROLES[i] == color { return to[i] } }
+    // The whale's, from the band to quiet text.
+    for level in 1..8 { if whale_ink(level, BAND, SUBDUED) == color { return whale_ink(level, to[10], to[8]) } }
+    for i in 1..SWEEP { if blend(ACCENT, TEXT, i, SWEEP) == color { return blend(to[1], to[0], i, SWEEP) } }
+    let last = TITLE.len() - 1
+    for i in 1..last { if blend(ACCENT, TOOL, i, last) == color { return blend(to[1], to[2], i, last) } }
+    color
+}
+
+/// Turns a finished frame into theme `at`.
+pub fn recolor(mut g: terminal.Grid, at: u64) {
+    if at == 0 { return }
+    let to = shades(at)
+    let none = terminal.Color.Default
+    // Neighbours mostly share their colours.
+    let before: u64 = 0
+    let after: u64 = 0
+    let flips = false
+    let known = false
+    for i in 0..g.next_b.len() {
+        let b = g.next_b.get(i)
+        if !known || b != before {
+            let (fore, back) = (terminal.unpack_fg(b), terminal.unpack_bg(b))
+            let ground = if back == none { none } else { shade(back, to) }
+            // Without a tint, a changed line shows by the colour of its text.
+            let ink = if ground == none && fore == TEXT && back == ADDED { GOOD } else if ground == none && fore == TEXT && back == REMOVED { BAD } else { fore }
+            // Without a band, what is selected is shown the other way round.
+            flips = back == BAND && ground == none
+            before = b
+            after = terminal.pack_cell_b(if ink == none { none } else { shade(ink, to) }, ground)
+            known = true
+        }
+        if after != b { g.next_b.set(i, after) }
+        if !flips { continue }
+        let a = g.next_a.get(i)
+        let attr = terminal.Attr { bits: terminal.unpack_attr(a).bits | terminal.ATTR_REVERSE.bits }
+        g.next_a.set(i, terminal.pack_cell_a_flags(terminal.unpack_glyph(a), attr, terminal.unpack_width(a), terminal.unpack_flags(a)))
+    }
+}
+
+/// `/theme`: the themes, each shown while it is highlighted.
+pub fn App.set_theme(mut app: App, id: str) {
+    let items: Vec<Choice> = []
+    for i in 0..THEMES.len {
+        let (name, title, what) = THEMES[i]
+        if name == id || (id == "dark" && name == BLOOD_ID) || (id == "light" && name == "paper") {
+            app.theme = i
+            app.prefer("theme", name)
+            app.say(if app.colourless { "Theme: $title · NO_COLOR hides its colours" } else { "Theme: $title" }, ACCENT)
+            return
+        }
+        items.push(Choice { value: "/theme $name", label: title.clone(), mark: if i == app.theme { "✓ current" } else { "" }, detail: what.clone() })
+    }
+    if id.len() > 0 { app.say("Usage: /theme [blood|tide|ember|paper|contrast|dark|light]", WARN); return }
+    app.list.open(.Themes, move items, "")
+    if app.theme < THEMES.len { app.list.at = app.theme }
+}
+
+/// The theme on screen: the highlighted one while the list of them is open, however that closes.
+pub fn App.shown_theme(app: App) -> u64 {
+    if app.colourless { return PLAIN }
+    if app.list.kind == .Themes && app.list.chosen() is .Some(value) {
+        for i in 0..THEMES.len { if value == "/theme ${THEMES[i].0}" { return i } }
+    }
+    app.theme
+}

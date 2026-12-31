@@ -1,0 +1,515 @@
+/// Find in the transcript (Ctrl+F). Each item keeps only how many matches it has, and the one shown is
+/// looked up when it is needed, so a long session with a common word costs little.
+namespace dshblood
+
+/// `Text` is a prompt or a reply as it is drawn; the others are parts of a call.
+@derive(Copy, Eq, Show)
+pub enum Field { Text, Name, Target, Result }
+
+/// A match: bytes `from..to` of a part.
+@derive(Copy, Eq)
+pub struct Found { item: u64, call: u64, field: Field, from: u64, to: u64 }
+
+priv fn Found.after(a: Found, b: Found) -> bool {
+    if a.item != b.item { return a.item > b.item }
+    if a.call != b.call { return a.call > b.call }
+    let (x, y) = (order(a.field), order(b.field))
+    if x != y { x > y } else { a.from >= b.from }
+}
+
+priv fn order(p: Field) -> u64 { match p { .Text | .Name => 0, .Target => 1, .Result => 2 } }
+
+/// The matches an item had when it was last changed.
+@derive(Copy)
+priv struct Tally { version: u64, count: u64 }
+
+pub struct Find {
+    query: Composer
+    /// What the counts are of, in lower case.
+    needle: str
+    tallies: Vec<Tally>
+    total: u64
+    /// Which match is shown.
+    current: Option<u64>
+    wrapped: bool
+    /// The next frame goes to the match.
+    jump: bool
+    /// Where the match was drawn, and how wide.
+    row: u64
+    width: u64
+    /// The width of the layout that was counted.
+    counted: u64
+    /// Where to go back to.
+    tail: bool
+    origin: Held
+}
+
+/// Where `needle`, which is in lower case, begins next in `text`, and where it ends.
+priv fn next_match(text: str, needle: str, from: u64) -> Option<(u64, u64)> {
+    let n = needle.len()
+    if n == 0 { return .None }
+    let at = from
+    if needle.is_ascii() {
+        let first = needle.byte(0)
+        while at + n <= text.len() {
+            if std.text.ascii_lower(text.byte(at)) == first {
+                let k: u64 = 1
+                while k < n && std.text.ascii_lower(text.byte(at + k)) == needle.byte(k) { k += 1 }
+                if k == n { return .Some((at, at + n)) }
+            }
+            at += 1
+        }
+        return .None
+    }
+    let first = needle.byte(0)
+    while at < text.len() {
+        // Most text is ASCII, and an ASCII byte can only match an ASCII first byte.
+        if text.byte(at) < 128 && (first >= 128 || std.text.ascii_lower(text.byte(at)) != first) {
+            at += 1
+            continue
+        }
+        let to = at
+        let k: u64 = 0
+        while k < n && to < text.len() {
+            let len = std.text.decode_char(text, to).len
+            let low = std.text.lower(text[to..to + len].clone())
+            if !needle[k..n].starts_with(low) { break }
+            k += low.len()
+            to += len
+        }
+        if k == n { return .Some((at, to)) }
+        at += std.text.decode_char(text, at).len
+    }
+    .None
+}
+
+/// What a walk through one item's matches wants.
+@derive(Copy)
+priv enum Aim { All, Nth(u64), After(Found) }
+
+/// What the walk found, and how many matches came before it.
+@derive(Copy)
+priv struct Seen { count: u64, found: Option<Found>, same: bool }
+
+priv fn Seen.admit(mut s: Seen, m: Found, aim: Aim) -> bool {
+    match aim {
+        .Nth(n) => if s.count == n { s.found = .Some(m); return true },
+        .After(old) => if m.after(old) { s.found = .Some(m); s.same = m == old; return true },
+        .All => (),
+    }
+    s.count += 1
+    false
+}
+
+priv fn Seen.scan(mut s: Seen, text: str, needle: str, at: Found, aim: Aim) -> bool {
+    let from: u64 = 0
+    while next_match(text, needle, from) is .Some((a, b)) {
+        if s.admit(Found { from: a, to: b, ..at }, aim) { return true }
+        from = b
+    }
+    false
+}
+
+/// Walks the matches in item `i` in the order focus and find show them, without keeping them all.
+priv fn walk_matches(t: Transcript, i: u64, needle: str, aim: Aim) -> Seen {
+    let s = Seen { count: 0, found: .None, same: false }
+    if i >= t.items.len() { return s }
+    let kind = t.items[i].kind
+    let at = Found { item: i, call: 0, field: .Text, from: 0, to: 0 }
+    if kind == .User || kind == .Steer || kind == .Told || kind == .Settled || (kind == .Reply && t.open != .Some(i)) {
+        // One that is folded into a run has no rows now.
+        if t.items[i].rows.height() > 0 {
+            if s.scan(t.items[i].rows.flat(), needle, at, aim) { return s }
+        } else if kind != .Reply {
+            if s.scan(t.items[i].text, needle, at, aim) { return s }
+        } else {
+            let rows = Block.new()
+            lay_reply(mut rows, t.items[i].text, std.num.max<u64>(t.width, 1))
+            if s.scan(rows.flat(), needle, at, aim) { return s }
+        }
+        return s
+    }
+    if kind == .Shell {
+        if s.scan(t.items[i].text, needle, Found { field: .Target, ..at }, aim) { return s }
+        // What a running command shows changes too often to point into.
+        for run in t.shells {
+            if run.item == i && !(run.end is .Running) {
+                if s.scan(run.output.trim_end(), needle, Found { field: .Result, ..at }, aim) { return s }
+            }
+        }
+        return s
+    }
+    if kind != .Run { return s }
+    for c in 0..t.items[i].calls.len() {
+        let call = t.items[i].calls[c]
+        if call.kind == .Thought { continue }
+        let before = s.count
+        if s.scan(call.name, needle, Found { call: c, field: .Name, ..at }, aim) { return s }
+        // `Read File` finds `read_file` too.
+        if s.count == before && call.label != call.name {
+            if s.scan(call.label, needle, Found { call: c, field: .Name, ..at }, aim) { return s }
+        }
+        if s.scan(call.asked(), needle, Found { call: c, field: .Target, ..at }, aim) { return s }
+        if call.output is .Some(output) {
+            if s.scan(output.trim_end(), needle, Found { call: c, field: .Result, ..at }, aim) { return s }
+        }
+    }
+    s
+}
+
+/// Match number `nth` of all.
+priv fn Find.resolve(f: Find, t: Transcript, nth: u64) -> Option<Found> {
+    let left = nth
+    for i in 0..f.tallies.len() {
+        let n = f.tallies[i].count
+        if left < n {
+            return walk_matches(t, i, f.needle, .Nth(left)).found
+        }
+        left -= n
+    }
+    .None
+}
+
+/// The number of `old`, or else of the first match after it, and whether it is still there.
+priv fn Find.locate(f: Find, t: Transcript, old: Found) -> (u64, bool) {
+    let before: u64 = 0
+    for i in 0..f.tallies.len() {
+        let n = f.tallies[i].count
+        if i < old.item || n == 0 { before += n; continue }
+        if i > old.item { return (before, false) }
+        let seen = walk_matches(t, i, f.needle, .After(old))
+        if seen.found.is_some() { return (before + seen.count, seen.same) }
+        before += n
+    }
+    (0, false)
+}
+
+/// Brings the counts and the match shown up to date with the query and the transcript. The counts are
+/// of the rows of the last layout.
+pub fn App.sync_find(mut app: App) {
+    let .Some(open) = std.mem.take(mut app.find) else { return }
+    let f = move open
+    let needle = f.query.text.lower()
+    let fresh = needle != f.needle
+    if fresh { f.needle = move needle; f.tallies = []; f.wrapped = false }
+    let n = if f.needle.len() == 0 { 0 } else { app.log.items.len() }
+    let changed = fresh || f.tallies.len() > n
+    f.tallies.truncate(n)
+    // Another width breaks the text of a table elsewhere, but the matches are the same ones.
+    let reflow = f.counted != app.log.width
+    f.counted = app.log.width
+    let before = f.total
+    if reflow { changed = true }
+    for i in 0..n {
+        let version = app.log.items[i].version
+        let kept = !reflow || app.log.items[i].kind != .Reply
+        if i < f.tallies.len() && kept && (f.tallies[i].version == version || app.log.items[i].stale) { continue }
+        // An item without its new rows is counted again when it has them.
+        let rough = app.log.items[i].stale || app.log.open == .Some(i)
+        let tally = Tally { version: if rough { std.u64.MAX } else { version }, count: walk_matches(app.log, i, f.needle, .All).count }
+        if !rough || i >= f.tallies.len() || f.tallies[i].count != tally.count { changed = true }
+        if i < f.tallies.len() { f.tallies[i] = tally } else { f.tallies.push(tally) }
+    }
+    if changed {
+        f.total = 0
+        for t in f.tallies { f.total += t.count }
+        let old = app.log.found
+        if f.total == 0 {
+            f.current = .None
+            f.wrapped = false
+            f.jump = false
+            app.log.reveal(.None)
+            // The page stays, but no longer for a match.
+            app.view.owned = false
+        } else if reflow && !fresh && f.total == before && f.current is .Some(at) {
+            app.log.reveal(f.resolve(app.log, at))
+        } else if !fresh && old is .Some(was) {
+            let (at, same) = f.locate(app.log, was)
+            f.current = .Some(at)
+            if !same { f.wrapped = false; f.jump = true; app.log.reveal(f.resolve(app.log, at)) }
+        } else {
+            // What arrives does not move the page of someone who had no match.
+            f.jump = fresh
+            f.current = .Some(0)
+            app.log.reveal(f.resolve(app.log, 0))
+        }
+    }
+    app.find = .Some(move f)
+}
+
+/// Opens the bar over the composer, whose draft stays as it is.
+pub fn App.open_find(mut app: App, query: str) {
+    if app.find.is_none() {
+        app.deselect()
+        app.list.close()
+        app.find = .Some(Find {
+            query: Composer.new(), needle: "", tallies: [], total: 0, current: .None, wrapped: false, jump: false,
+            row: 0, width: 0, counted: app.log.width, tail: app.view.follows(), origin: app.log.held(app.view.top()),
+        })
+    }
+    if query.len() > 0 && std.mem.take(mut app.find) is .Some(open) {
+        let f = move open
+        f.query = Composer.new()
+        f.query.insert(one_line(query))
+        app.find = .Some(move f)
+    }
+    app.sync_find()
+}
+
+/// Closes the bar and goes back to where the page was.
+pub fn App.close_find(mut app: App) {
+    let .Some(f) = std.mem.take(mut app.find) else { return }
+    app.log.reveal(.None)
+    app.view.follow()
+    if !f.tail { app.hold = .Some(f.origin) }
+}
+
+/// Text for the bar: a control character becomes a space.
+priv fn one_line(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if is_control(c) { out.push(" ") } else { std.text.push_char(mut out, c) } }
+    out
+}
+
+pub fn App.find_paste(mut app: App, text: str) {
+    let .Some(open) = std.mem.take(mut app.find) else { return }
+    let f = move open
+    f.query.insert(one_line(text))
+    app.find = .Some(move f)
+    app.sync_find()
+}
+
+/// Goes to the next match, or the one before, and around the ends.
+priv fn App.step_find(mut app: App, down: bool) {
+    let .Some(open) = std.mem.take(mut app.find) else { return }
+    let f = move open
+    if f.total > 0 {
+        let last = f.total - 1
+        let at = f.current ?? (if down { last } else { 0 })
+        f.wrapped = f.current.is_some() && at == (if down { last } else { 0 })
+        at = if down { if at == last { 0 } else { at + 1 } } else if at == 0 { last } else { at - 1 }
+        f.current = .Some(at)
+        f.jump = true
+        app.log.reveal(f.resolve(app.log, at))
+    }
+    app.find = .Some(move f)
+}
+
+/// A key while the bar is open.
+pub fn App.find_key(mut app: App, code: u32, mods: u8, now: u64) {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let alt = (mods & terminal.MOD_ALT) != 0
+    if code == terminal.KEY_ESCAPE || (ctrl && code == 'c') { app.close_find() }
+    else if code == terminal.KEY_PAGE_UP { app.view.page_by(false, now) }
+    else if code == terminal.KEY_PAGE_DOWN { app.view.page_by(true, now) }
+    else if ctrl && code == terminal.KEY_HOME { app.view.to_top(now) }
+    else if ctrl && code == terminal.KEY_END { app.view.to_end(now) }
+    else if code == terminal.KEY_ENTER { if !ctrl && !alt { app.step_find((mods & terminal.MOD_SHIFT) == 0) } }
+    else if ctrl && (code == 'n' || code == 'p') { app.step_find(code == 'n') }
+    else {
+        // The rest edits the query, of which there is one line.
+        if ctrl && code == 'j' { return }
+        let .Some(open) = std.mem.take(mut app.find) else { return }
+        let f = move open
+        let left = f.query.key(mut app.kills, code, mods, std.u32.MAX.to_u64())
+        if left == .Undo { let _ = f.query.undo_edit() } else if left == .Redo { let _ = f.query.redo_edit() }
+        app.find = .Some(move f)
+        app.sync_find()
+    }
+}
+
+/// Keeps the match on screen, unless the user has moved away from it. Call it after a layout.
+pub fn App.place_find(mut app: App, page: u64) {
+    let .Some(open) = std.mem.take(mut app.find) else { return }
+    let f = move open
+    // A match that is not drawn now, as a diff took its rows, may come back.
+    if (f.jump || app.view.owned) && app.log.found_row() is .Some(row) {
+        let top = app.view.row ?? app.view.top()
+        let gone = row < top || row >= top + page
+        if f.jump || gone || row != f.row || app.log.width != f.width { app.view.own(row) }
+        f.row = row
+        f.width = app.log.width
+        f.jump = false
+    }
+    app.find = .Some(move f)
+}
+
+/// The part of the query that fits in `width` columns with the cursor, and the cursor's column.
+priv fn Composer.around(c: Composer, width: u64) -> (str, u64) {
+    let from = c.cursor
+    let col: u64 = 0
+    while from > 0 {
+        let before = std.text.prev_grapheme(c.text, from)
+        let w = std.text.grapheme_width(c.text[before..from])
+        if col + w + 1 > width { break }
+        col += w
+        from = before
+    }
+    let n = c.text.len()
+    (c.text[from..byte_at(c.text, from, n, width, true)].clone(), col)
+}
+
+/// The bar: the query, which match of how many, and the keys as far as there is room. `active` shows
+/// the cursor.
+pub fn Find.draw(f: Find, mut g: terminal.Grid, mut spots: Spots, y: u64, active: bool) {
+    let cols = g.cols
+    let typed = f.query.text.len() > 0
+    let status = if !typed { "0/0" } else if f.current is .Some(at) { "${at + 1}/${f.total}${if f.wrapped { " · wrapped" } else { "" }}" } else { "no hits" }
+    let line = Ink.of(" ⌕ ", bold(fg(ACCENT)))
+    line.push("recent transcript", fg(SUBDUED))
+    line.push(": ", fg(MUTED))
+    let lead = line.width()
+    let room = less(cols, lead + std.text.str_width(status) + 2)
+    let hint = ""
+    for keys in [" · enter next · shift+enter prev · esc close", " · esc close"] {
+        let w = std.text.str_width(keys)
+        if (keys.contains("next") && !typed) || room < w + (if typed { 8 } else { 14 }) { continue }
+        hint = keys.clone()
+        room -= w
+        break
+    }
+    let (shown, col) = f.query.around(room)
+    if typed { line.push(shown, fg(TEXT)) } else { line.push(truncate("type to search", room), fg(MUTED)) }
+    let used = line.width()
+    let tail = Ink.of(status, fg(if typed && f.total == 0 { WARN } else { ACCENT }))
+    tail.push(hint, fg(MUTED))
+    let w = tail.width()
+    let at = if used + w < cols { cols - w } else { used }
+    draw_ink(mut g, 0, y, cols, line)
+    draw_ink(mut g, at, y, less(cols, at), tail)
+    spots.hints(at, y, cols, tail.text)
+    if active { terminal.set_cursor(mut g, std.num.min<u64>(lead + col, cols - 1), y, true) }
+}
+
+/// Marks the match and opens what holds it. Meanwhile only that call shows its result.
+pub fn Transcript.reveal(mut t: Transcript, found: Option<Found>) {
+    let old = t.found
+    if old == found { return }
+    t.found = found
+    if old.is_some() != found.is_some() {
+        for i in 0..t.items.len() { for c in 0..t.items[i].calls.len() { if t.items[i].calls[c].open { t.renew(i) } } }
+    }
+    for one in [old, found] {
+        let .Some(f) = one else { continue }
+        if f.item >= t.items.len() { continue }
+        let (first, last) = t.run_at(f.item) ?? (f.item, f.item)
+        for i in first..last + 1 { t.renew(i) }
+    }
+}
+
+/// The match as item `i` has to know it: in none of its calls, if it is elsewhere.
+pub fn Transcript.found_in(t: Transcript, i: u64) -> Option<Found> {
+    let .Some(f) = t.found else { return .None }
+    .Some(if f.item == i { f } else { Found { call: std.u64.MAX, ..f } })
+}
+
+/// Has an item laid out again although it says the same.
+priv fn Transcript.renew(mut t: Transcript, i: u64) {
+    t.items[i].stale = true
+    if i < t.stale_from { t.stale_from = i }
+}
+
+/// The row the match is on, if it is drawn.
+pub fn Transcript.found_row(t: Transcript) -> Option<u64> {
+    let .Some(f) = t.found else { return .None }
+    if f.item >= t.tops.len() { return .None }
+    let .Some(row) = t.items[f.item].rows.lit(0) else { return .None }
+    .Some(t.tops[f.item].top + row)
+}
+
+pub fn lit(style: terminal.Style) -> terminal.Style { with(style, terminal.ATTR_REVERSE) }
+
+/// Appends `text`, tabs as spaces, with bytes `from..to` lit.
+pub fn Ink.push_lit(mut k: Ink, text: str, style: terminal.Style, from: u64, to: u64) {
+    k.push("${text[0..from]}".replace("\t", "    "), style)
+    k.push("${text[from..to]}".replace("\t", "    "), lit(style))
+    k.push("${text[to..text.len()]}".replace("\t", "    "), style)
+}
+
+/// The segments that hold a row's text, without its lead and its fill.
+pub fn Block.content(b: Block, row: u64) -> (u64, u64) {
+    let r = b.rows[row]
+    let at: u64 = if row == 0 { 0 } else { b.rows[row - 1].end.to_u64() }
+    let end = r.end.to_u64()
+    if r.quiet() { return (at, at) }
+    if r.padded() { end -= 1 }
+    let lead: u64 = 0
+    while at < end && lead < r.lead.to_u64() { lead += std.text.str_width(b.text[b.segs[at].start..b.segs[at].end]); at += 1 }
+    (at, end)
+}
+
+/// The text of all rows, with a line break only where a line ends. In a table row that wrapped each
+/// cell is a line, so that nothing is found across two of them.
+pub fn Block.flat(b: Block) -> str {
+    let out = ""
+    for row in 0..b.height() {
+        if b.tall_at(row) is .Some(t) {
+            if row == t.top { out.push(b.tall_text(t, "\n")); out.push("\n") }
+            continue
+        }
+        let (at, end) = b.content(row)
+        if at < end { out.push(b.text[b.segs[at].start..b.segs[end - 1].end]) }
+        if b.dropped(row) is .Some((from, to)) { out.push(b.text[from..to]) } else { out.push("\n") }
+    }
+    out
+}
+
+/// Where the text at byte `start` is in what a wrapped table row says; nowhere if it only fills or separates.
+priv fn Block.place_in(b: Block, t: Tall, row: u64, start: u64) -> Option<u64> {
+    for c in 0..t.cells {
+        let p = b.pieces[t.first + c * t.high + row - t.top]
+        if start >= p.from && start < p.to { return .Some(p.at + start - p.from) }
+    }
+    .None
+}
+
+/// Lights bytes `from..to` of the flat text.
+pub fn Block.light(mut b: Block, from: u64, to: u64) {
+    let segs: Vec<Seg> = []
+    let ends: Vec<u32> = []
+    let at: u64 = 0
+    let next: u64 = 0
+    for row in 0..b.height() {
+        let (first, last) = b.content(row)
+        let end = b.rows[row].end.to_u64()
+        // Before the row's end moves.
+        let gap = if b.dropped(row) is .Some((x, y)) { y - x } else { 1 }
+        let tall = b.tall_at(row)
+        for i in next..end {
+            let s = b.segs[i]
+            if i < first || i >= last { segs.push(s); continue }
+            let n = s.end - s.start
+            let place = at
+            if tall is .Some(t) {
+                let .Some(into) = b.place_in(t, row, s.start) else { segs.push(s); continue }
+                place += into
+            }
+            let one = std.num.min<u64>(less(from, place), n)
+            let two = std.num.max<u64>(std.num.min<u64>(less(to, place), n), one)
+            // A table that was laid out for another width may have other text here.
+            while !b.text.is_char_boundary(s.start + one) { one -= 1 }
+            while !b.text.is_char_boundary(s.start + two) { two -= 1 }
+            if tall is .None { at += n }
+            if one > 0 { segs.push(Seg { end: s.start + one, ..s }) }
+            if two > one { segs.push(Seg { start: s.start + one, end: s.start + two, style: lit(s.style) }) }
+            if two < n { segs.push(Seg { start: s.start + two, ..s }) }
+        }
+        if tall is .Some(t) {
+            // Its rows show their cells side by side, so only its last row moves on.
+            if row + 1 == t.top + t.high { at += t.len + 1 }
+        } else { at += gap }
+        next = end
+        ends.push(segs.len().to_u32())
+    }
+    b.segs = move segs
+    for row in 0..b.height() { b.rows[row].end = ends[row] }
+}
+
+/// The first row from `from` on with something lit.
+pub fn Block.lit(b: Block, from: u64) -> Option<u64> {
+    for row in from..b.height() {
+        let at: u64 = if row == 0 { 0 } else { b.rows[row - 1].end.to_u64() }
+        for i in at..b.rows[row].end.to_u64() { if terminal.attr_has(b.segs[i].style.attr, terminal.ATTR_REVERSE) { return .Some(row) } }
+    }
+    .None
+}

@@ -1,0 +1,740 @@
+/// Consecutive tool calls form a run: one summary line, plus the calls worth seeing.
+namespace dshblood
+
+/// What a call does, in the order a summary names it.
+@derive(Copy, Eq, Show)
+pub enum Kind { Edit, Search, Read, List, Mcp, Agent, Other, Shell, Thought }
+
+priv struct Phrase { kind: Kind, present: str, past: str, one: str, many: str }
+
+priv const PHRASES: [Phrase; 8] = [
+    Phrase { kind: .Edit, present: "editing", past: "edited", one: "file", many: "files" },
+    Phrase { kind: .Search, present: "searching for", past: "searched for", one: "pattern", many: "patterns" },
+    Phrase { kind: .Read, present: "reading", past: "read", one: "file", many: "files" },
+    Phrase { kind: .List, present: "listing", past: "listed", one: "directory", many: "directories" },
+    Phrase { kind: .Mcp, present: "calling", past: "called", one: "MCP tool", many: "MCP tools" },
+    Phrase { kind: .Agent, present: "running", past: "ran", one: "agent", many: "agents" },
+    Phrase { kind: .Other, present: "calling", past: "called", one: "tool", many: "tools" },
+    Phrase { kind: .Shell, present: "running", past: "ran", one: "shell command", many: "shell commands" },
+]
+
+priv const OTHER_WORDS: [str; 3] = ["todo", "todos", "schedule"]
+priv const AGENT_WORDS: [str; 4] = ["agent", "task", "subagent", "delegate"]
+priv const EDIT_WORDS: [str; 12] = ["edit", "write", "replace", "patch", "create", "apply", "delete", "remove", "move", "rename", "multiedit", "str"]
+priv const SEARCH_WORDS: [str; 5] = ["grep", "glob", "search", "find", "rg"]
+priv const LIST_WORDS: [str; 5] = ["ls", "list", "tree", "dir", "du"]
+priv const READ_WORDS: [str; 4] = ["read", "view", "cat", "open"]
+priv const SHELL_WORDS: [str; 9] = ["bash", "shell", "sh", "exec", "run", "command", "terminal", "zsh", "cmd"]
+pub const TARGET_KEYS: [str; 11] = ["command", "file_path", "path", "filePath", "notebook_path", "pattern", "url", "query", "prompt", "plan", "description"]
+priv const PATH_KEYS: [str; 4] = ["file_path", "path", "filePath", "notebook_path"]
+
+/// Rows a collapsed diff shows in all.
+priv const DIFF_ROWS: u64 = 20
+
+pub struct Call {
+    id: str
+    name: str
+    label: str
+    kind: Kind
+    /// The first line of what it works on, and the file it reads or edits.
+    target: str
+    path: str
+    /// All of what it works on, if that is more.
+    aims: str
+    /// What the model says a command is for.
+    about: str
+    /// All it was asked, a row for each line, as far as an open call shows it.
+    details: Vec<str>
+    /// The MCP server it calls.
+    server: str
+    /// Lines it adds and removes, going by its arguments.
+    adds: u64
+    removes: u64
+    output: Option<str>
+    failed: bool
+    diff: Option<Applied>
+    /// How long it ran, or a thought took.
+    watch: Stopwatch
+    /// The user opened it.
+    open: bool
+}
+
+priv fn words(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let lowered = std.text.ascii_lower_str(name)
+    for c in lowered.chars() {
+        if c < 128 && std.text.is_alphanumeric(c) { std.text.push_char(mut word, c); continue }
+        if word.len() > 0 { out.push(word.clone()) }
+        word = ""
+    }
+    if word.len() > 0 { out.push(move word) }
+    out
+}
+
+priv fn share(parts: [str], list: [str]) -> bool {
+    for w in parts { if one_of(w, list) { return true } }
+    false
+}
+
+pub fn kind_of(name: str) -> Kind {
+    if name.starts_with("mcp__") { return .Mcp }
+    let parts = words(name)
+    if share(parts, OTHER_WORDS) { .Other }
+    else if share(parts, AGENT_WORDS) { .Agent }
+    else if share(parts, EDIT_WORDS) { .Edit }
+    else if share(parts, SEARCH_WORDS) { .Search }
+    else if share(parts, LIST_WORDS) { .List }
+    else if share(parts, READ_WORDS) { .Read }
+    else if share(parts, SHELL_WORDS) { .Shell }
+    else { .Other }
+}
+
+priv fn icon(kind: Kind) -> str {
+    match kind { .Edit => "◆", .Search | .List => "⌕", .Read => "◇", .Agent => "◈", _ => "❯" }
+}
+
+/// `read_file` → `Read File`.
+pub fn label_of(name: str) -> str {
+    let out = ""
+    for part in name.replace("-", "_").split("_") {
+        if part.len() == 0 { continue }
+        if out.len() > 0 { out.push(" ") }
+        let first = std.text.next_grapheme(part, 0)
+        out.push(std.text.ascii_upper_str(part[0..first].clone()))
+        out.push(part[first..part.len()])
+    }
+    out
+}
+
+pub fn text_at(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    found.as_str()
+}
+
+priv fn first_text(v: std.json.Value, keys: [str]) -> str {
+    for key in keys { if text_at(v, key) is .Some(text) { return text.clone() } }
+    ""
+}
+
+priv fn first_line(text: str) -> str { text[0..std.bytes.find_byte(text, 0, text.len(), 10)].clone() }
+
+/// `mcp__my_server__post` → `my_server`.
+priv fn server_of(name: str) -> str {
+    if !name.starts_with("mcp__") { return "" }
+    let parts = name.split("__")
+    parts[1].clone()
+}
+
+pub fn Call.new(id: str, name: str, arguments: str) -> Call {
+    let args = std.json.Value.parse(arguments) ?? std.json.Value.from_u64(0)
+    let target = first_line(first_text(args, TARGET_KEYS))
+    // Without a telling field, the arguments themselves say what the call is about.
+    if target.len() == 0 && args.is_object() && args.len() > 0 { target = args.encode() }
+    let aims: Vec<str> = []
+    for key in TARGET_KEYS { if text_at(args, key) is .Some(text) { aims.push(text.clone()) } }
+    let all = std.text.join(aims, "\n")
+    if all == target { all = "" }
+    let kind = kind_of(name)
+    let edits = kind == .Edit
+    Call {
+        id: id.clone(), name: name.clone(), label: label_of(name), kind,
+        target, path: first_text(args, PATH_KEYS), aims: all, about: about_of(args), details: details_of(args, arguments),
+        server: server_of(name),
+        adds: if edits { lines_in(args, ["new_string", "content", "new_str"]) } else { 0 },
+        removes: if edits { lines_in(args, ["old_string", "old_str"]) } else { 0 },
+        output: .None, failed: false, diff: .None, watch: Stopwatch.new(), open: false,
+    }
+}
+
+/// An open call shows at most this many rows of its arguments, and of its result.
+priv const ARGUMENT_ROWS: u64 = 24
+pub const RESULT_ROWS: u64 = 400
+/// Rows around a match that lies beyond those.
+priv const EXCERPT_ROWS: u64 = 24
+/// More of one argument line than any row budget shows.
+priv const DETAIL_BYTES: u64 = 16_384
+
+/// `key: value` rows for the arguments, one more than are shown.
+priv fn details_of(args: std.json.Value, raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !args.is_object() {
+        for line in raw.split("\n") { if out.len() <= ARGUMENT_ROWS && raw.trim().len() > 0 { out.push(short(line)) } }
+        return out
+    }
+    let .Object { keys, .. } = args else { return out }
+    let names: Vec<str> = []
+    for i in 0..args.len() { names.push(keys[i].clone()) }
+    names.sort()
+    for key in names {
+        let text = text_at(args, key) ?? (if args.get_view(key) is .Some(v) { v.encode() } else { "" })
+        let first = true
+        let at: u64 = 0
+        while out.len() <= ARGUMENT_ROWS {
+            let end = std.bytes.find_byte(text, at, text.len(), 10)
+            let line = short(text[at..end])
+            out.push(if first { "$key: $line" } else { "  $line" })
+            first = false
+            if end >= text.len() { break }
+            at = end + 1
+        }
+    }
+    out
+}
+
+priv fn short(line: str) -> str { line[0..line.floor_char_boundary(std.num.min<u64>(line.len(), DETAIL_BYTES))].clone() }
+
+/// How many lines these texts have in all.
+priv fn lines_in(args: std.json.Value, keys: [str]) -> u64 {
+    let n: u64 = 0
+    for key in keys { if text_at(args, key) is .Some(text) && text.len() > 0 { n += split_result(text).len() } }
+    n
+}
+
+/// Lines as a terminal shows them: a last line break does not begin another.
+pub fn split_result(text: str) -> Vec<str> {
+    let lines = text.split("\n")
+    if lines.len() > 1 && lines[lines.len() - 1].len() == 0 { lines.truncate(lines.len() - 1) }
+    lines
+}
+
+/// All of what it works on.
+pub fn Call.asked(c: Call) -> str { if c.aims.len() > 0 { c.aims.clone() } else { c.target.clone() } }
+
+/// A thought between two calls. Its text is the `target`.
+pub fn Call.thought(text: str, took: u64) -> Call {
+    Call {
+        id: "", name: "", label: "", kind: .Thought, target: text.clone(), path: "", aims: "", about: "", details: [], server: "", adds: 0, removes: 0,
+        output: .None, failed: false, diff: .None, watch: Stopwatch { spent: took, since: 0 }, open: false,
+    }
+}
+
+/// What the calls of a run did. Add them, then lay it out.
+pub struct Summary {
+    counts: Vec<u64>, running: Vec<bool>, failed: u64, missing: bool, last_failed: bool, added: u64, removed: u64,
+    edited: Vec<str>, read: Vec<str>, servers: Vec<str>,
+}
+
+pub fn Summary.new() -> Summary {
+    Summary {
+        counts: Vec.filled<u64>(8, 0), running: Vec.filled<bool>(8, false), failed: 0, missing: false,
+        last_failed: false, added: 0, removed: 0, edited: [], read: [], servers: [],
+    }
+}
+
+/// With `diffs`, an edit counts what was applied; else what its arguments say.
+pub fn Summary.add(mut s: Summary, calls: [Call], diffs: bool) {
+    for call in calls {
+        if call.kind == .Thought { continue }
+        let slot: u64 = 0
+        while PHRASES[slot].kind != call.kind { slot += 1 }
+        if call.output.is_none() { s.missing = true; s.running[slot] = true } else { s.last_failed = call.failed }
+        if call.failed {
+            s.failed += 1
+            // A failed edit changed nothing; it shows only as "1 failed".
+            if call.kind == .Edit { continue }
+        }
+        let paths: Vec<str> = if call.path.len() > 0 { [call.path.clone()] } else { [] }
+        if diffs && call.diff is .Some(diff) {
+            s.added += diff.added
+            s.removed += diff.removed
+            if paths.len() == 0 { paths = diff.paths.clone() }
+        } else { s.added += call.adds; s.removed += call.removes }
+        if call.server.len() > 0 && !s.servers.contains(call.server) { s.servers.push(call.server.clone()) }
+        if paths.len() == 0 || !(call.kind == .Edit || call.kind == .Read) { s.counts[slot] += 1; continue }
+        // Edits and reads count distinct files.
+        for path in paths {
+            let seen = if call.kind == .Edit { s.edited.contains(path) } else { s.read.contains(path) }
+            if seen { continue }
+            if call.kind == .Edit { s.edited.push(path.clone()) } else { s.read.push(path.clone()) }
+            s.counts[slot] += 1
+        }
+    }
+}
+
+/// `slack`, `slack and github`, `slack, github and jira`.
+priv fn name_list(names: [str]) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(if i + 1 == names.len() { " and " } else { ", " }) }
+        out.push(names[i])
+    }
+    out
+}
+
+/// `Edited 1 file +2 −0, ran 1 shell command`.
+pub fn Summary.phrase(s: Summary) -> str {
+    let out = ""
+    let live = false
+    for i in 0..8 {
+        let count = s.counts[i]
+        if s.running[i] { live = true }
+        if count == 0 { continue }
+        if out.len() > 0 { out.push(", ") }
+        let p = PHRASES[i]
+        let verb = if s.running[i] { p.present } else { p.past }
+        let noun = if count == 1 { p.one } else { p.many }
+        if p.kind == .Mcp && s.servers.len() > 0 {
+            out.push("$verb ${name_list(s.servers)}")
+            if count > 1 { out.push(" $count times") }
+            continue
+        }
+        out.push("$verb $count $noun")
+        if p.kind == .Edit && s.added + s.removed > 0 { out.push(" +${s.added} −${s.removed}") }
+    }
+    if out.len() == 0 { return out }
+    let text = "${std.text.ascii_upper_str(out[0..1].clone())}${out[1..out.len()]}"
+    if live { text.push("…") }
+    text
+}
+
+priv fn Summary.icon(s: Summary) -> str {
+    let found: Option<Kind> = .None
+    for i in 0..8 {
+        if s.counts[i] == 0 { continue }
+        if found.is_some() { return "●" }
+        found = .Some(PHRASES[i].kind)
+    }
+    if found is .Some(kind) { icon(kind) } else { "●" }
+}
+
+/// What a click on a row opens: call `hit - 1` of the run, or one of these.
+pub const HIT_RUN: u16 = 65535
+pub const HIT_THOUGHT: u16 = 65534
+/// The live row: its `✻` opens the thought being written, the rest of it the run.
+pub const HIT_LIVE: u16 = 65533
+
+priv fn hit_of(i: u64) -> u16 { if i < 65000 { (i + 1).to_u16() } else { 0 } }
+
+/// The row that sums up a run.
+pub fn lay_summary(mut out: Block, s: Summary, lay: Lay) {
+    let width = lay.width
+    let dot = if lay.live { if lay.bright { TEXT } else { MUTED } } else if s.missing { SUBDUED } else if s.last_failed { BAD } else { GOOD }
+    let failed = if s.failed > 0 { " · ${s.failed} failed" } else { "" }
+    let reserved = 2 + std.text.str_width(failed)
+    out.put("${s.icon()} ", fg(dot))
+    out.put(truncate(s.phrase(), if width > reserved { width - reserved } else { 1 }), fg(SUBDUED))
+    out.put(failed, fg(BAD))
+    out.end_quiet(HIT_RUN)
+}
+
+/// Lays out the calls of a run that is open, or else those worth seeing: opened, failed and edits.
+/// While it is live, a last row says what is happening. `streaming` is the thought being written, and
+/// `preparing` the call. While find shows a match, `found`, only the call that has it is open.
+pub fn lay_calls(mut out: Block, calls: [Call], open: bool, lay: Lay, preparing: str, streaming: Option<u64>, found: Option<Found>, mut wrap: ThoughtWrap) {
+    let look = lay.look
+    let now = if lay.live && calls.len() > 0 && preparing.len() == 0 { Option.Some(live_at(calls, look, streaming.is_some())) } else { Option<u64>.None }
+    let steps = if !open && look.steps && look.display == .Normal { Steps.of(calls, look, now) } else { Steps.none() }
+    // The row above is one of the list.
+    let under = false
+    // A thought with rows of its own at the end already says what is happening.
+    let told = false
+    for i in 0..calls.len() {
+        let call = calls[i]
+        told = false
+        if call.kind == .Thought {
+            if !(open || call.open || look.thinking == .Full) { continue }
+            told = look.thinking != .Hidden
+            out.hit = hit_of(i)
+            lay_thought(mut out, mut wrap, call.target, call.watch.spent, lay.opened(call.open), 2, streaming == .Some(i))
+            out.hit = 0
+            under = false
+        } else if steps.has(i, call, look) {
+            steps.lay(mut out, i, call, under, lay.width)
+            under = true
+        } else if open || (call.open && found.is_none()) || (call.failed && call.output.is_some()) || (look.display != .Focus && call.shows_diff(look)) {
+            under = false
+            lay_call(mut out, call, hit_of(i), lay, if found is .Some(f) && f.call == i { found } else { .None }, if found is .Some(f) { f.call == i && f.field == .Result } else { call.open })
+        }
+    }
+    // Nor is a described command that has ended said again below rows of its own. While it runs, only the live
+    // row says for how long.
+    if !open && now is .Some(i) && calls[i].described(look) && calls[i].output.is_some() && calls[i].stands_out(look) { return }
+    if lay.live && calls.len() > 0 && !(told && preparing.len() == 0) { lay_live(mut out, calls[now ?? 0], lay, preparing, streaming.is_some() && streaming == now, if under { UNDER_LEAD } else { LIVE_LEAD }, mut wrap) }
+}
+
+/// Whether the call has rows of its own in a closed run.
+pub fn Call.stands_out(c: Call, look: Look) -> bool { c.open || (c.failed && c.output.is_some()) || (look.display != .Focus && c.shows_diff(look)) }
+
+priv fn Call.shows_diff(c: Call, look: Look) -> bool { look.diffs && !c.failed && c.output.is_some() && c.diff.is_some() }
+
+pub const LIVE_LEAD: str = "  ⎿ "
+/// The same below a row that has the mark.
+pub const UNDER_LEAD: str = "    "
+
+/// The call or thought that the live row is about, unless a call is being written.
+priv fn live_at(calls: [Call], look: Look, streaming: bool) -> u64 {
+    let at = calls.len() - 1
+    let running: Option<u64> = .None
+    for i in 0..calls.len() {
+        if calls[i].kind != .Thought && calls[i].output.is_none() { running = .Some(i) }
+        else if calls[i].kind != .Thought || look.thinking != .Hidden { at = i }
+    }
+    if !streaming && running is .Some(i) { i } else { at }
+}
+
+/// What the run is doing now: a call being written, or else `call`, which is a thought, a running call or what ended last.
+priv fn lay_live(mut out: Block, call: Call, lay: Lay, preparing: str, streaming: bool, lead: str, mut wrap: ThoughtWrap) {
+    let room = less(lay.width, 4)
+    let italic = with(fg(MUTED), terminal.ATTR_ITALIC)
+    if preparing.len() > 0 {
+        out.put(lead, fg(MUTED))
+        out.put(truncate(preparing, room), fg(MUTED))
+        out.end_quiet(HIT_LIVE)
+        return
+    }
+    out.put(lead, fg(MUTED))
+    if call.kind == .Thought {
+        let (time, row) = if streaming { streaming_row_cached(call.target, lay.elapsed, room, mut wrap) } else { finished_row(call.target, call.watch.spent, room) }
+        out.put(truncate("✻ $time$row", room), italic)
+        out.end_quiet(HIT_LIVE)
+        return
+    }
+    let mark: u64 = if call.output.is_some() { 2 } else { 0 }
+    if mark > 0 { if call.failed { out.put("✗ ", fg(BAD)) } else { out.put("✓ ", fg(GOOD)) } }
+    let spent = call.watch.elapsed(lay.now) / SECOND_NS
+    let time = if spent > 0 { " · ${duration(spent)}" } else { "" }
+    // A long command gives way to its time.
+    let left = std.num.max<u64>(less(room, mark + std.text.str_width(time)), 1)
+    let what = if call.described(lay.look) { if mark > 0 { call.about.clone() } else { "${call.about}…" } } else if call.target.len() > 0 { call.target.clone() } else { call.label.clone() }
+    out.put("${truncate(what, left)}$time", fg(MUTED))
+    out.end_quiet(HIT_LIVE)
+}
+
+/// Where the rows below a call or a command go: under `indent` columns and `  ⎿ `.
+@derive(Copy)
+pub struct Side { indent: u64, width: u64 }
+
+/// Columns before a call's result: the run's indent and `  ⎿ `.
+priv const GUTTER: u64 = 6
+
+pub fn Side.gutter(s: Side) -> u64 { s.indent + 4 }
+pub fn Side.room(s: Side) -> u64 { std.num.max<u64>(less(s.width, s.gutter()), 1) }
+pub fn Side.lead(s: Side, mark: str) -> Ink { Ink.of("${spaces(s.indent)}  $mark ", fg(MUTED)) }
+/// Rows of each result while everything is open.
+priv const PREVIEW_ROWS: u64 = 8
+
+/// A call's own icon, which says more than its run's.
+priv fn tool_icon(name: str) -> str {
+    let n = std.text.ascii_lower_str(name)
+    if n.starts_with("schedule_") { return "❯" }
+    for (icon, words) in TOOL_ICONS { for w in words.split(" ") { if n.contains(w) { return icon.clone() } } }
+    "❯"
+}
+
+priv const TOOL_ICONS: [(str, str); 9] = [
+    ("✕", "delete remove rm"),
+    ("◆", "edit write replace patch create apply"),
+    ("⌕", "grep glob search find list"),
+    ("↓", "fetch web http download browse"),
+    ("→", "move rename"),
+    ("◇", "read view cat open"),
+    ("◈", "agent task subagent"),
+    ("▤", "plan"),
+    ("❯", ""),
+]
+
+/// The width of a character, with a tab as wide as it is drawn.
+priv fn wide_at(text: str, at: u64, end: u64) -> u64 { if text.byte(at) == 9 { 4 } else { std.text.grapheme_width(text[at..end]) } }
+
+/// How many bytes of `text` fit in `cols` columns.
+priv fn head_end(text: str, cols: u64) -> u64 {
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        used += wide_at(text, at, next)
+        if used > cols { break }
+        at = next
+    }
+    at
+}
+
+/// `text` up to about `cols` columns, so that no more of a very long line is laid out than is shown.
+pub fn head_of(text: str, cols: u64) -> (str, bool) {
+    if text.len() <= cols { return (text.replace("\t", "    "), false) }
+    let end = head_end(text, cols)
+    let head = "${text[0..end]}".replace("\t", "    ")
+    (move head, end < text.len())
+}
+
+/// One line of text in at most `cols` columns, with bytes `from..to` lit and in the middle.
+priv fn window_of(text: str, cols: u64, style: terminal.Style, from: u64, to: u64) -> Ink {
+    let out = Ink.new()
+    if head_end(text, cols) == text.len() { out.push_lit(text, style, from, to); return out }
+    let found = "${text[from..to]}".replace("\t", "    ")
+    let w = std.text.str_width(found)
+    if w + 1 >= cols {
+        out.push(truncate(found, cols), lit(style))
+        return out
+    }
+    let room = less(cols, w + 3) / 2
+    let start = from
+    let used: u64 = 0
+    while start > 0 {
+        let before = std.text.prev_grapheme(text, start)
+        let one = wide_at(text, before, start)
+        if used + one > room { break }
+        used += one
+        start = before
+    }
+    if start > 0 { out.push("…", style); used += 1 }
+    let end = to + head_end(text[to..text.len()], less(cols, used + w + 1))
+    out.push_lit(text[start..end], style, from - start, to - start)
+    if end < text.len() { out.push("…", style) }
+    out
+}
+
+/// The line that holds `at`: its number, and where it begins and ends.
+priv fn line_at(text: str, at: u64) -> (u64, u64, u64) {
+    let n: u64 = 0
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(text, from, text.len(), 10)
+        if at <= end || end >= text.len() { return (n, from, end) }
+        from = end + 1
+        n += 1
+    }
+}
+
+/// A match in line `line`, at bytes `from..to` of it.
+@derive(Copy)
+priv struct InLine { line: u64, from: u64, to: u64 }
+
+/// The rows around a match that lies beyond those an open call shows. Returns how many.
+priv fn Side.excerpt(side: Side, mut out: Block, lines: [str], style: terminal.Style, m: InLine, budget: u64) -> u64 {
+    if budget == 0 { return 0 }
+    let before = out.height()
+    let room = side.room()
+    let first = less(m.line, 3)
+    let last = std.num.min<u64>(m.line + 4, lines.len())
+    let above = budget >= 3 && first > 0
+    let below = budget >= 3 && last < lines.len()
+    let left = budget - (if above { 1 } else { 0 }) - (if below { 1 } else { 0 })
+    if above { side.remark(mut out, "┆", "… $first earlier lines", fg(MUTED), 0) }
+    let mark = "⎿"
+    for i in first..last {
+        // The match keeps a row whatever comes before it.
+        let most = if i == m.line { std.num.min<u64>(left, 1) } else { std.num.min<u64>(less(left, if i < m.line { 1 } else { 0 }), 2) }
+        if most == 0 { continue }
+        let ink = if i == m.line { window_of(lines[i], room, style, m.from, m.to) } else {
+            let (text, _) = head_of(lines[i], room * most)
+            Ink.of(text, style)
+        }
+        left -= wrap_limited(mut out, ink, side.width, side.lead(mark), side.lead(" "), most, .None).rows
+        mark = " "
+    }
+    if below { side.remark(mut out, "┆", "… ${lines.len() - last} more lines", fg(MUTED), 0) }
+    out.height() - before
+}
+
+/// A row about a call, under its gutter.
+pub fn Side.remark(s: Side, mut out: Block, mark: str, text: str, style: terminal.Style, hit: u16) {
+    out.put_ink(s.lead(mark))
+    out.put(truncate(text, s.room()), style)
+    out.end_quiet(hit)
+}
+
+/// Wraps lines into at most `budget` rows, a match lit if it is in them. Returns whether they were cut.
+pub fn Side.lines(side: Side, mut out: Block, lines: [str], style: terminal.Style, first: str, rest: str, budget: u64, found: Option<InLine>) -> bool {
+    let left = budget
+    let (lead, under) = (side.lead(first), side.lead(rest))
+    let room = side.room()
+    for i in 0..lines.len() {
+        if left == 0 { return true }
+        let (text, cut) = head_of(lines[i], room * left)
+        let ink = Ink.new()
+        let whole = head_end(lines[i], room * left)
+        if found is .Some(m) && m.line == i && whole >= m.to { ink.push_lit(lines[i][0..whole], style, m.from, m.to) }
+        else { ink.push(text, style) }
+        let done = wrap_limited(mut out, ink, side.width, if i == 0 { lead } else { under }, under, left, .None)
+        left -= done.rows
+        if done.more || cut { return true }
+    }
+    false
+}
+
+/// `found` is a match in this call.
+priv fn lay_call(mut out: Block, call: Call, hit: u16, lay: Lay, found: Option<Found>, open: bool) {
+    let width = lay.width
+    let done = call.output.is_some()
+    out.put("  ${tool_icon(call.name)} ", fg(if !done { if lay.live && lay.bright { TEXT } else { MUTED } } else if call.failed { BAD } else { GOOD }))
+    if found is .Some(f) && f.field == .Name {
+        let label = Ink.new()
+        // The label is the name with other capitals and spaces.
+        let same = call.label.len() == call.name.len()
+        label.push_lit(call.label, bold(fg(TEXT)), if same { f.from } else { 0 }, if same { f.to } else { call.label.len() })
+        out.put_ink(label)
+    } else { out.put(call.label, bold(fg(TEXT))) }
+    let named = 4 + std.text.str_width(call.label)
+    let spent = call.watch.spent / SECOND_NS
+    let time = if done && spent > 0 { " · ${duration(spent)}" } else { "" }
+    if width < named + std.text.str_width(time) + 18 { time = "" }
+    let used = named + 1 + std.text.str_width(time)
+    let what = if call.described(lay.look) { call.about.clone() } else { call.target.clone() }
+    if what.len() > 0 && width > used {
+        out.put(" ", plain())
+        if found is .Some(f) && f.field == .Target {
+            let asked = call.asked()
+            let (_, from, to) = line_at(asked, f.from)
+            out.put_ink(window_of(asked[from..to], width - used, fg(SUBDUED), f.from - from, f.to - from))
+        } else { out.put(truncate(what, width - used), fg(SUBDUED)) }
+    }
+    out.put(time, fg(MUTED))
+    out.hit = hit
+    out.end_row_at(4)
+    out.hit = 0
+    let side = Side { indent: 2, width }
+    let budget = RESULT_ROWS
+    if open && side.lines(mut out, call.details, fg(MUTED), "┆", "┆", ARGUMENT_ROWS, .None) {
+        side.remark(mut out, "┆", "… arguments truncated at $ARGUMENT_ROWS rows", fg(MUTED), 0)
+    }
+    if call.shows_diff(lay.look) && call.diff is .Some(diff) {
+        // A match in the result needs rows too.
+        let kept: u64 = if found is .Some(f) && f.field == .Result { EXCERPT_ROWS } else { 0 }
+        budget -= lay_diff(mut out, diff, side, hit, open, if open { RESULT_ROWS - kept } else { DIFF_ROWS })
+        if !open { return }
+    }
+    let .Some(output) = call.output else {
+        side.remark(mut out, "⎿", if lay.live { "running…" } else { "no result recorded" }, with(fg(MUTED), terminal.ATTR_ITALIC), 0)
+        return
+    }
+    let lines = split_result(output.trim_end())
+    let first: u64 = 0
+    while first < lines.len() && lines[first].trim().len() == 0 { first += 1 }
+    if first == lines.len() { side.remark(mut out, "⎿", "no output", fg(MUTED), 0); return }
+    let style = fg(if call.failed { BAD } else { SUBDUED })
+    if open {
+        if found is .Some(f) { side.found(mut out, output, lines, style, f, budget, hit); return }
+        let before = out.height()
+        let cut = side.lines(mut out, lines, style, "⎿", " ", budget, .None)
+        let drawn = out.height() - before
+        let said = if !cut { "▴ collapse · ${count_lines(lines.len())}" }
+            else if drawn > 0 { "▴ collapse · truncated at $drawn rows of ${count_lines(lines.len())}" }
+            else { "▴ collapse · ${count_lines(lines.len())} of output not shown: the diff used this call's $RESULT_ROWS rows · /diffs off shows it" }
+        side.remark(mut out, " ", said, fg(MUTED), hit)
+        return
+    }
+    out.hit = hit
+    if lay.look.display == .Detailed {
+        for i in 0..std.num.min<u64>(lines.len(), PREVIEW_ROWS) { lay_output(mut out, if i == 0 { "⎿" } else { " " }, lines[i], style, side.room(), "") }
+        if lines.len() > PREVIEW_ROWS { side.remark(mut out, " ", "… +${count_lines(lines.len() - PREVIEW_ROWS)} · click to expand", fg(MUTED), hit) }
+    } else if !call.failed && call.kind == .Read {
+        side.remark(mut out, "⎿", "Read ${count_lines(lines.len())}", fg(MUTED), hit)
+    } else { lay_output(mut out, "⎿", lines[first], style, side.room(), if lines.len() > 1 { " · ${count_lines(lines.len())}" } else { "" }) }
+    out.hit = 0
+}
+
+/// One line of a result, cut to a row.
+priv fn lay_output(mut out: Block, mark: str, line: str, style: terminal.Style, room: u64, more: str) {
+    let (head, _) = head_of(line, room + 1)
+    let text = truncate(head, room)
+    out.put("    $mark ", fg(MUTED))
+    out.put(text, style)
+    out.put(truncate(more, less(room, std.text.str_width(text))), fg(MUTED))
+    out.end_row_at(GUTTER)
+}
+
+/// An open result with the match `f` lit: in place, or if that is further down than the rows reach, an
+/// excerpt around it.
+pub fn Side.found(side: Side, mut out: Block, output: str, lines: [str], style: terminal.Style, f: Found, budget: u64, hit: u16) {
+    let (line, from, _) = line_at(output, f.from)
+    let m = InLine { line, from: f.from - from, to: f.to - from }
+    let before = out.height()
+    let start = out.mark()
+    let cut = side.lines(mut out, lines, style, "⎿", " ", budget, .Some(m))
+    let drawn = out.height() - before
+    let part = if cut { "truncated at $drawn rows of " } else { "" }
+    if out.lit(before).is_none() {
+        out.rewind(start)
+        drawn = side.excerpt(mut out, lines, style, m, std.num.min<u64>(budget, EXCERPT_ROWS))
+        part = if drawn > 0 { "matched excerpt · $drawn ${if drawn == 1 { "row" } else { "rows" }} of " } else { "" }
+    }
+    side.remark(mut out, " ", "▴ collapse · $part${count_lines(lines.len())}", fg(MUTED), hit)
+}
+
+/// Takes at most `most` rows, and returns how many.
+priv fn lay_diff(mut out: Block, diff: Applied, side: Side, hit: u16, open: bool, most: u64) -> u64 {
+    let (width, room) = (side.width, side.room())
+    let before = out.height()
+    side.remark(mut out, "⎿", diff.summary(), fg(SUBDUED), hit)
+    // If the lines do not all fit, one row less leaves room to say so.
+    let body = Block.new()
+    body.hit = hit
+    let start = body.mark()
+    let folds = !open
+    // In an open call a count opens nothing more, so a click there must not close it.
+    let seen: u16 = if open { 0 } else { hit }
+    let (shown, cut) = lay_hunks(mut body, diff, width, room, folds, seen, less(most, 1))
+    if cut {
+        // An open diff too long to show whole leaves out unchanged lines first, never a change that fits.
+        folds = true
+        body.rewind(start)
+        let (fewer, still) = lay_hunks(mut body, diff, width, room, folds, seen, less(most, 2))
+        shown = fewer
+        cut = still || !open
+    }
+    let left_out = open && folds && !cut
+    out.append(body)
+    if left_out { side.remark(mut out, " ", "… over $most rows: unchanged lines are only counted", fg(MUTED), 0) }
+    if cut {
+        let rest = count_lines(diff.len() - shown)
+        side.remark(mut out, " ", if open { "… diff truncated at $most rows · +$rest" } else { "… +$rest · click to expand" }, fg(MUTED), if open { 0 } else { hit })
+    }
+    out.height() - before
+}
+
+/// Lays out hunks in at most `budget` rows: the lines shown in full or counted as unchanged, and whether
+/// any were not. With `folded`, only the lines near a change are shown, and a click on a count opens `more`.
+priv fn lay_hunks(mut out: Block, diff: Applied, width: u64, room: u64, folded: bool, more: u16, budget: u64) -> (u64, bool) {
+    let shown: u64 = 0
+    let left = budget
+    let lead = spaces(GUTTER)
+    for i in 0..diff.hunks.len() {
+        let hunk = diff.hunks[i]
+        let new_file = i == 0 || diff.hunks[i - 1].path != hunk.path
+        let folds = if folded { hunk.folds() } else { [] }
+        if !new_file || diff.paths.len() > 1 {
+            if left == 0 { return (shown, true) }
+            left -= 1
+            out.put(lead, plain())
+            let hit = std.mem.replace(mut out.hit, 0)
+            if new_file { out.put(truncate(hunk.path, room), bold(fg(SUBDUED))); out.end_row_at(GUTTER) } else { out.put("⋮", fg(MUTED)); out.end_quiet(0) }
+            out.hit = hit
+        }
+        let at: u64 = 0
+        let next: u64 = 0
+        while at < hunk.lines.len() {
+            if left == 0 { return (shown, true) }
+            if next < folds.len() && folds[next].0 == at {
+                let count = folds[next].1 - at
+                out.put(lead, plain())
+                out.put(truncate("⋮ $count unchanged lines", room), fg(MUTED))
+                out.end_quiet(more)
+                left -= 1
+                shown += count
+                at += count
+                next += 1
+                continue
+            }
+            let line = hunk.lines[at]
+            at += 1
+            let (style, marker, sign) = match line.mark {
+                .Added => (diff_line(true), diff_marker(true), "+ "),
+                .Removed => (diff_line(false), diff_marker(false), "- "),
+                .Context => (fg(MUTED), fg(MUTED), "  "),
+            }
+            let first = Ink.of(lead, plain())
+            first.push(sign, marker)
+            let rest = Ink.of(lead, plain())
+            rest.push("  ", style)
+            let text = Ink.of(line.text.replace("\t", "    "), style)
+            let fill: Option<Fill> = if line.mark == .Context { .None } else { .Some(Fill { style, width }) }
+            let done = wrap_limited(mut out, text, width, first, rest, left, fill)
+            left -= done.rows
+            if done.more { return (shown, true) }
+            shown += 1
+        }
+    }
+    (shown, false)
+}

@@ -1,0 +1,207 @@
+/// The connection to Harness: one child process and one private Unix socket that carries everything
+/// in order. Harness's own SDK server speaks JSON-RPC lines on it, and a small plugin adds live text
+/// and stopping. The socket is a real descriptor, so the app sleeps on it together with the keyboard.
+namespace dshblood
+
+/// Services that only Harness's web interface and telemetry use. Leaving them out saves about 200 ms
+/// of its start. The same rows as dshrs's `sdk-optimizations.patch.yml`.
+priv const UNUSED: [str; 13] = [
+    "typert-loader", "typert", "typert-gateway", "remote-access", "otel", "session-telemetry-otel", "workspace",
+    "session-projection-cache", "connection", "file-upload", "action-cards", "creation-recommendations",
+    "plugin-recommendations",
+]
+
+/// macOS allows 103 bytes for a socket's path, and Blood first makes it in a folder of its own, 14 bytes longer.
+priv const DIR_MAX: u64 = 89
+priv const READ: u64 = 65536
+/// Bytes read before the screen gets its turn.
+priv const TURN: u64 = 1048576
+
+pub struct Launch { dsh: str, home: str, profile: str, patches: Vec<str> }
+
+pub struct Link {
+    child: std.sys.IoChild
+    /// The listener until Harness connects, then the connection.
+    fd: std.os.Fd
+    connected: bool
+    dir: str
+    /// What arrived; `rx[at..]` is not yet read.
+    rx: std.bytes.Bytes
+    at: u64
+    /// No line ends before this byte.
+    seen: u64
+    tx: std.bytes.Bytes
+    sent: u64
+}
+
+priv fn patch(socket: str, plugin: str) -> str {
+    let out = ""
+    for id in UNUSED { out.push("- id: $id\n  disabled: true\n") }
+    let stream = "!!js \"process.dshBloodLink ??= process.getBuiltinModule('node:net').connect('$socket')\""
+    out.push("- id: sdk-jsonrpc-server\n  config:\n    maxTokensAsSuccess: true\n    startupWaitMs: 5000\n")
+    out.push("    input: $stream\n    output: $stream\n")
+    out.push("- insert:\n    - id: dsh-blood-link\n      name: '$plugin'\n")
+    out
+}
+
+/// Starts Harness and returns at once; it connects when it is up.
+pub fn Link.open(o: Launch, id: str, model: Option<Selected>) -> Link
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net }
+    fails { std.sys.IoError }
+{
+    // The end of the id is its random part.
+    let name = "dshblood-${id[id.len() - 8..]}"
+    let base = std.sys.temp_dir()
+    // The path is quoted in YAML and in JavaScript, so an odd one is not used.
+    let odd = base.contains("'") || base.contains("\"") || base.contains("\\")
+    if odd || base.len() + 1 + name.len() > DIR_MAX { base = "/tmp" }
+    let dir = "$base/$name"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    errdefer std.sys.Fs.remove_tree(dir) ?? ()
+    std.sys.Fs.write("$dir/link.mjs", std.bytes.of_str(PLUGIN))?
+    std.sys.Fs.write("$dir/link.yml", std.bytes.of_str(patch("$dir/s", "$dir/link.mjs")))?
+    let use_catalog = o.profile == "sdk"
+    if use_catalog && model is .Some(sel) {
+        let plugin = "$dir/catalog-plugin.mjs"
+        std.sys.Fs.write(plugin, std.bytes.of_str(CATALOG_PLUGIN))?
+        let picked = Selected { anchor: sel.anchor.clone(), file: sel.file.clone() }
+        std.sys.Fs.write("$dir/catalog.yml", std.bytes.of_str(picked.rows(plugin)))?
+    }
+    let listener = std.sys.Unix.listen_with_mode("$dir/s", 1, 0o600)?
+    errdefer std.sys.Net.close(move listener) ?? ()
+    std.sys.Net.set_nonblocking(listener, true)?
+    // `env` sets the home and becomes Harness, so there is no extra process.
+    let cmd = std.sys.command("/usr/bin/env")
+    if o.home.len() > 0 { std.sys.arg(mut cmd, "DSH_HOME=${o.home}") }
+    for a in [o.dsh.clone(), "--profile", o.profile.clone()] { std.sys.arg(mut cmd, a) }
+    if use_catalog && model is .Some(_) { std.sys.arg(mut cmd, "--patch"); std.sys.arg(mut cmd, "$dir/catalog.yml") }
+    for p in o.patches { std.sys.arg(mut cmd, "--patch"); std.sys.arg(mut cmd, p) }
+    std.sys.arg(mut cmd, "--patch")
+    std.sys.arg(mut cmd, "$dir/link.yml")
+    let log = std.sys.Stream.File { path: "$dir/log", append: true }
+    let options = std.sys.SpawnOptions { stdout: log.clone(), stderr: log, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(cmd, options)?
+    Link {
+        child, fd: move listener, connected: false, dir,
+        rx: std.bytes.Bytes.new(), at: 0, seen: 0, tx: std.bytes.Bytes.new(), sent: 0,
+    }
+}
+
+/// The descriptor to wait on.
+pub fn Link.wait_fd(l: Link) -> i32 { l.fd.borrow().raw_fd() }
+
+/// Still waiting for room to send, which no descriptor reports.
+pub fn Link.sending(l: Link) -> bool { l.connected && l.sent < l.tx.len() }
+
+/// Whether Harness ended before it connected. Afterwards the socket tells.
+pub fn Link.died(mut l: Link) -> bool {
+    !l.connected && (l.child.wait_within(0) ?? .None).is_some()
+}
+
+/// Queues one line. It never blocks.
+pub fn Link.send(mut l: Link, line: str) { l.tx.push_str(line); l.tx.push_byte(10) }
+
+@derive(Copy)
+priv enum Outcome { Moved(u64), Later, Gone }
+
+priv fn refusal(e: std.sys.IoError) -> Outcome { if e.kind is .WouldBlock { .Later } else { .Gone } }
+
+priv fn take(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Outcome needs { std.sys.Net } {
+    try { Outcome.Moved(std.sys.Net.recv_upto(fd, mut rx, READ)?) } catch { e => refusal(e) }
+}
+
+priv fn give(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> Outcome needs { std.sys.Net } {
+    try { Outcome.Moved(std.sys.Net.send_from(fd, tx, from)?) } catch { e => refusal(e) }
+}
+
+/// Takes Harness's connection if it has come.
+priv fn Link.accept(mut l: Link) needs { std.sys.Net } {
+    let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(l.fd)
+    let .Ok(connection) = move got else { return }
+    let listener = move l.fd
+    l.fd = move connection
+    l.connected = true
+    std.sys.Net.close(move listener) ?? ()
+}
+
+/// Drops the lines already read.
+priv fn Link.compact(mut l: Link) {
+    // Moving what is left costs time, so it waits until more than half has been read.
+    if l.at <= l.rx.len() / 2 { return }
+    let left = l.rx.len() - l.at
+    l.rx.copy_within(0, l.at, left)
+    l.rx.truncate(left)
+    l.seen -= l.at
+    l.at = 0
+}
+
+priv fn Link.flush(mut l: Link) -> bool needs { std.sys.Net } {
+    while l.sent < l.tx.len() {
+        match give(l.fd, l.tx, l.sent) {
+            .Moved(n) => { l.sent += n },
+            .Later => { return true },
+            .Gone => { return false },
+        }
+    }
+    l.tx.clear()
+    l.sent = 0
+    true
+}
+
+/// Moves bytes both ways without blocking. False once Harness is gone.
+pub fn Link.pump(mut l: Link) -> bool needs { std.sys.Net } {
+    if !l.connected { l.accept() }
+    if !l.connected { return true }
+    l.compact()
+    if !l.flush() { return false }
+    let start = l.rx.len()
+    while l.rx.len() - start < TURN {
+        match take(l.fd, mut l.rx) {
+            .Moved(n) => { if n == 0 { return false } },
+            .Later => { return true },
+            .Gone => { return false },
+        }
+    }
+    true
+}
+
+/// The next whole line that arrived.
+pub fn Link.line(mut l: Link) -> Option<[u8]> from { l } {
+    let end = std.bytes.find_byte(l.rx.view_of(), l.seen, l.rx.len(), 10)
+    l.seen = end
+    if end == l.rx.len() { return .None }
+    let start = l.at
+    l.at = end + 1
+    l.seen = l.at
+    .Some(l.rx.view_range(start, end))
+}
+
+/// The end of what Harness printed, for when it fails.
+pub fn Link.last_words(l: Link) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${l.dir}/log") ?? ""
+    telling(text)
+}
+
+/// The line that says most about a failure: the last one that names an error, else the last at all. Node
+/// ends with a stack and its own version, which say nothing.
+pub fn telling(text: str) -> str {
+    let last = ""
+    let error = ""
+    for line in text.lines() {
+        let bare = line.trim()
+        if bare.len() == 0 || bare.starts_with("at ") || bare.starts_with("Node.js v") || bare == "}" { continue }
+        last = bare.clone()
+        if bare.contains("Error: ") { error = bare.clone() }
+    }
+    if error.len() > 0 { error } else { last }
+}
+
+/// Ends Harness: closing its stdin asks it to finish, and after two seconds it is stopped.
+pub fn Link.close(move l: Link) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
+    let Link { child, fd, connected: _, dir, rx: _, at: _, seen: _, tx: _, sent: _ } = move l
+    std.sys.Net.close(move fd) ?? ()
+    child.close_stdin()
+    let _ = child.wait_within(2_000_000_000) ?? .None
+    std.sys.IoChild.abort(move child)
+    std.sys.Fs.remove_tree(dir) ?? ()
+}

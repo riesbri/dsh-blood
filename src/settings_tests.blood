@@ -1,0 +1,256 @@
+/// Themes, and the choices that are kept.
+namespace dshblood
+
+fn cells(theme: u64) -> terminal.Grid {
+    let g = terminal.new_grid(8, 1)
+    let _ = terminal.put_str(mut g, 0, 0, "a", fg(ACCENT))
+    let _ = terminal.put_str(mut g, 1, 0, "b", on(fg(TEXT), BAND))
+    let _ = terminal.put_str(mut g, 2, 0, "c", on(fg(TEXT), ADDED))
+    let _ = terminal.put_str(mut g, 3, 0, "d", fg(blend(ACCENT, TEXT, 1, 2)))
+    let _ = terminal.put_str(mut g, 4, 0, "e", plain())
+    recolor(mut g, theme)
+    g
+}
+
+test "a theme changes the colours of a frame and nothing else" {
+    let g = cells(0)
+    assert terminal.cell_style(g, 0, 0).fg == ACCENT
+    let tide = cells(1)
+    assert terminal.cell_style(tide, 0, 0).fg == terminal.Color.Rgb { r: 122, g: 184, b: 245 }
+    assert terminal.cell_style(tide, 1, 0).bg == terminal.Color.Rgb { r: 36, g: 51, b: 74 }
+    // Halfway from the accent to the text there too.
+    assert terminal.cell_style(tide, 3, 0).fg == terminal.Color.Rgb { r: 181, g: 214, b: 247 }
+    assert terminal.cell_style(tide, 4, 0).fg == terminal.Color.Default && terminal.cell_text(tide, 1, 0) == "b"
+}
+
+test "without a band the selection is reversed, and without a tint a change has a colour" {
+    let g = cells(4)
+    assert terminal.attr_has(terminal.cell_style(g, 1, 0).attr, terminal.ATTR_REVERSE)
+    assert !terminal.attr_has(terminal.cell_style(g, 0, 0).attr, terminal.ATTR_REVERSE)
+    assert terminal.cell_style(g, 2, 0).fg == terminal.Color.Ansi { idx: 10 }
+    let none = cells(PLAIN)
+    assert terminal.cell_style(none, 0, 0).fg == terminal.Color.Default && terminal.attr_has(terminal.cell_style(none, 1, 0).attr, terminal.ATTR_REVERSE)
+}
+
+test "the highlighted theme is shown, and esc brings the old one back" {
+    let app = App.new("~")
+    assert app.command("/theme", "") && app.list.kind == .Themes
+    let acts: Vec<Act> = []
+    app.key(terminal.KEY_DOWN, 0, 0, mut acts)
+    assert app.shown_theme() == 1
+    app.key(terminal.KEY_ESCAPE, 0, 0, mut acts)
+    assert app.shown_theme() == 0 && app.list.kind == .Closed && app.saving.len() == 0
+    assert app.command("/theme", "")
+    app.key(terminal.KEY_DOWN, 0, 0, mut acts)
+    app.key('c', terminal.MOD_CTRL, 0, mut acts)
+    assert app.shown_theme() == 0
+    // The wheel shows one too, and whatever takes the list's place ends that.
+    assert app.command("/theme", "")
+    app.list.step(true, 1)
+    assert app.shown_theme() == 1
+    app.list.open(.Models, [], "")
+    assert app.shown_theme() == 0
+    app.list.close()
+    assert app.command("/theme", "light") && app.theme == 3 && app.saving[0].1 == "paper"
+}
+
+test "choices are kept, and those of another window stay" {
+    let app = App.new("~")
+    assert app.command("/view", "focus") && app.command("/diffs", "off") && app.command("/steps", "off") && app.command("/enter", "queue") && app.command("/theme", "ember")
+    let said = merged("{\"view\": \"normal\", \"thinking\": \"full\"}", app.saving) ?? ""
+    let again = App.new("~")
+    again.apply_settings(said)
+    assert again.log.look.display == .Focus && again.log.look.thinking == .Full && !again.log.look.diffs && !again.log.look.steps && !again.steers && again.theme == 2
+    assert again.saving.len() == 0 && again.toast.is_none()
+    // Without the choice, or with one that is none, it is as at first.
+    for text in ["{}", "{\"steps\": \"maybe\"}", "{\"steps\": 0}"] { let one = App.new("~"); one.apply_settings(text); assert one.log.look.steps && one.toast.is_none() }
+    // A file that is not what this program writes is left alone.
+    assert merged("not json", app.saving).is_none()
+    // The detailed view of Ctrl+O is only for a moment.
+    app.saving = []
+    app.flip_detailed()
+    assert app.saving.len() == 0
+}
+
+test "NO_COLOR hides every theme, and a choice made then counts later" {
+    let app = App.new("~")
+    app.colourless = true
+    assert app.command("/theme", "tide") && app.shown_theme() == PLAIN && app.saving[0].1 == "tide"
+    assert app.command("/theme", "") && app.shown_theme() == PLAIN
+}
+
+test "what another version saved stays in the file" {
+    let said = merged("{\"new\": {\"a\": [1, 2]}, \"theme\": 5, \"view\": \"focus\"}", [("view", "normal")]) ?? ""
+    assert said.contains("\"new\": {\"a\": [1, 2]}") && said.contains("\"theme\": 5") && said.contains("\"view\": \"normal\"") && !said.contains("focus")
+    let app = App.new("~")
+    app.apply_settings(said)
+    assert app.theme == 0 && app.toast.is_none()
+    assert merged("[1]", []).is_none() && merged("{\"a\": 1", []).is_none() && merged("", []).is_some()
+    // A meter is only turned by what this program writes.
+    app.apply_settings("{\"context\": \"maybe\", \"cache\": \"off\"}")
+    assert app.show_context && !app.show_cache
+}
+
+test "choices go to a file that only the user can read, and a broken one is left alone" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let base = std.os.temp_dir("/tmp", "dshblood_settings")?
+        defer { let _ = (try std.os.remove_all(base)).ok() }
+        let path = "$base/data/dshblood/settings.json"
+        assert write_settings(path, [("theme", "tide")])? && write_settings(path, [("view", "focus")])?
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("tide") && text.contains("focus")
+        assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600 && (std.sys.Fs.stat("$base/data/dshblood")?.mode & 0o777) == 0o700
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("{oops"))?
+        assert !write_settings(path, [("view", "normal")])? && std.sys.Fs.read_text(path)? == "{oops"
+    }
+}
+
+test "every step of the title and of the moving light has its own in another theme" {
+    let g = terminal.new_grid(TITLE.len(), 2)
+    for i in 0..TITLE.len() { let _ = terminal.put_str(mut g, i, 0, "a", fg(blend(ACCENT, TOOL, i, TITLE.len() - 1))) }
+    for i in 0..SWEEP + 1 { let _ = terminal.put_str(mut g, i, 1, "a", fg(blend(ACCENT, TEXT, i, SWEEP))) }
+    let tide = g.clone()
+    recolor(mut tide, 1)
+    for i in 0..TITLE.len() { assert terminal.cell_style(tide, i, 0).fg != terminal.cell_style(g, i, 0).fg }
+    for i in 0..SWEEP + 1 { assert terminal.cell_style(tide, i, 1).fg != terminal.cell_style(g, i, 1).fg }
+}
+
+test "a frame too narrow for its keys keeps the way out" {
+    let keys: [(str, str); 4] = [("↑↓", " navigate"), ("enter", " change"), ("f5", " refresh"), ("esc", " close")]
+    let sizes: [(u64, str); 3] = [(60, "↑↓ navigate · enter change · f5 refresh · esc close"), (34, " enter change · esc close "), (16, " esc close ")]
+    for (cols, shown) in sizes {
+        let g = terminal.new_grid(cols, 3)
+        let spots = Spots.new()
+        draw_frame(mut g, mut spots, area_of(0, 0, cols, 3), "T", "", keys)
+        assert on_screen(g).contains(shown)
+        assert cols == 60 || !on_screen(g).contains("navigate")
+    }
+    let work: [(str, str); 5] = [("↑↓", " select"), ("enter", " all agents"), ("i", " details"), ("x", " stop"), ("esc", " close")]
+    let g = terminal.new_grid(36, 3)
+    let spots = Spots.new()
+    draw_frame(mut g, mut spots, area_of(0, 0, 36, 3), "T", "", work)
+    assert on_screen(g).contains(" i details · x stop · esc close ")
+}
+
+test "the context meter is quiet until the context fills up" {
+    let app = App.new("~")
+    app.facts.window = 100
+    let shares: [(u64, terminal.Color); 4] = [(0, SUBDUED), (69, SUBDUED), (70, WARN), (90, BAD)]
+    for (used, color) in shares {
+        app.facts.used = .Some(used)
+        assert app.facts.strain() == color
+    }
+}
+
+test "with little room the way out stays, wherever it stands among the keys" {
+    let keys: [(str, str); 3] = [("esc", " save"), ("ctrl+c", " discard"), ("ctrl+g", " editor")]
+    for cols in 14..60 {
+        let g = terminal.new_grid(cols, 3)
+        let spots = Spots.new()
+        draw_frame(mut g, mut spots, area_of(0, 0, cols, 3), "T", "", keys)
+        assert on_screen(g).contains("esc save")
+    }
+    // Too small for a frame, nothing is drawn.
+    let g = terminal.new_grid(4, 4)
+    let spots = Spots.new()
+    draw_frame(mut g, mut spots, area_of(0, 0, 1, 3), "T", "", keys)
+    draw_frame(mut g, mut spots, area_of(0, 0, 4, 1), "T", "", keys)
+    assert on_screen(g).trim().len() == 0
+}
+
+test "every role has its own colour in every theme" {
+    let roles: [terminal.Color; 14] = [TEXT, ACCENT, TOOL, GOOD, BAD, WARN, CHROME, MUTED, SUBDUED, LINK, BAND, ADDED, REMOVED, CODE]
+    for i in 0..14 { for k in 0..i { assert roles[i] != roles[k] } }
+    let inks: [(u64, [u32; 14]); 3] = [
+        (1, [0xf0f5fa, 0x7ab8f5, 0xab9cf7, 0x6fdcae, 0xf5807e, 0xe8cb74, 0x5e6e82, 0x8e9eb2, 0xb4c4d6, 0x6aa8ff, 0x24334a, 0x0e3e42, 0x581c18, 0xa8d4ff]),
+        (2, [0xece0d4, 0xf0a868, 0xc9a227, 0xa3c76d, 0xe5646b, 0xe8a33d, 0x6d5d52, 0x8a7767, 0xa99686, 0x6ea8fe, 0x2c241f, 0x28381e, 0x4e2222, 0xf7cfa0]),
+        (3, [0x1c1c1c, 0x0b5cad, 0x6a3fa0, 0x1f7a3d, 0xb3261e, 0x8a5a00, 0x9a9a9a, 0x6e6e6e, 0x4a4a4a, 0x0952cc, 0xe8eef6, 0xdaf4e0, 0xfce2e0, 0x0f6674]),
+    ]
+    for (theme, want) in inks {
+        let g = terminal.new_grid(14, 1)
+        for i in 0..14 { let _ = terminal.put_str(mut g, i, 0, "a", fg(roles[i])) }
+        recolor(mut g, theme)
+        for i in 0..14 {
+            let .Rgb { r, g: green, b } = terminal.cell_style(g, i, 0).fg else { assert false; return }
+            assert (r.to_u32() << 16) | (green.to_u32() << 8) | b.to_u32() == want[i]
+        }
+    }
+}
+
+test "the whale keeps its steps in another theme" {
+    let g = terminal.new_grid(8, 1)
+    for i in 1..8 { let _ = terminal.put_str(mut g, i, 0, "a", fg(whale_ink(i, BAND, SUBDUED))) }
+    recolor(mut g, 1)
+    let (band, quiet) = (terminal.Color.Rgb { r: 0x24, g: 0x33, b: 0x4a }, terminal.Color.Rgb { r: 0xb4, g: 0xc4, b: 0xd6 })
+    for i in 1..8 { assert terminal.cell_style(g, i, 0).fg == whale_ink(i, band, quiet) }
+}
+
+test "changing the look of cells keeps what they show" {
+    let g = terminal.new_grid(8, 1)
+    let _ = terminal.put_str(mut g, 0, 0, "a漢e\u{301}z", bold(on(fg(TEXT), ADDED)))
+    let before = on_screen(g)
+    // From the second half of a wide character on, it is left alone; one that begins inside changes whole.
+    paint(mut g, 2, 0, 2, .Dimmed)
+    assert terminal.cell_style(g, 1, 0).fg == TEXT && terminal.cell_style(g, 3, 0).fg == CHROME
+    paint(mut g, 1, 0, 1, .Rested)
+    assert terminal.cell_style(g, 1, 0).bg == BAND && terminal.cell_style(g, 2, 0).bg == BAND && terminal.cell_style(g, 0, 0).bg == ADDED
+    veil(mut g)
+    for x in 0..5 { let s = terminal.cell_style(g, x, 0); assert s.fg == CHROME && s.bg == terminal.Color.Default && !terminal.attr_has(s.attr, terminal.ATTR_BOLD) }
+    assert on_screen(g) == before
+}
+
+test "a list on the composer leaves nothing of the page beside it" {
+    let app = App.new("~")
+    for _ in 0..40 { app.log.reply(repeat("word ", 60)) }
+    assert app.command("/theme", "")
+    let g = terminal.new_grid(140, 30)
+    app.draw(mut g, 0)
+    let boxed = false
+    for line in on_screen(g).split("\n") { if line.starts_with("╭") && line.contains("Theme") { boxed = true; assert line.trim().ends_with("╮") } }
+    assert boxed
+}
+
+test "in High contrast code and what is selected differ" {
+    let g = terminal.new_grid(2, 1)
+    let _ = terminal.put_str(mut g, 0, 0, "a", fg(CODE))
+    let _ = terminal.put_str(mut g, 1, 0, "b", fg(ACCENT))
+    recolor(mut g, CONTRAST)
+    assert terminal.cell_style(g, 0, 0).fg == terminal.Color.Ansi { idx: 13 } && terminal.cell_style(g, 1, 0).fg == terminal.Color.Ansi { idx: 14 }
+}
+
+test "each look changes what it is for, and no more" {
+    let looks: [Paint; 3] = [.Selected, .Linked, .Underlined]
+    for how in looks {
+        let g = terminal.new_grid(4, 1)
+        let _ = terminal.put_str(mut g, 0, 0, "ab", on(fg(MUTED), ADDED))
+        paint(mut g, 0, 0, 1, how)
+        let s = terminal.cell_style(g, 0, 0)
+        assert s.fg == (match how { .Selected => ACCENT, .Linked => LINK, _ => MUTED })
+        assert s.bg == (if how == .Selected { BAND } else { ADDED })
+        assert terminal.attr_has(s.attr, if how == .Selected { terminal.ATTR_BOLD } else { terminal.ATTR_UNDERLINE })
+        assert terminal.cell_style(g, 1, 0) == on(fg(MUTED), ADDED) && on_screen(g) == "ab  "
+    }
+}
+
+test "what a list on the composer covers cannot be clicked, also beside it" {
+    let g = terminal.new_grid(140, 20)
+    let spots = Spots.new()
+    for y in 0..20 { spots.add(120, y, 10, .Link, 1) }
+    dock(mut g, mut spots, 5, 4)
+    for y in 0..20 { assert spots.find(125, y).is_some() == (y < 5 || y >= 9) }
+}
+
+test "the theme of a launch comes before the one kept, and NO_COLOR before both" {
+    provide { std.sys.Env.Test } {
+        let app = App.new("~")
+        app.theme = 2
+        app.heed_colours()
+        assert app.theme == 2 && !app.colourless
+        std.sys.Env.Test.set("DSHRS_THEME", "tide")
+        app.heed_colours()
+        assert app.theme == 1 && app.shown_theme() == 1 && app.saving.len() == 0
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        app.heed_colours()
+        assert app.shown_theme() == PLAIN
+    }
+}

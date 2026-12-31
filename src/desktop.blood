@@ -1,0 +1,37 @@
+/// The clipboard and the browser.
+namespace dshblood
+
+/// The desktop is on another machine, so its programs are out of reach.
+pub fn remote() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("SSH_CONNECTION") ?? "").len() + (std.sys.Env.var("SSH_TTY") ?? "").len() > 0
+}
+
+/// Copies through the terminal (OSC 52), and to this machine's own clipboard, as not every terminal lets
+/// a program copy. False if that clipboard did not take it.
+pub fn copy(mut host: terminal.Host, mux: terminal.Mux, text: str) -> bool
+    needs { std.sys.Env, std.sys.Process, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let _ = host.write(std.bytes.of_str(terminal.clip_seq_for(text, mux)))
+    remote() || (to_clipboard(text) ?? false)
+}
+
+priv fn to_clipboard(text: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    // pbcopy follows the locale, and without one it would spoil the text. The others are for Linux.
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "exec >/dev/null 2>&1; if command -v pbcopy; then LC_ALL=en_US.UTF-8 exec pbcopy; elif [ -n \"$$WAYLAND_DISPLAY\" ] && command -v wl-copy; then exec wl-copy; else exec xclip -selection clipboard; fi"] { std.sys.arg(mut cmd, a) }
+    let child = std.sys.spawn_stdin(cmd)?
+    let wrote: Result<(), std.sys.IoError> = try child.write_all(std.bytes.of_str(text))
+    let ended = std.sys.PipeChild.close_exit(move child)?
+    wrote is .Ok(_) && ended is .Code { code } && code == 0
+}
+
+/// Opens a web address, and nothing else, in the browser. False if that cannot be tried; whether the
+/// opener then finds a browser is not waited for.
+pub fn browse(url: str) -> bool needs { std.sys.Process } {
+    if !url.starts_with("https://") && !url.starts_with("http://") { return false }
+    // The shell leaves at once, whatever the opener does.
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "for o in open xdg-open; do if command -v $$o >/dev/null; then $$o \"$$1\" </dev/null >/dev/null 2>&1 & exit 0; fi; done; exit 1", "sh", url.clone()] { std.sys.arg(mut cmd, a) }
+    let ran: Result<std.sys.BytesOutput, std.sys.IoError> = try std.sys.run_bytes(cmd, 1024)
+    ran is .Ok(out) && out.status is .Code { code } && code == 0
+}

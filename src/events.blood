@@ -1,0 +1,167 @@
+/// Applies Harness's session events to the screen's state. Every field is read in place from the
+/// line that arrived, so an event costs only the text it puts on screen.
+namespace dshblood
+
+/// The text blocks of a message's content, joined.
+pub fn content_text(message: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = ""
+    let .Some(content) = message.get_field("content")? else { return out }
+    if content.kind()? != .Array { return out }
+    while content.next_elem()? is .Some(part) {
+        if part.str_or("type", "text")? != "text" { continue }
+        if part.opt_str("text")? is .Some(text) {
+            if out.len() > 0 { out.push("\n") }
+            out.push(text)
+        }
+    }
+    out
+}
+
+priv fn applied(meta: std.json.Cursor) -> Option<Applied> fails { std.json.Bad } {
+    let .Some(diffs) = meta.get_field("diffs")? else { return .None }
+    if diffs.kind()? != .Array { return .None }
+    let out = Applied.new()
+    let any = false
+    while diffs.next_elem()? is .Some(d) {
+        any = true
+        out.add(d.str_or("path", "")?, d.str_or("oldText", "")?, d.str_or("newText", "")?)
+    }
+    if any { .Some(move out) } else { .None }
+}
+
+priv const INTERRUPTED: str = "Interrupted."
+
+/// What to say about a turn that did not simply finish.
+priv fn problem(reason: std.json.Cursor) -> str fails { std.json.Bad } {
+    let kind = reason.str_or("kind", "completed")?
+    if kind == "completed" { return "" }
+    if kind == "error" {
+        let said = if reason.get_field("error")? is .Some(e) { e.str_or("message", "unknown error")? } else { "unknown error" }
+        return "Turn failed: $said"
+    }
+    if kind == "max-tokens" { return "Turn stopped at the output token limit." }
+    if kind == "blocked" { return "Turn blocked by Harness policy." }
+    if kind == "aborted" {
+        let why = if reason.get_field("reason")? is .Some(r) { r.str_or("kind", "unknown")? } else { "unknown" }
+        return if why == "user" { INTERRUPTED.clone() } else { "Turn aborted ($why)." }
+    }
+    "Turn ended: $kind."
+}
+
+/// The thoughts and replies of a message, in the order they were written.
+priv fn blocks(data: std.json.Cursor) -> Vec<Written> fails { std.json.Bad } {
+    let out: Vec<Written> = []
+    let .Some(message) = data.get_field("message")? else { return out }
+    let .Some(content) = message.get_field("content")? else { return out }
+    if content.kind()? != .Array { return out }
+    let thoughts: u64 = 0
+    while content.next_elem()? is .Some(part) {
+        let kind = part.str_or("type", "text")?
+        if kind != "text" && kind != "reasoning" { continue }
+        let thought = kind == "reasoning"
+        if thought { thoughts += 1 }
+        out.push(Written { thought, text: part.str_or("text", "")?, took: .None })
+    }
+    if thoughts == 0 { return out }
+    let spans = thinking(data)?
+    // Otherwise it is not certain which time is whose.
+    if spans.len() != thoughts { return out }
+    let n: u64 = 0
+    for i in 0..out.len() {
+        if !out[i].thought { continue }
+        out[i].took = .Some(less(spans[n].2, spans[n].1) * MS)
+        n += 1
+    }
+    out
+}
+
+/// A number that counts something. Anything else is none, not an error: a message is shown without its times.
+priv fn natural(value: Option<std.json.Cursor>) -> Option<u64> {
+    let .Some(v) = value else { return .None }
+    let read: Result<i64, std.json.Bad> = try v.as_i64()
+    if read is .Ok(n) && n >= 0 { .Some(n.to_u64()) } else { .None }
+}
+
+/// When each thought of a message began and ended, in the order they began, from the timed stream that
+/// Harness records with it: its number, and the two times.
+priv fn thinking(data: std.json.Cursor) -> Vec<(u64, u64, u64)> fails { std.json.Bad } {
+    let out: Vec<(u64, u64, u64)> = []
+    let .Some(stream) = data.get_field("stream")? else { return out }
+    if stream.kind()? != .Array { return out }
+    while stream.next_elem()? is .Some(record) {
+        if record.str_or("type", "")? != "reasoning-chunks" { continue }
+        let .Some(block) = natural(record.get_field("index")?) else { return [] }
+        let .Some(from) = natural(record.get_field("time0")?) else { return [] }
+        let to = from
+        if record.get_field("dt")? is .Some(found) && found.kind()? == .Array {
+            let gaps = found
+            while gaps.next_elem()? is .Some(gap) { to += natural(.Some(gap)) ?? 0 }
+        }
+        let known = false
+        for i in 0..out.len() { if out[i].0 == block { out[i].2 = to; known = true } }
+        if !known { out.push((block, from, to)) }
+    }
+    out
+}
+
+/// A committed message. It replaces what was streamed.
+pub fn App.message(mut app: App, data: std.json.Cursor) fails { std.json.Bad } {
+    app.act.output = .None
+    app.log.settle(blocks(data)?)
+}
+
+/// Shows a tool call and returns its id and arguments for approval tracking.
+pub fn App.tool_call(mut app: App, data: std.json.Cursor) -> (str, str) fails { std.json.Bad } {
+    let id = data.str_or("callId", "")?
+    let arguments = data.str_or("arguments", "")?
+    app.log.call(id, data.str_or("name", "")?, arguments)
+    (id, arguments)
+}
+
+/// Shows a tool result and returns its call id, if it has one.
+pub fn App.tool_result(mut app: App, data: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let .Some(message) = data.get_field("message")? else { return .None }
+    let diff = if data.get_field("meta")? is .Some(meta) { applied(meta)? } else { Option<Applied>.None }
+    let id = message.str_or("toolCallId", "")?
+    app.log.result(id, content_text(message)?, message.bool_or("isError", false)?, diff)
+    .Some(id)
+}
+
+/// A count from outside, small enough to calculate with.
+pub fn sane(count: u64) -> u64 { std.num.min<u64>(count, 1_000_000_000_000) }
+
+pub fn App.event(mut app: App, kind: str, data: std.json.Cursor) fails { std.json.Bad } {
+    if kind == "assistant/message" {
+        app.message(data)?
+        if data.get_field("usage")? is .Some(usage) {
+            app.tokens_in += sane(usage.u64_or("inputTokens", 0)?)
+            app.tokens_out += sane(usage.u64_or("outputTokens", 0)?)
+        }
+    } else if kind == "assistant/attempt" {
+        // A failed attempt is tried again; what it streamed never became part of the conversation.
+        app.act.output = .None
+        app.log.settle([])
+    } else if kind == "tool/call" {
+        let _ = app.tool_call(data)?
+    } else if kind == "tool/result" {
+        let _ = app.tool_result(data)?
+    } else if kind == "command/run" {
+        let args = data.str_or("args", "")?
+        app.log.note("Harness command · /${data.str_or("name", "")?}${if args.trim().len() > 0 { " ${args.trim()}" } else { "" }}")
+    } else if kind == "command/done" {
+        let said = data.str_or("text", "")?
+        if app.shell.plugin && app.shell.stopping { app.log.note("Stopped the command.") }
+        else if data.str_or("kind", "")? == "error" { app.log.error(if said.len() > 0 { said } else { "The command failed." }) }
+        else if said.len() > 0 { app.log.note(said) }
+    } else if kind == "turn/end" {
+        app.log.end_stream()
+        if data.get_field("reason")? is .Some(reason) {
+            let said = problem(reason)?
+            if said == INTERRUPTED { app.log.note(said) } else if said.len() > 0 {
+                app.log.error(said)
+                // Harness's own advice is about its web interface.
+                if said.contains("no API key") || said.contains("No API key") { app.log.note("Open /providers to sign in or add a key.") }
+            }
+        }
+    }
+}

@@ -1,0 +1,211 @@
+/// Images and files for the next message. The plugin reads and stores them, so this only holds references.
+namespace dshblood
+
+pub struct Staged {
+    name: str
+    size: str
+    /// The content block that stands for it in a prompt, as JSON.
+    block: str
+    file: bool
+}
+
+priv fn Staged.icon(s: Staged) -> str { if s.file { "▤" } else { "▣" } }
+
+/// A request that is not answered yet: whether an image may come of it, and the subagent whose prompt it is for.
+priv struct Fetch { n: u64, image: bool, kid: str }
+
+pub struct Attachments {
+    staged: Vec<Staged>
+    reading: Vec<Fetch>
+    asked: u64
+    /// Enter was pressed meanwhile, in the prompt of the subagent `send_on` or in the main one.
+    send: bool
+    send_on: str
+    /// What was in the prompt then: an edit takes the Enter back.
+    send_text: str
+    send_revision: u64
+    /// It waits for the skills, not for something that is read.
+    send_named: bool
+}
+
+pub fn Attachments.new() -> Attachments { Attachments { staged: [], reading: [], asked: 0, send: false, send_on: "", send_text: "", send_revision: 0, send_named: false } }
+
+/// Harness's limit for one message.
+priv const MOST_IMAGES: u64 = 20
+pub const TOO_MANY: str = "Harness accepts 20 images per message · backspace in an empty prompt removes one"
+
+/// Whether more images are attached than one message can have, as when several messages came back.
+pub fn App.too_many_images(app: App) -> bool { app.images() > MOST_IMAGES }
+
+priv fn App.images(app: App) -> u64 {
+    let n: u64 = 0
+    for one in app.attached.staged { if !one.file { n += 1 } }
+    n
+}
+
+/// The subagent whose prompt has the keys; empty for the main one.
+pub fn App.prompt_of(app: App) -> str { if app.viewing() { app.viewed() } else { "" } }
+
+/// `how` is `image`, `file` or `paste`.
+pub fn App.attach(mut app: App, how: str, path: str, cwd: str) {
+    if app.phase != .Ready { app.say("Wait for Harness to be ready.", WARN); return }
+    let images = app.images()
+    for one in app.attached.reading { if one.image { images += 1 } }
+    if how == "image" && images >= MOST_IMAGES { app.say("Harness accepts $MOST_IMAGES images per message", WARN); return }
+    app.attached.asked += 1
+    let n = app.attached.asked
+    if how == "file" { app.say("Attaching $path…", ACCENT) }
+    let wants = how != "file" && images < MOST_IMAGES && !app.viewing()
+    let kid = app.prompt_of()
+    app.attached.reading.push(Fetch { n, image: wants, kid })
+    app.post.push(("attach", ",\"n\":$n,\"how\":${quoted(how)},\"path\":${quoted(path)},\"cwd\":${quoted(cwd)},\"images\":$wants"))
+}
+
+/// What was read.
+pub fn App.got_attachment(mut app: App, params: std.json.Cursor) fails { std.json.Bad } {
+    let n = params.u64_or("n", 0)?
+    let at = app.attached.reading.len()
+    for i in 0..app.attached.reading.len() { if app.attached.reading[i].n == n { at = i } }
+    // One that was given up is not there.
+    if at == app.attached.reading.len() { return }
+    let .Some(asked) = app.attached.reading.try_remove(at) else { return }
+    let bad = params.str_or("bad", "")?
+    if bad.len() > 0 {
+        app.say("Could not attach · $bad", BAD)
+        app.attached.send = false
+        return
+    }
+    if params.opt_str("text")? is .Some(text) {
+        let of_kid = asked.kid.len() > 0
+        if of_kid && app.viewed() != asked.kid { return }
+        let before = app.viewing()
+        app.turn_page(of_kid)
+        let holds = app.attached.send && app.attached.send_on == asked.kid && app.as_held()
+        if !app.draft.paste(text) { app.say("Paste exceeds the composer limit · draft unchanged", WARN); app.attached.send = false }
+        else if holds { app.hold_enter(false) }
+        if of_kid || app.kid.is_none() { app.sync_menu() }
+        app.turn_page(before)
+    } else {
+        let one = Staged { name: params.str_or("name", "")?, size: params.str_or("size", "")?, block: params.str_or("block", "")?, file: params.bool_or("file", false)? }
+        app.say("Attached ${one.name} (${one.size})", ACCENT)
+        app.attached.staged.push(move one)
+    }
+}
+
+/// Keeps an Enter for later: until the skills are known if it is for a name, or else what is read has come.
+pub fn App.hold_enter(mut app: App, named: bool) {
+    app.attached.send = true
+    app.attached.send_on = app.prompt_of()
+    app.attached.send_text = app.draft.text.clone()
+    app.attached.send_revision = app.draft.revision
+    app.attached.send_named = named
+}
+
+/// Whether the prompt is still the one Enter was pressed in.
+priv fn App.as_held(app: App) -> bool { app.attached.send_revision == app.draft.revision && app.attached.send_text == app.draft.text }
+
+/// An edit takes back the Enter that waits in this prompt.
+pub fn App.unhold_edited(mut app: App) {
+    if !app.attached.send || app.attached.send_on != app.prompt_of() || app.as_held() { return }
+    app.attached.send = false
+    app.say("Edited · Enter sends it", ACCENT)
+}
+
+/// Enter while something is read.
+pub fn App.send_later(mut app: App) {
+    app.hold_enter(false)
+    app.say("Sending once it is read · esc gives it up", ACCENT)
+}
+
+/// Whether the Enter that waited can be pressed now, with its prompt turned to. If something covers that, it waits on.
+pub fn App.takes_enter(mut app: App) -> bool {
+    if !app.attached.send || app.attached.reading.len() > 0 || (app.skills_are == .Unread && app.attached.send_named) { return false }
+    let on = app.attached.send_on.clone()
+    if on.len() > 0 && app.viewed() != on { app.attached.send = false; return false }
+    if app.surface() != .Composer || app.find.is_some() { return false }
+    app.attached.send = false
+    app.turn_page(on.len() > 0)
+    if !app.as_held() { return false }
+    // It was pressed for a message.
+    !app.is_command(app.draft.text)
+}
+
+/// Nothing that is read is waited for any longer.
+pub fn App.forget_reading(mut app: App) { app.attached.reading = []; app.attached.send = false }
+
+/// Esc while something is read. Returns whether there was anything to give up.
+pub fn App.give_up_attaching(mut app: App) -> bool {
+    if app.attached.reading.len() == 0 { return false }
+    app.post.push(("unattach", ",\"upto\":${app.attached.asked}"))
+    app.forget_reading()
+    app.say("Gave up attaching", ACCENT)
+    true
+}
+
+/// Backspace on an empty prompt. Returns whether it removed anything.
+pub fn App.detach_last(mut app: App) -> bool {
+    if app.viewing() || app.attached.staged.len() == 0 { return false }
+    if app.attached.staged.try_remove(app.attached.staged.len() - 1) is .Some(one) { app.say("Removed ${one.name}", ACCENT) }
+    true
+}
+
+pub fn App.detach(mut app: App) {
+    let n = app.attached.staged.len()
+    app.attached.staged = []
+    app.say(if n == 0 { "Nothing is attached" } else { "Removed $n ${if n == 1 { "attachment" } else { "attachments" }}" }, ACCENT)
+}
+
+/// Puts back what was not sent after all, before what was attached since.
+pub fn App.restage(mut app: App, with: Vec<Staged>) {
+    let all: Vec<Staged> = []
+    for one in with { all.push(one.clone()) }
+    for one in app.attached.staged { all.push(one.clone()) }
+    app.attached.staged = move all
+}
+
+/// The content of a prompt, as JSON.
+pub fn content_blocks(text: str, with: Vec<Staged>) -> str {
+    let parts: Vec<str> = []
+    if text.trim().len() > 0 || with.len() == 0 { parts.push("{\"type\":\"text\",\"text\":${quoted(text)}}") }
+    for one in with { parts.push(one.block.clone()) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// How a message with attachments reads: each has a line of its own.
+pub fn with_names(text: str, with: Vec<Staged>) -> str {
+    let out = text.clone()
+    for one in with { if out.len() > 0 { out.push("\n") }; out.push("${one.icon()} ${one.name}") }
+    out
+}
+
+/// The same, of a message that comes from Harness.
+pub fn user_text(data: std.json.Cursor) -> str fails { std.json.Bad } {
+    let with: Vec<Staged> = []
+    if data.get_field("content")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(part) {
+            let file = part.str_or("type", "text")? == "file"
+            if part.get_field("attachment")? is .Some(a) {
+                let name = a.str_or("name", "")?
+                with.push(Staged { name: if name.len() > 0 { name } else if file { "file" } else { "image" }, size: "", block: "", file })
+            }
+        }
+    }
+    with_names(content_text(data)?, with)
+}
+
+/// One row with what goes along with the next message.
+pub fn App.draw_staged(app: App, mut g: terminal.Grid, y: u64) {
+    let all = app.attached.staged
+    let line = Ink.of(" ", plain())
+    for i in 0..all.len() {
+        let chip = " ${all[i].icon()} ${truncate(all[i].name, 24)} ${all[i].size} "
+        let left = all.len() - i
+        let more = if i == 0 { "$left staged" } else { " +$left more" }
+        let after = if left > 1 { std.text.str_width(" +${left - 1} more") } else { 0 }
+        if line.width() + std.text.str_width(chip) + after > g.cols { line.push(truncate(more, less(g.cols, line.width())), fg(SUBDUED)); break }
+        if i > 0 { line.push(" ", plain()) }
+        line.push(chip, on(fg(TEXT), BAND))
+    }
+    draw_ink(mut g, 0, y, g.cols, line)
+}

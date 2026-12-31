@@ -1,0 +1,155 @@
+/// The dialog of `/providers`.
+namespace dshblood
+
+fn ask_of(text: str) -> App {
+    let app = App.new("~")
+    app.asked_for(std.json.Cursor.new(std.bytes.of_str(text))) ?? ()
+    app
+}
+
+test "a key is typed or pasted, and is not on the screen" {
+    let app = ask_of("{\"id\":4,\"title\":\"API key\",\"text\":\"Key\",\"typed\":true,\"secret\":true}")
+    assert app.surface() == .Ask
+    let acts: Vec<Act> = []
+    // Enter with nothing typed answers nothing.
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert app.asked.is_some() && app.post.len() == 0
+    app.asked_paste(" sk-1\n")
+    app.key('2', 0, 0, mut acts)
+    let g = terminal.new_grid(60, 20)
+    app.draw(mut g, 0)
+    assert on_screen(g).contains("› •••••") && !on_screen(g).contains("sk-1")
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert app.asked.is_none() && app.post[0].0 == "answer" && app.post[0].1 == ",\"id\":4,\"value\":\"sk-12\""
+}
+
+test "a choice, a link and giving up" {
+    let app = ask_of("{\"id\":5,\"text\":\"Which?\",\"options\":[{\"id\":\"a\",\"label\":\"A\"},{\"id\":\"b\",\"label\":\"B\"}]}")
+    let acts: Vec<Act> = []
+    app.key(terminal.KEY_DOWN, 0, 0, mut acts)
+    app.key(terminal.KEY_DOWN, 0, 0, mut acts)
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert app.post[0].1 == ",\"id\":5,\"value\":\"b\""
+    let link = ask_of("{\"id\":6,\"text\":\"Go on in the browser\",\"url\":\"https://example.com/\"}")
+    link.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    link.key('y', terminal.MOD_CTRL, 0, mut acts)
+    assert acts.len() == 2 && link.asked.is_some()
+    assert acts[0] is .Browse(to) && to == "https://example.com/"
+    assert acts[1] is .Copy(copied) && copied == "https://example.com/"
+    // One that was replaced takes nothing with it.
+    link.asked_for(std.json.Cursor.new(std.bytes.of_str("{\"id\":3,\"gone\":true}"))) ?? ()
+    assert link.asked.is_some()
+    link.key(terminal.KEY_ESCAPE, 0, 0, mut acts)
+    assert link.post[0].1 == ",\"id\":6" && link.surface() == .Composer
+}
+
+test "a form is filled in place, and tells what to do with what every field says" {
+    let app = ask_of("{\"id\":7,\"form\":true,\"more\":true,\"options\":[{\"id\":\"name\",\"label\":\"Name\",\"field\":true,\"value\":\"ab\"},{\"id\":\"kind\",\"label\":\"Kind\",\"detail\":\"x\"}]}")
+    let acts: Vec<Act> = []
+    app.key(terminal.KEY_BACKSPACE, 0, 0, mut acts)
+    app.key('c', 0, 0, mut acts)
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    app.key(terminal.KEY_RIGHT, 0, 0, mut acts)
+    assert app.post[0].1.contains("> kind") && app.post[0].1.contains("ac")
+    // What is typed before the next question belongs to it.
+    app.key('d', 0, 0, mut acts)
+    assert app.post.len() == 1
+    app.asked_for(std.json.Cursor.new(std.bytes.of_str("{\"id\":8,\"typed\":true}"))) ?? ()
+    assert app.asked is .Some(q) && q.input == "d"
+}
+
+test "several are chosen from what matches" {
+    let app = ask_of("{\"id\":9,\"many\":true,\"typed\":true,\"options\":[{\"id\":\"a1\",\"label\":\"a1\"},{\"id\":\"b\",\"label\":\"b\",\"on\":true},{\"id\":\"a2\",\"label\":\"a2\"}]}")
+    let acts: Vec<Act> = []
+    app.key('a', 0, 0, mut acts)
+    app.key('d', terminal.MOD_CTRL, 0, mut acts)
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    app.key('s', terminal.MOD_CTRL, 0, mut acts)
+    assert app.post[0].1.contains("[\\\"b\\\",\\\"a2\\\"]")
+}
+
+test "what is typed while a form closes goes to the prompt" {
+    let app = ask_of("{\"id\":7,\"form\":true,\"more\":true,\"options\":[]}")
+    let acts: Vec<Act> = []
+    app.key('s', terminal.MOD_CTRL, 0, mut acts)
+    app.key('h', 0, 0, mut acts)
+    app.key('i', 0, 0, mut acts)
+    app.key('g', terminal.MOD_CTRL, 0, mut acts)
+    app.asked_paste("?!")
+    app.key('x', 0, 0, mut acts)
+    app.key(terminal.KEY_BACKSPACE, 0, 0, mut acts)
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    app.asked_for(std.json.Cursor.new(std.bytes.of_str("{\"id\":7,\"gone\":true}"))) ?? ()
+    assert app.asked.is_none() && app.draft.text == "hi?!" && !app.help && acts.len() == 0
+}
+
+test "a key from before a question never answers it" {
+    let app = ask_of("{\"id\":7,\"form\":true,\"more\":true,\"options\":[]}")
+    let acts: Vec<Act> = []
+    app.key('s', terminal.MOD_CTRL, 0, mut acts)
+    app.key('n', 0, 0, mut acts)
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    let answers = app.post.len()
+    app.asked_for(std.json.Cursor.new(std.bytes.of_str("{\"id\":8,\"typed\":true}"))) ?? ()
+    assert app.post.len() == answers && app.asked is .Some(now) && now.id == 8 && now.input == "n"
+}
+
+test "enter opens the link of a code that was not typed yet" {
+    let app = ask_of("{\"id\":6,\"text\":\"Paste the code\",\"typed\":true,\"url\":\"https://example.com/\"}")
+    let acts: Vec<Act> = []
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert acts.len() == 1 && app.post.len() == 0
+    app.asked_paste("42")
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert acts.len() == 1 && app.post[0].1 == ",\"id\":6,\"value\":\"42\""
+}
+
+fn waiting_form() -> App {
+    let app = ask_of("{\"id\":7,\"form\":true,\"more\":true,\"options\":[]}")
+    let acts: Vec<Act> = []
+    app.key('s', terminal.MOD_CTRL, 0, mut acts)
+    app
+}
+
+test "a key held while a form is busy never decides the next question" {
+    let app = waiting_form()
+    let acts: Vec<Act> = []
+    app.key(terminal.KEY_DOWN, 0, 0, mut acts)
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    app.asked_for(std.json.Cursor.new(std.bytes.of_str("{\"id\":8,\"more\":true,\"options\":[{\"id\":\"\",\"label\":\"No\"},{\"id\":\"yes\",\"label\":\"Yes\"}]}"))) ?? ()
+    assert app.asked is .Some(q) && q.id == 8 && q.at == 0 && !q.waits && app.post.len() == 1
+}
+
+test "text pasted or typed while a form closes is all kept, and nothing else happens" {
+    let app = waiting_form()
+    let acts: Vec<Act> = []
+    app.key('w', 0, 0, mut acts)
+    app.key('?', 0, 0, mut acts)
+    app.key('g', terminal.MOD_CTRL, 0, mut acts)
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    app.asked_paste(" pasted")
+    app.asked_for(std.json.Cursor.new(std.bytes.of_str("{\"id\":7,\"gone\":true}"))) ?? ()
+    assert app.draft.text == "w? pasted" && acts.len() == 0 && !app.help && app.surface() == .Composer
+}
+
+test "a form that is busy says so, and ctrl+c tells the plugin that it was left" {
+    let app = waiting_form()
+    let g = terminal.new_grid(60, 20)
+    let since = if app.asked is .Some(q) { q.since } else { 0 }
+    app.draw(mut g, since)
+    assert !on_screen(g).contains("working") && app.asked_tick(since) > since
+    app.draw(mut g, since + SECOND_NS)
+    assert on_screen(g).contains("working…") && on_screen(g).contains("ctrl+c leave") && app.asked_tick(since + SECOND_NS) == 0
+    let acts: Vec<Act> = []
+    app.key('c', terminal.MOD_CTRL, 0, mut acts)
+    assert app.asked.is_none() && app.post[1].1 == ",\"id\":7,\"left\":true"
+}
+
+test "a line has a limit, and an empty field stays where it is" {
+    let app = ask_of("{\"id\":7,\"form\":true,\"options\":[{\"id\":\"name\",\"label\":\"Name\",\"field\":true}]}")
+    let acts: Vec<Act> = []
+    app.key(terminal.KEY_BACKSPACE, 0, 0, mut acts)
+    assert app.post.len() == 0
+    app.asked_paste("x".repeat(5000))
+    assert app.asked is .Some(q) && q.rows[0].value == "" && q.notice.contains("too long")
+}

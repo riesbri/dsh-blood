@@ -1,0 +1,195 @@
+/// The panel that asks before a tool runs. It takes the composer's place until it is answered.
+namespace dshblood
+
+/// What Harness wants to run.
+pub struct Request { id: str, call: str, tool: str, reason: str, session: str }
+
+/// Keys count only after a panel was on screen and the keyboard then rested, so a key typed before
+/// it appeared cannot answer anything.
+@derive(Copy)
+pub struct Guard { quiet_from: u64, armed: bool }
+
+pub fn Guard.new() -> Guard { Guard { quiet_from: 0, armed: false } }
+
+pub fn Guard.shown(mut g: Guard, now: u64) { if g.quiet_from == 0 { g.quiet_from = now } }
+
+/// Whether a key pressed now counts. One that does not starts the rest again.
+pub fn Guard.open(mut g: Guard, now: u64) -> bool {
+    if g.armed { return true }
+    g.armed = g.quiet_from > 0 && now >= g.quiet_from + REST_NS
+    if !g.armed && g.quiet_from > 0 { g.quiet_from = now }
+    g.armed
+}
+
+pub struct Ask {
+    of: Request
+    /// A subagent asks.
+    child: bool
+    yes: bool
+    guard: Guard
+    top: u64
+    page: u64
+    details: Vec<Detail>
+    rows: Block
+    width: u64
+    /// Part of the call is out of sight.
+    cramped: bool
+}
+
+/// One line of the call, and what stands before it.
+priv struct Detail { lead: str, line: Ink }
+
+/// Longer than the pauses in ordinary typing.
+priv const REST_NS: u64 = 500_000_000
+/// The tool's row, a blank row, both choices and the hint.
+priv const CHROME_ROWS: u64 = 4
+
+/// What the screen would drop or act on is written out, since nobody should allow what they cannot see.
+priv fn plainly(text: str) -> str {
+    let out = ""
+    for c in std.text.escape_term_hazards(text).chars() {
+        let n: u32 = c
+        if is_invisible(c) { out.push("\\u{${std.text.fmt_hex_u64(n.to_u64(), 1)}}") } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+priv fn block(mut k: Vec<Detail>, text: str, style: terminal.Style, lead: str) {
+    let shown = text.replace("\t", "    ")
+    let first = true
+    for line in (if shown.ends_with("\n") { shown[0..shown.len() - 1].clone() } else { shown }).split("\n") {
+        k.push(Detail { lead: if first { lead.clone() } else { spaces(std.text.str_width(lead)) }, line: Ink.of(plainly(line), style) })
+        first = false
+    }
+}
+
+/// The whole call: its target, what an edit removes and adds, then every other argument.
+priv fn detail(mut k: Vec<Detail>, arguments: str) {
+    let args = std.json.Value.parse(arguments) ?? std.json.Value.from_u64(0)
+    if !args.is_object() { if arguments.trim().len() > 0 { block(mut k, arguments, fg(TEXT), "") }; return }
+    let used: Vec<str> = []
+    for key in TARGET_KEYS {
+        if key != "description" && used.len() == 0 && text_at(args, key) is .Some(text) {
+            block(mut k, text, fg(TEXT), "")
+            used.push(key.clone())
+        }
+    }
+    for (keys, color, lead) in [(["old_string", "old_str", ""], BAD, "- "), (["new_string", "new_str", "content"], GOOD, "+ ")] {
+        for key in keys {
+            let .Some(text) = text_at(args, key) else { continue }
+            used.push(key.clone())
+            if text.len() > 0 { for line in text.split("\n") { block(mut k, line, fg(color), lead) } }
+        }
+    }
+    let .Object { keys, .. } = args else { return }
+    let names: Vec<str> = []
+    for i in 0..args.len() { names.push(keys[i].clone()) }
+    names.sort()
+    for key in names {
+        if one_of(key, used) { continue }
+        let value = text_at(args, key) ?? (if args.get_view(key) is .Some(v) { v.encode() } else { "" })
+        if value.contains("\n") {
+            block(mut k, "${plainly(key)}:", fg(MUTED), "")
+            block(mut k, value, fg(SUBDUED), "  ")
+        } else {
+            block(mut k, value, fg(SUBDUED), "${plainly(key)}: ")
+        }
+    }
+}
+
+/// Without the call's details **No** is chosen, so Enter never allows a call unseen.
+pub fn Ask.new(move of: Request, arguments: Option<str>, child: bool) -> Ask {
+    let k: Vec<Detail> = []
+    // The selection must reflect what was actually shown, not whether a string existed.
+    let detailed = false
+    if arguments is .Some(a) {
+        let before = k.len()
+        detail(mut k, a)
+        detailed = k.len() > before
+    } else {
+        block(mut k, "Harness did not show this call's details here.", fg(WARN), "")
+    }
+    if of.reason.len() > 0 { block(mut k, of.reason, with(fg(SUBDUED), terminal.ATTR_ITALIC), "reason: ") }
+    Ask {
+        of, child, yes: detailed,
+        guard: Guard.new(), top: 0, page: 0, details: k, rows: Block.new(), width: 0, cramped: false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Wait, Allow, Reject, Cancel }
+
+pub fn Ask.key(mut a: Ask, code: u32, now: u64) -> Verdict {
+    if code == terminal.KEY_ESCAPE { return .Cancel }
+    if !a.guard.open(now) { return .Wait }
+    if code == terminal.KEY_ENTER { return if a.yes { .Allow } else { .Reject } }
+    if code == terminal.KEY_UP { a.yes = true }
+    else if code == terminal.KEY_DOWN { a.yes = false }
+    else if code == terminal.KEY_PAGE_UP { a.scroll(false, a.page) }
+    else if code == terminal.KEY_PAGE_DOWN { a.scroll(true, a.page) }
+    .Wait
+}
+
+/// Moves through a call too long for the panel; drawing stops it at the end.
+pub fn Ask.scroll(mut a: Ask, down: bool, rows: u64) {
+    let step = std.num.max<u64>(rows, 2) - 1
+    a.top = if down { a.top + step } else { less(a.top, step) }
+}
+
+priv fn Ask.layout(mut a: Ask, width: u64) {
+    if a.width == width { return }
+    a.width = width
+    a.rows = Block.new()
+    for d in a.details {
+        let _ = wrap(mut a.rows, d.line, width, Ink.of(d.lead, fg(MUTED)), Ink.of(spaces(std.text.str_width(d.lead)), plain()))
+    }
+}
+
+/// The rows the panel wants, borders included.
+pub fn Ask.height(mut a: Ask, cols: u64) -> u64 {
+    a.layout(cols - 4)
+    a.rows.height() + CHROME_ROWS + 2
+}
+
+pub fn Ask.draw(mut a: Ask, mut g: terminal.Grid, mut spots: Spots, y: u64, height: u64) {
+    let cols = g.cols
+    let width = cols - 4
+    a.layout(width)
+    spots.clear()
+    frame(mut g, mut spots, area_of(0, y, cols, height), WARN, bold(fg(WARN)), "Permission", "", [("↑↓", " select"), ("enter", " confirm"), ("esc", " cancel")])
+    let inner = height - 2
+    // A tight panel gives up the blank row, then the call.
+    let spacer = inner > 5
+    let room = less(inner, 3 + (if spacer { 1 } else { 0 }))
+    let total = a.rows.height()
+    let head = Ink.of("Allow ", bold(fg(TEXT)))
+    head.push(plainly(a.of.tool), bold(fg(ACCENT)))
+    head.push("?", bold(fg(TEXT)))
+    if a.child { head.push("  (from a subagent)", fg(MUTED)) }
+    let at = y + 2
+    // What is only partly in sight is allowed only by choosing that.
+    let cramped = total > room
+    if cramped && !a.cramped { a.yes = false }
+    a.cramped = cramped
+    let cue = ""
+    a.page = room
+    if total <= room { a.top = 0 } else if room > 0 {
+        a.page = std.num.max<u64>(room - 1, 1)
+        a.top = std.num.min<u64>(a.top, total - a.page)
+        cue = "rows ${a.top + 1}–${a.top + a.page} of $total · pgup/pgdn"
+    }
+    if cue.len() > 0 && room == 1 { head.push("  $cue", fg(WARN)) }
+    draw_ink(mut g, 2, y + 1, width, head)
+    for i in 0..std.num.min<u64>(a.page, total) { a.rows.draw_in(mut g, mut spots, a.top + i, Window { x: 2, y: at + i, cols: width, page: 1, top: 0, total: 1 }) }
+    at += if total <= room { total } else { room }
+    if cue.len() > 0 && room > 1 { let _ = terminal.put_str_clipped(mut g, 2, at - 1, width, cue, fg(WARN)) }
+    if spacer { at += 1 }
+    for (chosen, label) in [(a.yes, "Yes"), (!a.yes, "No")] {
+        let line = pointer(chosen)
+        let name = terminal.Style { fg: TEXT, ..ground(chosen) }
+        line.push(label, if chosen { bold(name) } else { name })
+        fill(mut g, 2, at, width, line, ground(chosen))
+        spots.add(2, at, width, .Row(if label == "Yes" { 0 } else { 1 }), mark(label))
+        at += 1
+    }
+}

@@ -1,0 +1,651 @@
+/// Markdown to rows, with dshrs's look.
+namespace dshblood
+
+priv struct Table { rows: Vec<Vec<Ink>>, aligns: Vec<md.Align> }
+
+/// A column of a table is not made narrower than this; rows become lists of values instead.
+priv const NARROW: u64 = 8
+
+priv struct Renderer {
+    first: Ink
+    rest: Ink
+    width: u64
+    /// Text of the open block.
+    ink: Ink
+    styles: Vec<terminal.Style>
+    /// The next number of each open ordered list; `None` for bullets.
+    lists: Vec<Option<u64>>
+    quotes: u64
+    bullet: str
+    gap: bool
+    /// The open link's target, and where its text starts in `ink`.
+    link: Option<str>
+    link_from: u64
+    base: u64
+    tail: bool
+    raw_ended: bool
+    mark: Place
+    keep: Place
+    back: CodeCheck
+    resume: bool
+    matched: bool
+    next: CodeCheck
+    next_keep: Place
+    finish_events: u64
+    tail_code: bool
+    code_lines: u64
+}
+
+/// What an open fence was laid out with, so complete lines can be kept when more text arrives.
+priv struct CodeCheck {
+    active: bool
+    width: u64
+    lang: str
+    first: Ink
+    rest: Ink
+    hit: u16
+    block: u64
+    done: u64
+    len: u64
+}
+
+priv fn CodeCheck.none() -> CodeCheck {
+    CodeCheck { active: false, width: 0, lang: "", first: Ink.new(), rest: Ink.new(), hit: 0, block: 0, done: 0, len: 0 }
+}
+
+priv fn CodeCheck.duplicate(c: CodeCheck) -> CodeCheck {
+    CodeCheck { active: c.active, width: c.width, lang: c.lang.clone(), first: c.first.clone(), rest: c.rest.clone(), hit: c.hit, block: c.block, done: c.done, len: c.len }
+}
+
+/// How much of a reply that is still arriving is laid out for good: the finished blocks up to byte
+/// `len`, which end at `mark`, and the complete lines of an open code fence kept from `keep`.
+pub struct Flow {
+    len: u64
+    mark: Place
+    gap: bool
+    /// The text defines links, which can change what came before, so it is laid out whole.
+    whole: bool
+    check: CodeCheck
+    keep: Place
+    seen: u64
+    code_lines: u64
+}
+
+pub fn Flow.new() -> Flow {
+    let none = Place { text: 0, segs: 0, rows: 0 }
+    Flow { len: 0, mark: none, gap: false, whole: false, check: CodeCheck.none(), keep: none, seen: 0, code_lines: 0 }
+}
+
+/// Makes `src` all that `out` holds, its first row led by `first` and the others by `rest`.
+pub fn markdown(mut out: Block, src: str, width: u64, first: Ink, rest: Ink) {
+    let flow = Flow.new()
+    flow.whole = true
+    flow.lay(mut out, src, width, first, rest)
+}
+
+/// Brings `out` up to date with `src`, which has only grown since the last call. Only the blocks that
+/// were unfinished then are laid out again.
+pub fn Flow.lay(mut flow: Flow, mut out: Block, src: str, width: u64, first: Ink, rest: Ink) {
+    if src.len() < flow.len { flow = Flow.new() }
+    if flow.check.active && src.len() <= flow.seen {
+        flow.check.active = false
+        flow.keep = flow.mark
+    }
+    if !flow.whole && defines_links(src[flow.len..src.len()]) {
+        flow = Flow.new()
+        flow.whole = true
+    }
+    if !flow.whole && flow.check.active
+        && (flow.check.width != width || !flow.check.first.same(first) || !flow.check.rest.same(rest)) {
+        flow.check.active = false
+        flow.keep = flow.mark
+    }
+    out.rewind(if flow.check.active { flow.keep } else { flow.mark })
+    let raw_ended = src.len() > 0 && (src.byte(src.len() - 1) == '\n' || src.byte(src.len() - 1) == '\r')
+    let r = Renderer {
+        first: first.clone(), rest: rest.clone(), width, ink: Ink.new(), styles: [fg(TEXT)], lists: [],
+        quotes: 0, bullet: "", gap: flow.gap, link: .None, link_from: 0,
+        base: flow.len, tail: false, raw_ended, mark: flow.mark, keep: flow.keep,
+        back: CodeCheck.duplicate(flow.check), resume: flow.check.active, matched: false,
+        next: CodeCheck.none(), next_keep: flow.keep, finish_events: 0, tail_code: false, code_lines: flow.code_lines,
+    }
+    let stream = md.EventStream.new(.Document)
+    let base = flow.len
+    if !flow.whole {
+        // Without definitions no block waits for the end of the text.
+        let start = stream.begin_index()
+        stream.rewind(move start)
+    }
+    stream.feed(src[base..src.len()], |batch, mut inlines| {
+        if r.resume {
+            out.rewind(flow.mark)
+            r.resume = false
+            flow.check.active = false
+            flow.keep = flow.mark
+        }
+        for i in 0..batch.events.len { r.block(mut out, batch, i, mut inlines) }
+        if !flow.whole && batch.sources.len > 0 {
+            flow.len = base + batch.sources[batch.sources.len - 1].end
+            flow.mark = out.mark()
+            flow.gap = r.gap
+            flow.check.active = false
+            flow.keep = flow.mark
+            r.next.active = false
+        }
+    })
+    r.tail = true
+    stream.finish(|batch, mut inlines| {
+        r.finish_events += batch.events.len
+        if r.resume && !(batch.events.len == 1 && just_code(batch)) {
+            out.rewind(flow.mark)
+            r.resume = false
+            flow.check.active = false
+            flow.keep = flow.mark
+        }
+        for i in 0..batch.events.len { r.block(mut out, batch, i, mut inlines) }
+    })
+    if !flow.whole && r.tail_code && r.finish_events == 1 && r.next.active {
+        flow.check = r.next
+        flow.keep = r.next_keep
+    } else {
+        flow.check.active = false
+        flow.keep = flow.mark
+    }
+    if r.resume {
+        out.rewind(flow.mark)
+        r.resume = false
+        flow.check.active = false
+        flow.keep = flow.mark
+    }
+    flow.seen = src.len()
+    flow.code_lines = r.code_lines
+    if out.height() == 0 {
+        out.put_ink(first)
+        out.end_row()
+    }
+}
+
+priv fn just_code(batch: md.Batch) -> bool {
+    if batch.events.len != 1 { return false }
+    match batch.events[0] { .Code { .. } => true, _ => false }
+}
+
+/// What leads the first row of a reply, and the others.
+pub fn reply_leads() -> (Ink, Ink) { (Ink.of("● ", fg(ACCENT)), Ink.of("  ", plain())) }
+
+/// A whole reply, as the transcript shows it.
+pub fn lay_reply(mut out: Block, text: str, width: u64) {
+    let (first, rest) = reply_leads()
+    markdown(mut out, text, width, first, rest)
+}
+
+/// Whether `text` may hold a link definition: a line that starts with a label in brackets and a `:`.
+priv fn defines_links(text: str) -> bool {
+    let n = text.len()
+    let from: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    while from < n {
+        let at = from
+        while at < n {
+            let b = text.byte(at)
+            if !(b == ' ' || b == '\t' || b == '>' || b == '-' || b == '*' || b == '+' || b == '.' || b == ')' || (b >= '0' && b <= '9')) { break }
+            at += 1
+        }
+        if at < n && text.byte(at) == '[' {
+            // A label may go on over lines, but holds no bracket that is not escaped.
+            at += 1
+            while at < n && text.byte(at) != '[' && text.byte(at) != ']' { at += if text.byte(at) == '\\' { 2 } else { 1 } }
+            if at + 1 < n && text.byte(at) == ']' && text.byte(at + 1) == ':' { return true }
+        }
+        // A line may also end in a carriage return alone.
+        let end = std.bytes.find_byte(text, from, n, 10)
+        from = std.bytes.find_byte(text, from, end, 13) + 1
+    }
+    false
+}
+
+priv fn text_of(bytes: [u8]) -> str { std.text.from_utf8_slice(bytes) ?? "" }
+
+priv fn Renderer.style(r: Renderer) -> terminal.Style { r.styles[r.styles.len() - 1] }
+
+priv fn Renderer.pop(mut r: Renderer) { let _ = r.styles.pop() ?? fg(TEXT) }
+
+/// What leads a row of the open block: gutter, quote bars, list indent.
+priv fn Renderer.lead(r: Renderer, out: Block, first: bool) -> Ink {
+    let lead = if out.height() == 0 { r.first.clone() } else { r.rest.clone() }
+    for _ in 0..r.quotes { lead.push("▎ ", fg(CHROME)) }
+    let depth = r.lists.len()
+    if depth == 0 { return lead }
+    lead.push(spaces((depth - 1) * 2), plain())
+    if first && r.bullet.len() > 0 { lead.push(r.bullet, fg(SUBDUED)) } else { lead.push(spaces(r.bullet_width()), plain()) }
+    lead
+}
+
+priv fn Renderer.rest_lead(r: Renderer) -> Ink {
+    let lead = r.rest.clone()
+    for _ in 0..r.quotes { lead.push("▎ ", fg(CHROME)) }
+    let depth = r.lists.len()
+    if depth > 0 { lead.push(spaces((depth - 1) * 2 + r.bullet_width()), plain()) }
+    lead
+}
+
+priv fn Renderer.bullet_width(r: Renderer) -> u64 {
+    if r.lists.len() == 0 { return 0 }
+    match r.lists[r.lists.len() - 1] {
+        .Some(next) => {
+            let wide = "$next. ".len()
+            if wide > 3 { wide } else { 3 }
+        },
+        .None => 2,
+    }
+}
+
+priv fn Renderer.open(mut r: Renderer, mut out: Block) {
+    if r.gap && out.height() > 0 { out.end_row() }
+    r.gap = false
+}
+
+priv fn Renderer.flush(mut r: Renderer, mut out: Block) {
+    if r.ink.text.len() == 0 { return }
+    r.open(mut out)
+    let lead = r.lead(out, true)
+    let rest = r.rest_lead()
+    let _ = wrap(mut out, r.ink, r.width, lead, rest)
+    r.ink.clear()
+    r.bullet = ""
+}
+
+/// Writes `ink` as rows of their own, without the list marker.
+priv fn Renderer.line(mut r: Renderer, mut out: Block, ink: Ink) {
+    let lead = r.lead(out, false)
+    let rest = r.rest_lead()
+    let _ = wrap(mut out, ink, r.width, lead, rest)
+}
+
+priv fn Renderer.inline(mut r: Renderer, mut out: Block, ev: md.Inline) {
+    let style = r.style()
+    match ev {
+        .Text { text } => r.ink.push(text_of(text), style),
+        .Code { text } => r.ink.push(text_of(text), tint(style, CODE)),
+        .Html { text } => r.ink.push(text_of(text), tint(style, SUBDUED)),
+        .Autolink { text, .. } => r.ink.push(text_of(text), with(tint(style, LINK), terminal.ATTR_UNDERLINE)),
+        .Open { tag } => r.styles.push(match tag {
+            .Em => with(style, terminal.ATTR_ITALIC),
+            .Strong => bold(style),
+            .Del => with(style, terminal.ATTR_STRIKE),
+        }),
+        .Close { .. } => r.pop(),
+        .Link { dest, .. } => {
+            r.link = .Some(text_of(dest))
+            r.link_from = r.ink.text.len()
+            r.styles.push(with(tint(style, LINK), terminal.ATTR_UNDERLINE))
+        },
+        .Image { dest, .. } => {
+            r.ink.push("[image] ", fg(SUBDUED))
+            r.link = .Some(text_of(dest))
+            r.link_from = r.ink.text.len()
+            r.styles.push(tint(style, SUBDUED))
+        },
+        .EndLink | .EndImage => {
+            r.pop()
+            let url = (r.link ?? "").clone()
+            r.link = .None
+            let from = if r.link_from <= r.ink.text.len() { r.link_from } else { r.ink.text.len() }
+            let same = r.ink.text[from..r.ink.text.len()] == url
+            if !same && url.len() > 0 && !url.starts_with("#") {
+                r.ink.push(" (", fg(MUTED))
+                r.ink.push(url, with(fg(LINK), terminal.ATTR_UNDERLINE))
+                r.ink.push(")", fg(MUTED))
+            }
+        },
+        .Break { kind } => if kind is .Hard { r.flush(mut out) } else { r.ink.push(" ", style) },
+    }
+}
+
+priv fn Renderer.block(mut r: Renderer, mut out: Block, batch: md.Batch, i: u64, mut inlines: md.Inlines) {
+    match batch.events[i] {
+        .Quote { count } => {
+            r.flush(mut out)
+            r.quotes += count
+            r.styles.push(with(tint(r.style(), SUBDUED), terminal.ATTR_ITALIC))
+        },
+        .EndQuote { count } => {
+            r.flush(mut out)
+            r.pop()
+            r.quotes -= count
+            r.gap = true
+        },
+        .Item { kind, position, task } => {
+            r.flush(mut out)
+            if position is .First { .. } {
+                if r.lists.len() == 0 { r.open(mut out) }
+                r.lists.push(if kind is .Ordered { start } { .Some(start) } else { .None })
+            }
+            r.start_item(task)
+        },
+        .EndItem => r.flush(mut out),
+        .EndList { count, .. } => {
+            r.flush(mut out)
+            for _ in 0..count { let _ = r.lists.pop() ?? .None }
+            if r.lists.len() == 0 { r.gap = true }
+        },
+        .Heading { level, text } => {
+            r.flush(mut out)
+            r.styles.push(if level <= 2 { bold(fg(ACCENT)) } else { bold(fg(TEXT)) })
+            inlines.parse(text.slice(batch.text), |ev| { r.inline(mut out, ev) })
+            r.pop()
+            r.flush(mut out)
+            r.gap = true
+        },
+        .Para { text, .. } => {
+            inlines.parse(text.slice(batch.text), |ev| { r.inline(mut out, ev) })
+            r.flush(mut out)
+            if r.lists.len() == 0 { r.gap = true }
+        },
+        .Rule => {
+            r.flush(mut out)
+            r.open(mut out)
+            let used = r.lead(out, false).width()
+            let room = if r.width > used { r.width - used } else { 0 }
+            r.line(mut out, Ink.of(repeat("─", if room < 48 { room } else { 48 }), fg(MUTED)))
+            r.gap = true
+        },
+        .Code { info, text } => {
+            r.flush(mut out)
+            let block = r.base + batch.sources[i].start
+            r.code(mut out, text_of(info.slice(batch.text)), text_of(text.slice(batch.text)), block)
+        },
+        .Raw { text } => {
+            r.ink.push(text_of(text.slice(batch.text)).trim(), tint(r.style(), SUBDUED))
+            r.flush(mut out)
+            r.gap = true
+        },
+        .Table { text, layout } => {
+            r.flush(mut out)
+            let body = text.slice(batch.text)
+            let table = Table { rows: [], aligns: [] }
+            let head: Vec<Ink> = []
+            for c in layout.start..layout.end {
+                let column = batch.columns[c]
+                table.aligns.push(column.align)
+                head.push(r.cell(mut out, column.cell.slice(body), bold(fg(TEXT)), mut inlines))
+            }
+            table.rows.push(move head)
+            let from = layout.body
+            while from < body.len {
+                let end = std.bytes.find_byte(body, from, body.len, 10)
+                let line = body[from..end]
+                let spans: Vec<md.Span> = []
+                md.split_table_row(line, mut spans)
+                let row: Vec<Ink> = []
+                for s in spans { if row.len() < table.aligns.len() { row.push(r.cell(mut out, s.slice(line), fg(TEXT), mut inlines)) } }
+                if spans.len() > 0 { table.rows.push(move row) }
+                from = end + 1
+            }
+            r.table(mut out, table)
+        },
+    }
+}
+
+priv fn Renderer.start_item(mut r: Renderer, task: md.TaskState) {
+    let depth = r.lists.len()
+    match r.lists[depth - 1] {
+        .Some(next) => {
+            r.bullet = "$next. "
+            if r.bullet.len() < 3 { r.bullet.push(" ") }
+            r.lists[depth - 1] = .Some(next + 1)
+        },
+        .None => { r.bullet = if depth > 1 { "◦ " } else { "• " } },
+    }
+    match task {
+        .Checked => r.ink.push("☑ ", fg(GOOD)),
+        .Unchecked => r.ink.push("☐ ", fg(SUBDUED)),
+        .None => (),
+    }
+}
+
+priv fn Renderer.code_line(mut r: Renderer, mut out: Block, mut line: Ink, text: str, from: u64, stop: u64, lang: str, rest: Ink) {
+    line.clear()
+    let shown = text[from..stop].clone().replace("\t", "    ")
+    highlight(mut line, shown, lang)
+    let lead = r.lead(out, false)
+    lead.push("│ ", fg(CHROME))
+    // What wraps goes on under the line's own indentation, if that leaves room for it.
+    let indent: u64 = 0
+    while indent < shown.len() && shown.byte(indent) == ' ' { indent += 1 }
+    let under = rest.clone()
+    under.push(spaces(std.num.min<u64>(indent, less(r.width, rest.width()) / 2)), plain())
+    let _ = wrap(mut out, line, r.width, lead, under)
+    r.code_lines += 1
+}
+
+priv fn Renderer.code(mut r: Renderer, mut out: Block, info: str, text: str, block: u64) {
+    let lang = info.split(",")[0].trim()
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '\n' { end -= 1 }
+    let hit = out.hit
+    let top = r.quotes == 0 && r.lists.len() == 0
+    let back = r.back
+    let can_resume = r.tail && top && r.resume && back.active
+        && back.width == r.width && back.lang == lang && back.block == block && back.hit == hit
+        && back.first.same(r.first) && back.rest.same(r.rest)
+        && text.len() >= back.done && text.len() >= back.len
+    if r.resume && !can_resume {
+        out.rewind(r.mark)
+        r.resume = false
+    }
+    let next = CodeCheck.none()
+    let last_done: u64 = 0
+    let last_keep = r.keep
+    let stable = false
+    let at: u64 = 0
+    if can_resume {
+        r.resume = false
+        r.matched = true
+        r.gap = false
+        next = CodeCheck.duplicate(back)
+        last_done = back.done
+        last_keep = r.keep
+        stable = true
+        at = back.done
+    } else {
+        r.open(mut out)
+        if lang.len() > 0 {
+            // Only a label: it is not copied with the code.
+            let lead = r.lead(out, false)
+            lead.push(truncate(lang, less(r.width, lead.width())), fg(MUTED))
+            out.put_ink(lead)
+            out.end_quiet(0)
+        }
+        if r.tail && top {
+            next = CodeCheck { active: false, width: r.width, lang: lang.clone(), first: r.first.clone(), rest: r.rest.clone(), hit, block, done: 0, len: 0 }
+        }
+    }
+    let line = Ink.new()
+    let rest = r.rest_lead()
+    rest.push("│ ", fg(CHROME))
+    loop {
+        if at > end { break }
+        let stop = std.bytes.find_byte(text, at, end, 10)
+        r.code_line(mut out, mut line, text, at, stop, lang, rest)
+        let last = stop >= end
+        if text.len() > 0 && !(last && !r.raw_ended) {
+            last_done = if stop < text.len() && text.byte(stop) == '\n' { stop + 1 } else { stop }
+            last_keep = out.mark()
+            stable = true
+        }
+        if last { break }
+        at = stop + 1
+    }
+    if r.tail && top && text.len() > 0 && stable {
+        next.active = true
+        next.done = last_done
+        next.len = text.len()
+        r.next = next
+        r.next_keep = last_keep
+        r.tail_code = true
+    }
+    r.gap = true
+}
+
+/// A cell in its styles. Of a link only the words show.
+priv fn Renderer.cell(mut r: Renderer, mut out: Block, cell: [u8], style: terminal.Style, mut inlines: md.Inlines) -> Ink {
+    r.styles.push(style)
+    inlines.parse_cell(cell, |ev| {
+        match ev {
+            .Break { .. } => r.ink.push(" ", r.style()),
+            .EndLink | .EndImage => { r.pop(); r.link = .None },
+            _ => r.inline(mut out, ev),
+        }
+    })
+    r.pop()
+    std.mem.replace(mut r.ink, Ink.new())
+}
+
+/// The width of the longest word in `text` that holds a web address, which opens only in one piece.
+priv fn address_width(text: str) -> u64 {
+    let most: u64 = 0
+    if text.contains("://") {
+        for word in text.split(" ") { if word.contains("://") { most = std.num.max<u64>(most, std.text.str_width(word)) } }
+    }
+    most
+}
+
+priv fn capped(width: u64, least: u64, cap: u64) -> u64 { std.num.max<u64>(least, std.num.min<u64>(width, cap)) }
+
+/// Makes the widest columns narrower until all take `room`, but none less than `least` says. False if they cannot.
+priv fn shrink(mut widths: Vec<u64>, least: [u64], room: u64) -> bool {
+    let total: u64 = 0
+    let floor: u64 = 0
+    let cap: u64 = 0
+    for c in 0..widths.len() {
+        total += widths[c]
+        floor += least[c]
+        cap = std.num.max<u64>(cap, widths[c])
+    }
+    if total <= room { return true }
+    if floor > room { return false }
+    cap = std.num.min<u64>(cap, room)
+    loop {
+        total = 0
+        for c in 0..widths.len() { total += capped(widths[c], least[c], cap) }
+        if total <= room { break }
+        cap -= 1
+    }
+    // What is left over goes to the first columns that can use it.
+    for c in 0..widths.len() {
+        let w = capped(widths[c], least[c], cap)
+        if total < room && w < widths[c] && w == cap { w += 1; total += 1 }
+        widths[c] = w
+    }
+    true
+}
+
+priv fn Renderer.table(mut r: Renderer, mut out: Block, table: Table) {
+    let columns = table.aligns.len()
+    let widths: Vec<u64> = Vec.filled<u64>(columns, 0)
+    let least: Vec<u64> = Vec.filled<u64>(columns, NARROW)
+    for row in table.rows {
+        for c in 0..row.len() {
+            widths[c] = std.num.max<u64>(widths[c], row[c].width())
+            least[c] = std.num.max<u64>(least[c], address_width(row[c].text))
+        }
+    }
+    for c in 0..columns { least[c] = std.num.min<u64>(least[c], widths[c]) }
+    let between = less(columns, 1) * 3
+    let room = less(r.width, r.lead(out, false).width())
+    r.open(mut out)
+    r.gap = true
+    if between > room || !shrink(mut widths, least, room - between) { r.records(mut out, table); return }
+    let none = Ink.new()
+    for i in 0..table.rows.len() {
+        let style = if i == 0 { bold(fg(TEXT)) } else { fg(TEXT) }
+        let cells = table.rows[i].len()
+        // Each cell is laid out by itself, and its rows are then put beside those of the others.
+        let laid = Block.new()
+        let tops: Vec<u64> = [0]
+        let high: u64 = 1
+        for c in 0..cells {
+            high = std.num.max<u64>(high, wrap(mut laid, table.rows[i][c], widths[c], none, none))
+            tops.push(laid.height())
+        }
+        // Where the pieces of the cells are is noted, so that a cell can be found and copied whole.
+        let tall = Tall { top: out.height(), high, first: out.pieces.len(), cells, len: 0 }
+        if high > 1 { for _ in 0..cells * high { out.pieces.push(CellRow { from: 0, to: 0, gap: 0, gap_end: 0, at: 0, col: 0 }) } }
+        for y in 0..high {
+            let lead = r.lead(out, false)
+            let col = lead.width()
+            out.put_ink(lead)
+            for c in 0..cells {
+                if c > 0 { out.put(" │ ", fg(MUTED)) }
+                let row = tops[c] + y
+                let there = row < tops[c + 1]
+                let from: u64 = if !there || row == 0 { 0 } else { laid.rows[row - 1].end.to_u64() }
+                let to: u64 = if there { laid.rows[row].end.to_u64() } else { 0 }
+                let pad = widths[c]
+                for k in from..to { pad = less(pad, std.text.str_width(laid.text[laid.segs[k].start..laid.segs[k].end])) }
+                let left = match table.aligns[c] { .Right => pad, .Center => pad / 2, _ => 0 }
+                let right = if left > 0 || c + 1 < cells { pad - left } else { 0 }
+                out.pad(left, style)
+                let start = out.text.len()
+                for k in from..to { let seg = laid.segs[k]; out.put(laid.text[seg.start..seg.end], seg.style) }
+                if high > 1 { out.pieces[tall.first + c * high + y] = CellRow { from: start, to: out.text.len(), gap: 0, gap_end: 0, at: 0, col } }
+                out.pad(right, style)
+                col += widths[c] + 3
+            }
+            out.end_row_at(lead.width())
+            if high > 1 { out.keep_gaps(tall, y, laid, tops) }
+        }
+        if high > 1 { out.end_tall(tall) }
+        if i == 0 {
+            let rule = ""
+            for c in 0..columns {
+                if c > 0 { rule.push("─┼─") }
+                rule.push(repeat("─", widths[c]))
+            }
+            r.line(mut out, Ink.of(rule, fg(MUTED)))
+        }
+    }
+}
+
+/// Keeps the white space that wrapping dropped after row `y` of each cell in the text, as `emit` does.
+priv fn Block.keep_gaps(mut b: Block, t: Tall, y: u64, laid: Block, tops: [u64]) {
+    for c in 0..t.cells {
+        let i = t.first + c * t.high + y
+        b.pieces[i].gap = b.text.len()
+        if tops[c] + y < tops[c + 1] && laid.dropped(tops[c] + y) is .Some((from, to)) { b.text.push(laid.text[from..to]) }
+        b.pieces[i].gap_end = b.text.len()
+    }
+}
+
+/// Ends a table row that wrapped, once all its pieces are known.
+priv fn Block.end_tall(mut b: Block, t: Tall) {
+    let at: u64 = 0
+    for i in 0..t.cells * t.high {
+        // One byte is between two cells.
+        if i > 0 && i % t.high == 0 { at += 1 }
+        let p = b.pieces[t.first + i]
+        b.pieces[t.first + i].at = at
+        at += p.to - p.from + p.gap_end - p.gap
+    }
+    b.talls.push(Tall { len: at, ..t })
+}
+
+/// A table without room for its columns: every value on a line of its own, after its column's name.
+priv fn Renderer.records(mut r: Renderer, mut out: Block, table: Table) {
+    let rest = r.rest_lead()
+    rest.push("  ", plain())
+    // While only the head is there, it is all there is to show.
+    let only = table.rows.len() == 1
+    let from: u64 = if only { 0 } else { 1 }
+    for i in from..table.rows.len() {
+        if i > 1 { out.end_row() }
+        for c in 0..table.rows[i].len() {
+            let ink = table.rows[0][c].clone()
+            if !only {
+                if ink.text.len() > 0 { ink.push(": ", bold(fg(TEXT))) }
+                ink.push_ink(table.rows[i][c])
+            }
+            let _ = wrap(mut out, ink, r.width, r.lead(out, false), rest)
+        }
+    }
+}

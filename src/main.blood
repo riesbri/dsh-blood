@@ -1,0 +1,408 @@
+/// `dshblood` runs on DeepSeek Harness; `dshblood --replay FILE` shows a recorded session.
+namespace dshblood
+
+priv const USAGE: str = "usage: dshblood [OPTIONS] [PROMPT]\n       dshblood --replay FILE [--stream MS]\n\n  PROMPT         send this first (quote it)\n  -c, --continue open the last session of this directory\n  --resume [ID]  open that session, or choose one\n  --dsh PATH     the Harness command (default: `DSHRS_DSH`, the one in DeepSeek Harness Desktop, else `dsh`)\n  --profile NAME the Harness profile (default: sdk)\n  --home DIR     the Harness home (default: Harness's own)\n  --model NAME   the model to start with, as PROVIDER/MODEL (default: `DSHRS_MODEL`, the one saved in dshrs, else Harness's own)\n  --patch FILE   an extra Harness patch layer\n  --replay FILE  show a recorded session\n  --stream MS    play it as if it were arriving, one step every MS milliseconds\n  -h, --help     show this\n  --version      show the version\n\nEnvironment:\n  DSHRS_DSH            the Harness command\n  DSHRS_DESKTOP_APP    DeepSeek Harness.app, if it is not in an Applications folder\n  DSHRS_MODEL          the model to start with, as PROVIDER/MODEL\n  DSHRS_THEME          blood, tide, ember, paper or contrast, over /theme (NO_COLOR: none)\n  DSHRS_SMOOTH_SCROLL  0 to move by page at once instead of gliding\n  DSHRS_WHALE          static for a still whale, off for none\n  VISUAL, EDITOR       the editor for Ctrl+G (default: vi)\n  DEEPGRAM_API_KEY     turns speech into text for /voice\n  DSHRS_VOICE_MODEL    the Deepgram model (default: nova-3)\n"
+priv const VERSION: str = "dshblood 0.1.0"
+priv const DESKTOP: str = "/Applications/DeepSeek Harness.app"
+/// The command inside it.
+priv const INSIDE: str = "/Contents/Resources/runtime/cli/bin/dsh"
+/// Bytes of a reply that arrive in one streamed step.
+priv const CHUNK: u64 = 12
+/// How often to look for what no descriptor reports: an early exit, or room to send.
+priv const STARTING_NS: u64 = 250_000_000
+/// How often to look whether `/update-catalog` has finished.
+priv const CATALOG_NS: u64 = 20_000_000
+priv const SENDING_NS: u64 = 1_000_000
+
+priv struct Options { launch: Launch, model: str, begin: Begin, prompt: str, replay: str, stream_ns: u64, help: bool }
+
+@derive(Copy)
+priv enum Fault { Usage }
+
+priv const PROFILE: str = "sdk"
+
+priv fn options(args: Vec<str>) -> Options fails { Fault } {
+    let o = Options { launch: Launch { dsh: "", home: "", profile: PROFILE, patches: [] }, model: "", begin: .Fresh, prompt: "", replay: "", stream_ns: 0, help: false }
+    let i: u64 = 0
+    // After `--` there is only a prompt.
+    let words_only = false
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if !words_only && arg == "--" { words_only = true; continue }
+        if words_only || !arg.starts_with("-") {
+            if o.prompt.len() > 0 || arg.trim().len() == 0 { fail .Usage }
+            o.prompt = move arg
+            continue
+        }
+        if arg == "-h" || arg == "--help" { o.help = true; return o }
+        if arg == "-c" || arg == "--continue" {
+            if !(o.begin is .Fresh) { fail .Usage }
+            o.begin = .Latest
+            continue
+        }
+        // The value: `--name=value`, or the next argument unless that is an option.
+        let value = ""
+        let flag = arg.clone()
+        if arg.starts_with("--") && arg.contains("=") {
+            let cut = std.bytes.find_byte(arg, 0, arg.len(), '=')
+            value = arg[cut + 1..arg.len()].clone()
+            let bare = arg[0..cut].clone()
+            flag = move bare
+            if value.len() == 0 { fail .Usage }
+        } else if i < args.len() && !args[i].starts_with("-") {
+            value = args[i].clone()
+            i += 1
+        }
+        if flag == "--resume" {
+            if !(o.begin is .Fresh) { fail .Usage }
+            o.begin = if value.len() == 0 { .Pick } else { .Past(move value) }
+            continue
+        }
+        if value.len() == 0 { fail .Usage }
+        match flag {
+            "--replay" => o.replay = move value,
+            "--dsh" => o.launch.dsh = move value,
+            "--home" => o.launch.home = move value,
+            "--profile" => o.launch.profile = move value,
+            "--patch" => o.launch.patches.push(move value),
+            "--model" => { if !value.contains("/") { fail .Usage }; o.model = move value },
+            "--stream" => {
+                let ms = std.num.parse_u64(value) ?? 0
+                if ms == 0 || ms > 60_000 { fail .Usage }
+                o.stream_ns = ms * 1_000_000
+            },
+            _ => fail .Usage,
+        }
+    }
+    // The list of sessions has the keyboard first.
+    if o.begin is .Pick && o.prompt.len() > 0 { fail .Usage }
+    o
+}
+
+/// The Harness to run: the one named, else the one in the Desktop app, else `dsh`. An error if the app that was named has none.
+priv fn harness_command(named: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    if named.len() > 0 { return .Ok(named.clone()) }
+    let set = std.sys.Env.var("DSHRS_DSH") ?? ""
+    if set.len() > 0 { return .Ok(move set) }
+    let app = std.sys.Env.var("DSHRS_DESKTOP_APP") ?? ""
+    if app.len() > 0 {
+        let inside = "$app$INSIDE"
+        return if std.sys.Fs.exists(inside) ?? false { .Ok(move inside) } else { .Err("DSHRS_DESKTOP_APP: no DeepSeek Harness in $app") }
+    }
+    for folder in ["", std.sys.Env.var("HOME") ?? ""] {
+        let inside = "$folder$DESKTOP$INSIDE"
+        if std.sys.Fs.exists(inside) ?? false { return .Ok(move inside) }
+    }
+    .Ok("dsh")
+}
+
+/// `text` as one word for a shell.
+priv fn shell_quoted(text: str) -> str {
+    for i in 0..text.len() {
+        if !std.text.is_ascii_alnum(text.byte(i)) && std.bytes.find_byte("/._-:@", 0, 6, text.byte(i)) == 6 { return "'${text.replace("'", "'\\''")}'" }
+    }
+    text.clone()
+}
+
+/// The command that comes back to session `id`, with what this one was started with.
+pub fn resume_argv(launch: Launch, model: str, id: str) -> Vec<str> {
+    let out: Vec<str> = ["dshblood"]
+    let given: Vec<(str, str)> = [("--model", model.clone()), ("--dsh", launch.dsh.clone()), ("--home", launch.home.clone()), ("--profile", if launch.profile == PROFILE { "" } else { launch.profile.clone() })]
+    for p in launch.patches { given.push(("--patch", p.clone())) }
+    given.push(("--resume", id.clone()))
+    for (flag, value) in given {
+        if value.len() == 0 { continue }
+        // A value that looks like an option is only taken in one word with its own.
+        if value.starts_with("-") { out.push("$flag=$value") } else { out.push(flag.clone()); out.push(value.clone()) }
+    }
+    out
+}
+
+/// The same for a shell.
+priv fn resume_hint(o: Options, id: str) -> str {
+    let words: Vec<str> = []
+    for word in resume_argv(o.launch, o.model, id) { words.push(shell_quoted(word)) }
+    std.text.join(words, " ")
+}
+
+/// `path` with the home directory as `~`.
+pub fn short_path(path: str, home: str) -> str {
+    if home.len() > 0 && (path == home || path.starts_with("$home/")) { return "~${path[home.len()..path.len()]}" }
+    path.clone()
+}
+
+/// The terminal, with the mouse unless the user leaves it to the terminal.
+priv fn open_host(app: App) -> terminal.Host needs { std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    terminal.Host.open_options(terminal.HostOptions { mouse: app.pointer != .Off })
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.sys.FsSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
+        JobSys,
+    } {
+        let args = std.os.args()
+        if args.len() >= 5 && args[0] == "__catalog" {
+            return worker_main(args[1..args.len()])
+        }
+        if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("$VERSION\n") ?? (); return 0 }
+        let parsed = try { Option.Some(options(args)?) } catch { Fault.Usage => .None }
+        let .Some(o) = parsed else { std.sys.Stdio.eprintln(USAGE); return 2 }
+        if o.help { std.sys.Stdio.write_out(USAGE) ?? (); return 0 }
+        let cwd = std.sys.cwd() ?? ""
+        let app = App.new(short_path(cwd, std.sys.Env.var("HOME") ?? ""))
+        if o.replay.len() == 0 { app.load_settings() } else { app.heed_colours() }
+        let host = open_host(app)
+        if !host.is_tty() {
+            let _ = terminal.Host.close(move host)
+            std.sys.Stdio.eprintln("dshblood: needs a terminal")
+            return 2
+        }
+        let wake = terminal.WakeChannel.open()
+        let ui = Ui.new(host)
+        let herdr = Herdr.new()
+        let why = if o.replay.len() > 0 { recorded(o, mut app, mut ui, mut host, wake) } else { live(mut o, cwd, mut app, mut ui, mut host, wake, mut herdr) }
+        terminal.WakeChannel.close(move wake)
+        let _ = terminal.Host.close(move host)
+        Herdr.close(move herdr)
+        if why.len() == 0 {
+            if o.replay.len() == 0 && app.session.len() > 0 { std.sys.Stdio.write_out("Resume from the same directory with:\n  ${resume_hint(o, app.session)}\n") ?? () }
+            return 0
+        }
+        std.sys.Stdio.eprintln("dshblood: $why")
+        2
+    }
+}
+
+/// Shows a recorded session. Returns why it could not, or nothing.
+priv fn recorded(o: Options, mut app: App, mut ui: Ui, mut host: terminal.Host, wake: terminal.WakeChannel) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let text = std.sys.Fs.read_text(o.replay) ?? ""
+    if text.len() == 0 { return "cannot read the replay file" }
+    let parsed = try { Option.Some(Replay.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(replay) = parsed else { return "the replay file is not JSON lines" }
+    app.log.user(replay.prompt)
+    if o.stream_ns == 0 { while !replay.done() { replay.step(mut app, 0) ?? return "the replay file has an incomplete event" } }
+    let next = std.perf.now_ns() + o.stream_ns
+    loop {
+        let now = std.perf.now_ns()
+        while !replay.done() && now >= next {
+            replay.step(mut app, CHUNK) ?? return "the replay file has an incomplete event"
+            next += o.stream_ns
+            ui.changed = true
+        }
+        app.turn = if replay.done() { .Idle } else { .Running }
+        // A recording's own times are not known, so it leaves no summary.
+        if replay.done() { app.act = Activity.new() }
+        for act in ui.turn(mut app, mut host, wake, -1, if replay.done() { 0 } else { next }) {
+            match act {
+                .Quit => return "",
+                .Send(text) => app.log.user(text),
+                .Nothing | .Shell(_) | .Open(_) | .Stop | .Recall | .Edit | .Suspend | .Files(_) | .Watch(_) | .Halt(_) | .Answer { .. } => (),
+                .Copy(text) => copy_out(mut app, mut host, ui.screen.caps.mux, text),
+                .Browse(url) => open_link(mut app, mut host, ui.screen.caps.mux, url),
+            }
+        }
+    }
+}
+
+/// Opens a clicked link, or copies it when the browser is not on this machine.
+priv fn open_link(mut app: App, mut host: terminal.Host, mux: terminal.Mux, url: str)
+    needs { std.sys.Env, std.sys.Process, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+{
+    if !remote() { if browse(url) { app.say("Opening link in the browser", ACCENT) } else { app.say("Could not open the link", WARN) }; return }
+    let _ = copy(mut host, mux, url)
+    app.say("Remote session · link sent to your clipboard", ACCENT)
+}
+
+/// Copies what was selected, which the footer has announced already.
+priv fn copy_out(mut app: App, mut host: terminal.Host, mux: terminal.Mux, text: str)
+    needs { std.sys.Env, std.sys.Process, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+{
+    if !copy(mut host, mux, text) { app.say("The clipboard did not take it · sent to the terminal only", WARN) }
+}
+
+/// Sends and takes what there is. Returns whether Harness said something.
+priv fn talk(mut app: App, mut session: Session, mut link: Link) -> bool needs { std.sys.Net, std.sys.Fs } {
+    // What Harness says is about the main agent, unless it names the subagent that is open.
+    app.turn_page(false)
+    for line in session.out { link.send(line) }
+    session.out = []
+    let alive = link.pump() && !link.died()
+    let heard = !alive
+    while link.line() is .Some(line) {
+        app.log.tick(std.perf.now_ns())
+        // A line that is not as expected says nothing usable; the next one may.
+        session.line(mut app, line) ?? ()
+        heard = true
+    }
+    session.advance(mut app)
+    if !alive { session.closed(mut app, link.last_words()) }
+    heard
+}
+
+/// How often to look after Harness, and whether the editor has ended.
+priv const EDITING_MS: i64 = 20
+
+/// Gives the terminal to the user's editor until it ends. Harness is still served meanwhile.
+priv fn edit(mut app: App, mut session: Session, mut link: Link, mut host: terminal.Host)
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock,
+        terminal.HostSys, std.os.Libc, std.os.ExitCleanup, JobSys,
+    }
+{
+    let made: Result<std.Uuid, std.os.Errno> = try std.Uuid.v7()
+    let .Ok(id) = made else { app.edited(.Err("Could not open the editor")); return }
+    let _ = terminal.Host.close(std.mem.replace(mut host, terminal.Host.from_fds(0, 1)))
+    let kid = if app.viewing() { app.viewed() } else { "" }
+    let opened: Result<Editor, std.sys.IoError> = try Editor.open(app.editable(), "$id")
+    match move opened {
+        .Err(e) => app.edited(.Err("Could not open the editor: ${e.path}")),
+        .Ok(editor) => {
+            let code = Option<i32>.None
+            while code.is_none() {
+                if app.phase != .Lost { let _ = talk(mut app, mut session, mut link) }
+                std.sys.Clock.sleep(std.time.millis(EDITING_MS))
+                code = editor.ended()
+            }
+            // The text goes where it came from, also if that page is no longer open.
+            app.turn_page(kid.len() > 0)
+            if kid.len() > 0 && app.viewed() != kid && app.pastes.len() == 0 && app.draft.text.len() > 0 { app.stash() }
+            app.edited(Editor.close(move editor, code ?? 1))
+        },
+    }
+    let _ = terminal.Host.close(std.mem.replace(mut host, open_host(app)))
+}
+
+/// Ctrl+Z: gives the terminal back until `fg`. Harness is not stopped, so a running turn goes on.
+priv fn away(mut app: App, mut host: terminal.Host) needs { std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, JobSys } {
+    let _ = terminal.Host.close(std.mem.replace(mut host, terminal.Host.from_fds(0, 1)))
+    let stopped = suspend()
+    let _ = terminal.Host.close(std.mem.replace(mut host, open_host(app)))
+    if !stopped { app.say("Could not suspend", WARN) }
+}
+
+/// Runs on Harness until the user quits. Returns why it could not start, or nothing.
+priv fn live(mut o: Options, cwd: str, mut app: App, mut ui: Ui, mut host: terminal.Host, wake: terminal.WakeChannel, mut herdr: Herdr) -> str
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock,
+        terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, JobSys,
+    }
+{
+    let asked = if o.model.len() == 0 { std.sys.Env.var("DSHRS_MODEL") ?? "" } else { o.model.clone() }
+    if asked.len() > 0 && !asked.contains("/") { return "DSHRS_MODEL must be PROVIDER/MODEL" }
+    let launch = Launch { dsh: o.launch.dsh.clone(), home: o.launch.home.clone(), profile: o.launch.profile.clone(), patches: o.launch.patches.clone() }
+    launch.dsh = match harness_command(o.launch.dsh) { .Ok(found) => found.clone(), .Err(why) => { return why.clone() } }
+    let base_dsh = launch.dsh.clone()
+    let picked = pick(base_dsh)
+    launch.dsh = picked.dsh.clone()
+    let catalog_model = picked.model.clone()
+    let catalog_warning = picked.warning.clone()
+    let made: Result<std.Uuid, std.os.Errno> = try std.Uuid.v7()
+    let .Ok(id) = made else { return "cannot get random bytes" }
+    let opened: Result<Link, std.sys.IoError> = try Link.open(launch, "$id", catalog_model)
+    let link = match move opened { .Ok(l) => move l, .Err(e) => { return "cannot open a connection for Harness: ${e.path}" } }
+    // As dshrs does: its saved model, unless another Harness home is used, which has its own.
+    let saved = if asked.len() == 0 && o.launch.home.len() == 0 { dshrs_setting("model") } else { "" }
+    let session = Session.new("blood-$id", if saved.contains("/") { saved } else { asked }, Folders { cwd: cwd.clone(), home: std.sys.Env.var("HOME") ?? "" })
+    app.phase = .Starting
+    app.commands = menu([])
+    session.optional = saved.contains("/")
+    // The way back names the model too, as what it came from may be gone or changed by then.
+    let guessed = session.optional
+    o.model = session.route.model.clone()
+    app.route = session.route.clone_of()
+    app.history.load(cwd)
+    if catalog_warning.len() > 0 { app.log.note(catalog_warning) }
+    session.begin = match o.begin {
+        .Latest => { let last = last_session(cwd, o.launch.home); if last.len() > 0 { Begin.Past(last) } else { Begin.Latest } },
+        .Past(past) => Begin.Past(past.clone()),
+        .Pick => Begin.Pick,
+        .Fresh => Begin.Fresh,
+    }
+    // The whale welcomes only to an empty page.
+    if !(session.begin is .Fresh) || o.prompt.len() > 0 { app.whale.hide() }
+    let going = true
+    if o.prompt.len() > 0 {
+        if o.prompt.trim_start().starts_with("/") || o.prompt.starts_with("!") { session.first = o.prompt.clone() }
+        else {
+            app.history.sent(Prompt.typed(o.prompt))
+            // A prompt is on screen at once, unless its session is still to come.
+            if session.begin is .Fresh { let _ = session.submit(mut app, o.prompt) } else { app.shell.waiting.push(Waits { text: o.prompt.clone(), command: false, with: [] }) }
+        }
+    }
+    let held = app.pointer != .Off
+    let catalog = CatalogJob.none()
+    while going {
+        if catalog.done() is .Some(report) {
+            if report.ok { app.log.note(report.text) } else { app.log.error("Catalog: ${report.text}") }
+            ui.changed = true
+        }
+        if std.mem.take(mut app.catalog_ask) is .Some(action) {
+            if catalog.runs() { app.log.note("A catalog operation is already running.") }
+            else {
+                app.log.note(match action {
+                    .Rollback => "Rolling back the catalog for the next launch…",
+                    .Check => "Checking what Pi AI update is available…",
+                    .Update => "Checking for a compatible Pi AI catalog…",
+                })
+                let bad = catalog.start(base_dsh, action, link.dir)
+                if bad.len() > 0 { app.log.error("Catalog: $bad") }
+            }
+            ui.changed = true
+        }
+        // What Harness says is drawn before the next key is applied.
+        if app.phase != .Lost {
+            if talk(mut app, mut session, mut link) { ui.changed = true }
+            // What arrived may ask for more, and nothing else would wake the loop to send it.
+            session.post(mut app)
+        }
+        // One of dshrs's that Harness refused would stop the next start.
+        if guessed && !session.optional { guessed = false; o.model = "" }
+        if herdr.behind(session) { herdr.follow(session.id, resume_argv(o.launch, o.model, session.id)) }
+        let now = std.perf.now_ns()
+        herdr.tell(app, mut host, now)
+        let due = if app.phase == .Lost { 0 }
+            else if session.out.len() > 0 { now }
+            else if link.sending() { now + SENDING_NS }
+            else if app.phase == .Starting { now + STARTING_NS }
+            else { 0 }
+        for act in ui.turn(mut app, mut host, wake, if app.phase == .Lost { -1 } else { link.wait_fd() }, earlier(earlier(due, herdr.due), if catalog.runs() { now + CATALOG_NS } else { 0 })) {
+            match act {
+                .Quit => { going = false },
+                .Nothing => (),
+                .Send(text) => { if session.submit(mut app, text) { going = false } },
+                .Shell(command) => session.shell(mut app, command),
+                .Open(id) => session.open(mut app, id),
+                .Stop => session.stop(mut app),
+                .Recall => session.recall(app, .Edit),
+                .Files(query) => session.files(app, query),
+                .Watch(kid) => session.watch(app, kid),
+                .Halt(kid) => session.halt(app, kid),
+                .Suspend => { away(mut app, mut host); herdr.again(); ui = Ui.new(host) },
+                .Copy(text) => copy_out(mut app, mut host, ui.screen.caps.mux, text),
+                .Browse(url) => open_link(mut app, mut host, ui.screen.caps.mux, url),
+                .Edit => { edit(mut app, mut session, mut link, mut host); ui = Ui.new(host) },
+                .Answer { id, result } => session.answer(id, result),
+            }
+        }
+        session.post(mut app)
+        if held != (app.pointer != .Off) {
+            held = app.pointer != .Off
+            // The old one must be closed before another is opened.
+            let _ = terminal.Host.close(std.mem.replace(mut host, terminal.Host.from_fds(0, 1)))
+            let _ = terminal.Host.close(std.mem.replace(mut host, open_host(app)))
+            ui = Ui.new(host)
+        }
+        let unsaved = app.save_settings()
+        if unsaved.len() > 0 { app.say(unsaved, WARN); ui.changed = true }
+        let trouble = app.history.save()
+        if trouble.len() > 0 { app.say(trouble, WARN); ui.changed = true }
+    }
+    catalog.stop()
+    Link.close(move link)
+    if session.resumable() is .Some(last) { remember_session(cwd, last, o.launch.home); app.session = last } else { app.session = "" }
+    ""
+}

@@ -1,0 +1,307 @@
+/// The panel in which Harness asks the user something. It takes the composer's place until it is answered.
+namespace dshblood
+
+/// One choice of a question.
+priv struct OptionItem { label: str, description: str, picked: bool }
+
+priv struct Question {
+    id: str
+    header: str
+    text: str
+    /// Choices. The entry after the last is the user's own words.
+    options: Vec<OptionItem>
+    many: bool
+    own: str
+}
+
+pub struct Inquiry {
+    /// The request to reply to, and the name Harness withdraws it by.
+    id: str
+    name: str
+    /// Whose turn asks.
+    session: str
+    /// It asks whether to go on with a plan.
+    plan: bool
+    questions: Vec<Question>
+    now: u64
+    at: u64
+    /// The user is writing an answer.
+    typing: bool
+    draft: Composer
+    kills: KillRing
+    /// The width the user's own answer is drawn at.
+    cols: u64
+    guard: Guard
+}
+
+/// Reads a request; nothing if it asks nothing.
+pub fn Inquiry.read(id: str, params: std.json.Cursor) -> Option<Inquiry> fails { std.json.Bad } {
+    let all: Vec<Question> = []
+    let plan = false
+    let .Some(found) = params.get_field("questions")? else { return .None }
+    let list = found
+    while list.next_elem()? is .Some(one) {
+        if one.get_field("intent")? is .Some(intent) {
+            // It only names the question, so an odd one must not cost it.
+            let kind = intent.str_or("kind", "") ?? ""
+            if kind == "plan-review" { plan = true }
+        }
+        let options: Vec<OptionItem> = []
+        if one.get_field("options")? is .Some(some) {
+            let each = some
+            while each.next_elem()? is .Some(o) {
+                options.push(OptionItem {
+                    label: o.str_or("label", "")?, description: o.str_or("description", "")?, picked: false,
+                })
+            }
+        }
+        all.push(Question {
+            id: one.str_or("id", "")?, header: one.str_or("header", "")?, text: one.str_or("question", "")?,
+            options, many: one.bool_or("multiSelect", false)?, own: "",
+        })
+    }
+    if all.len() == 0 { return .None }
+    let typing = all[0].options.len() == 0
+    .Some(Inquiry {
+        id: id.clone(), name: params.str_or("requestId", "")?, session: params.str_or("sessionId", "")?, plan, questions: move all, now: 0, at: 0, typing,
+        draft: Composer.new(), kills: KillRing.new(), cols: 1, guard: Guard.new(),
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub enum Said { Wait, Done, Dismiss }
+
+priv fn Inquiry.show(mut q: Inquiry, i: u64) {
+    q.now = i
+    q.at = 0
+    q.typing = q.questions[i].options.len() == 0
+    q.draft = Composer.new()
+    if q.typing { let own = q.questions[i].own.clone(); q.draft.insert(own) }
+}
+
+priv fn Inquiry.next(mut q: Inquiry) -> Said {
+    if q.now + 1 == q.questions.len() { return .Done }
+    let i = q.now + 1
+    q.show(i)
+    .Wait
+}
+
+/// Chooses the entry at the cursor.
+priv fn Inquiry.choose(mut q: Inquiry) -> Said {
+    let i = q.now
+    let n = q.questions[i].options.len()
+    if q.at == n {
+        q.typing = true
+        let own = q.questions[i].own.clone()
+        q.draft = Composer.new()
+        q.draft.insert(own)
+        return .Wait
+    }
+    let any = q.questions[i].own.len() > 0
+    for o in q.questions[i].options { if o.picked { any = true } }
+    if !q.questions[i].many || !any {
+        for k in 0..n { q.questions[i].options[k].picked = k == q.at }
+        if !q.questions[i].many { q.questions[i].own = "" }
+    }
+    q.next()
+}
+
+pub fn Inquiry.key(mut q: Inquiry, code: u32, mods: u8, now: u64) -> Said {
+    let i = q.now
+    let n = q.questions[i].options.len()
+    if code == terminal.KEY_ESCAPE {
+        if q.typing && n > 0 { q.typing = false; return .Wait }
+        if i == 0 { return .Dismiss }
+        q.show(i - 1)
+        return .Wait
+    }
+    if !q.guard.open(now) { return .Wait }
+    if q.typing {
+        if code == terminal.KEY_ENTER && mods == 0 {
+            let own = q.draft.text.trim().clone()
+            if own.len() == 0 { return .Wait }
+            q.questions[i].own = own
+            if !q.questions[i].many { for k in 0..n { q.questions[i].options[k].picked = false } }
+            return q.next()
+        }
+        let left = q.draft.key(mut q.kills, code, mods, q.cols)
+        if left == .Undo { let _ = q.draft.undo_edit() } else if left == .Redo { let _ = q.draft.redo_edit() }
+    }
+    else if code == terminal.KEY_ENTER { return q.choose() }
+    else if code == terminal.KEY_UP { q.at = (q.at + n) % (n + 1) }
+    else if code == terminal.KEY_DOWN { q.at = (q.at + 1) % (n + 1) }
+    else if q.questions[i].many {
+        if code == ' ' && q.at < n {
+            let k = q.at
+            let was = q.questions[i].options[k].picked
+            q.questions[i].options[k].picked = !was
+        }
+    }
+    else if code >= '1' && code <= '9' && (code - '1').to_u64() <= n {
+        q.at = (code - '1').to_u64()
+        return q.choose()
+    }
+    .Wait
+}
+
+pub fn Inquiry.paste(mut q: Inquiry, text: str) { if q.typing { let _ = q.draft.paste(text) } }
+
+/// Moves to a clicked entry. Returns whether a click ticks it, rather than answer.
+pub fn Inquiry.point(mut q: Inquiry, at: u64) -> bool {
+    if q.typing {
+        // The keys are for the choices again. Where several count, what was written stays one of them.
+        q.typing = false
+        if q.questions[q.now].many { q.questions[q.now].own = q.draft.text.trim().clone() }
+    }
+    q.at = at
+    let one = q.questions[q.now]
+    one.many && at < one.options.len()
+}
+
+pub const DISMISSED: str = "{\"cancelled\":true}"
+
+/// The labels chosen for one question, in order.
+priv fn Question.selected(one: Question) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in one.options { if o.picked { out.push(o.label.clone()) } }
+    out
+}
+
+/// The answers as Harness takes them.
+pub fn Inquiry.answers(q: Inquiry) -> str {
+    let out = "{\"answers\":["
+    for i in 0..q.questions.len() {
+        let one = q.questions[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"id\":${quoted(one.id)},\"selected\":[")
+        let selected = one.selected()
+        for k in 0..selected.len() {
+            if k > 0 { out.push(",") }
+            out.push(quoted(selected[k]))
+        }
+        out.push("]")
+        if one.own.len() > 0 { out.push(",\"custom\":${quoted(one.own)}") }
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+/// What to read before answering, such as a plan. It goes into the transcript, where it stays.
+pub fn details(params: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = ""
+    let .Some(found) = params.get_field("questions")? else { return out }
+    let list = found
+    while list.next_elem()? is .Some(one) {
+        let text = one.str_or("detail", "")?
+        if text.len() == 0 { continue }
+        if out.len() > 0 { out.push("\n\n") }
+        out.push("**${one.str_or("header", "Details")?}**\n\n$text")
+    }
+    out
+}
+
+/// The answers for the transcript.
+pub fn Inquiry.summary(q: Inquiry) -> str {
+    let out = ""
+    for one in q.questions {
+        if out.len() > 0 { out.push(" · ") }
+        out.push("${if one.header.len() > 0 { one.header } else { one.text }} → ")
+        let said = ""
+        let selected = one.selected()
+        for label in selected {
+            if said.len() > 0 { said.push(", ") }
+            said.push(label)
+        }
+        if one.own.len() > 0 { if said.len() > 0 { said.push(", ") }; said.push(one.own) }
+        out.push(said)
+    }
+    out
+}
+
+priv fn Inquiry.text(q: Inquiry, width: u64) -> Block {
+    let b = Block.new()
+    for line in q.questions[q.now].text.replace("\t", "    ").split("\n") {
+        let _ = wrap(mut b, Ink.of(line, bold(fg(TEXT))), width, Ink.new(), Ink.new())
+    }
+    b
+}
+
+/// The most rows of the user's own answer shown at once.
+priv const OWN_ROWS: u64 = 5
+
+priv fn Inquiry.entries(q: Inquiry, width: u64) -> u64 {
+    let n = q.questions[q.now].options.len()
+    if q.typing { n + std.num.min<u64>(q.draft.rows(less(width, 5) + 1).rows.len(), OWN_ROWS) } else { n + 1 }
+}
+
+/// The rows the panel wants, borders included.
+pub fn Inquiry.height(q: Inquiry, cols: u64) -> u64 {
+    q.text(cols - 4).height() + q.entries(cols - 4) + 4
+}
+
+pub fn Inquiry.draw(mut q: Inquiry, mut g: terminal.Grid, mut spots: Spots, y: u64, height: u64) {
+    let cols = g.cols
+    let width = cols - 4
+    q.cols = less(width, 5) + 1
+    let text = q.text(width)
+    let end = y + height - 1
+    let entries = q.entries(width)
+    let one = q.questions[q.now]
+    let n = one.options.len()
+    let out = if q.now == 0 { " dismiss" } else { " back" }
+    let keys: Vec<(str, str)> = if q.typing { [("enter", " send"), ("alt+enter", " new line"), ("esc", if n > 0 { " back" } else { out })] }
+        else if one.many { [("space", " toggle"), ("enter", " confirm"), ("esc", out)] }
+        else { [("enter", " choose"), ("1-9", " pick"), ("esc", out)] }
+    spots.clear()
+    frame(mut g, mut spots, area_of(0, y, cols, height), WARN, bold(fg(WARN)), "Harness asks", "", keys)
+    let head = Ink.new()
+    if one.header.len() > 0 {
+        head.push(" ${truncate(one.header, 24)} ", on(bold(fg(ACCENT)), BAND))
+        head.push(" ", plain())
+    }
+    head.push("${q.now + 1}/${q.questions.len()}", fg(MUTED))
+    let at = y + 1
+    // A tight panel gives up the blank row, then the question; the entry in use stays.
+    let inner = height - 2
+    let roomy = inner >= entries + 3
+    let room = less(inner, entries + 1 + (if roomy { 1 } else { 0 }))
+    let page = std.num.min<u64>(room, text.height())
+    if page < text.height() { head.push("  (${text.height() - page} rows hidden)", fg(WARN)) }
+    draw_ink(mut g, 2, at, width, head)
+    at += 1
+    for i in 0..page { text.draw_in(mut g, mut spots, i, Window { x: 2, y: at + i, cols: width, page: 1, top: 0, total: 1 }) }
+    at += page + (if roomy { 1 } else { 0 })
+    let fits = less(end, at)
+    let from = if q.typing { less(entries, fits) } else { less(q.at + 1, fits) }
+    let row: u64 = 0
+    for k in 0..n + 1 {
+        if k == n && q.typing { break }
+        if k < from { continue }
+        if row >= fits { break }
+        let here = !q.typing && k == q.at
+        let base = if here { on(bold(fg(TEXT)), BAND) } else { fg(TEXT) }
+        let line = pointer(here)
+        line.push("${k + 1}. ", base)
+        if one.many && k < n { line.push(if one.options[k].picked { "[x] " } else { "[ ] " }, base) }
+        let (label, more) = if k < n { (one.options[k].label.clone(), one.options[k].description.clone()) }
+            else { ("Other…", if one.own.len() > 0 { one.own.clone() } else { "type your own answer" }) }
+        line.push(truncate(label.replace("\n", " "), less(width, line.width())), base)
+        // A few letters of what it means would say nothing.
+        if more.len() > 0 && line.width() + 8 <= width { line.push(truncate(" — ${more.replace("\n", " ")}", less(width, line.width())), if here { on(fg(SUBDUED), BAND) } else { fg(SUBDUED) }) }
+        fill(mut g, 2, at + row, width, line, ground(here))
+        spots.add(2, at + row, width, .Row(k), mark(label))
+        row += 1
+    }
+    if q.typing && row < fits {
+        let own = q.draft.rows(less(width, 5) + 1)
+        let shown = std.num.min<u64>(std.num.min<u64>(own.rows.len(), OWN_ROWS), fits - row)
+        let skip = less(own.row + 1, shown)
+        let _ = terminal.put_str(mut g, 4, at + row, "> ", bold(fg(ACCENT)))
+        for i in 0..shown {
+            let (a, b) = own.rows[skip + i]
+            let _ = terminal.put_str_range(mut g, 6, at + row + i, less(width, 4), own.text, a, b, fg(TEXT))
+        }
+        terminal.set_cursor(mut g, std.num.min<u64>(6 + own.col, cols - 2), at + row + own.row - skip, true)
+    } else { terminal.hide_cursor(mut g) }
+}

@@ -1,0 +1,66 @@
+/// What the commands of a run were for, in the words the model gave with each. It writes them anyway, so
+/// showing them costs no tokens.
+namespace dshblood
+
+/// Rows that a closed run's list takes at most, so that the run stops growing.
+priv const STEP_ROWS: u64 = 5
+/// More of a description than any row shows.
+priv const STEP_BYTES: u64 = 1024
+
+/// The description that came with a command. Nothing if some of it would not show as what it is, as the
+/// command must not hide behind it.
+pub fn about_of(args: std.json.Value) -> str {
+    if text_at(args, "command").is_none() { return "" }
+    let .Some(text) = text_at(args, "description") else { return "" }
+    let said = text.trim_start()
+    let end = std.num.min<u64>(std.bytes.find_byte(said, 0, said.len(), 10), STEP_BYTES)
+    let line = said[0..said.floor_char_boundary(end)].trim_end().replace("\t", " ")
+    if displayable(line) { line } else { "" }
+}
+
+/// Whether the call goes by its description.
+pub fn Call.described(c: Call, look: Look) -> bool { look.steps && c.about.len() > 0 }
+
+/// Whether a closed run lists the call: a command that has ended and has no rows of its own.
+priv fn Call.is_step(c: Call, look: Look) -> bool { c.about.len() > 0 && c.output.is_some() && !c.stands_out(look) }
+
+/// The steps that a closed run lists: those from call `first` on, except `now`, which the live row is about.
+/// `skip` are left out before them.
+@derive(Copy)
+pub struct Steps { first: u64, skip: u64, now: Option<u64> }
+
+pub fn Steps.none() -> Steps { Steps { first: std.u64.MAX, skip: 0, now: .None } }
+
+pub fn Steps.of(calls: [Call], look: Look, now: Option<u64>) -> Steps {
+    let s = Steps { first: calls.len(), skip: 0, now }
+    let count: u64 = 0
+    // Where they begin if there is no row to say that some are left out.
+    let all = s.first
+    let i = calls.len()
+    while i > 0 {
+        i -= 1
+        if now == .Some(i) || !calls[i].is_step(look) { continue }
+        count += 1
+        if count < STEP_ROWS { s.first = i }
+        if count <= STEP_ROWS { all = i }
+    }
+    if count > STEP_ROWS { s.skip = count - (STEP_ROWS - 1) } else { s.first = all }
+    s
+}
+
+pub fn Steps.has(s: Steps, i: u64, call: Call, look: Look) -> bool { i >= s.first && s.now != .Some(i) && call.is_step(look) }
+
+/// The row of step `i`, which goes on with a list if it is `under` one. A click opens the run.
+pub fn Steps.lay(s: Steps, mut out: Block, i: u64, call: Call, under: bool, width: u64) {
+    let room = less(width, 4)
+    let lead = if under { UNDER_LEAD } else { LIVE_LEAD }
+    if i == s.first && s.skip > 0 {
+        out.put(lead, fg(MUTED))
+        out.put(truncate("… ${s.skip} earlier", room), fg(MUTED))
+        out.end_quiet(HIT_RUN)
+        lead = UNDER_LEAD
+    }
+    out.put(lead, fg(MUTED))
+    out.put(truncate(call.about, room), fg(SUBDUED))
+    out.end_quiet(HIT_RUN)
+}

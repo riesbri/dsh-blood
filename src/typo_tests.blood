@@ -1,0 +1,163 @@
+namespace dshblood
+
+priv fn listing() -> App {
+    let app = App.new("~")
+    app.phase = .Ready
+    app.commands = menu([Choice.command("/land", "")])
+    app.commands_known = true
+    app.found_skills([Choice.command("/pdf-tools", "")])
+    app
+}
+
+/// Whether Enter sends this draft, and what is said instead.
+priv fn enter(mut app: App) -> (bool, str) {
+    let acts: Vec<Act> = []
+    app.toast = .None
+    app.list.close()
+    app.key(terminal.KEY_ENTER, 0, SECOND_NS, mut acts)
+    (acts.len() == 1 && acts[0] is .Send(_), if app.toast is .Some(t) { t.text.clone() } else { "" })
+}
+
+test "the first Enter keeps a mistyped command, and the second sends it" {
+    let app = listing()
+    app.draft.insert("/modle x")
+    let (sent, said) = enter(mut app)
+    assert !sent && said.contains("did you mean /model?") && app.draft.text == "/modle x"
+    // An edit begins anew.
+    app.draft.insert("y")
+    assert !enter(mut app).0
+    assert enter(mut app).0 && app.draft.text == ""
+}
+
+test "the nearest name is a slip away, or goes on from what was typed" {
+    let app = listing()
+    for (typed, near) in [("/lnad", "/land"), ("/sesion", "/session"), ("/sesions", "/sessions"), ("/pdftools", "/pdf-tools"), ("/perm", "/permissions"), ("/Themee", "/theme"), ("/zzzzz", "")] {
+        app.draft.replace(typed)
+        let (sent, said) = enter(mut app)
+        assert !sent && (if near.len() > 0 { said.contains("did you mean $near?") } else { said.contains("No command or skill") })
+    }
+}
+
+test "paths, skills, pastes and what is not yet known are sent at once" {
+    let app = listing()
+    for typed in ["/tmp/x", "/ what", "/1st", "/pdf-tools a", "say /modle"] {
+        app.draft.replace(typed)
+        assert enter(mut app).0
+    }
+    assert app.draft.paste("/modle\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n") && app.draft.folds.len() == 1
+    assert enter(mut app).0
+    // Skills that could not be read leave it open whether it is one.
+    app.skills_are = .Failed
+    app.draft.replace("/modle")
+    assert enter(mut app).0
+}
+
+test "Enter waits for the skills, so the first slip is asked about too" {
+    let app = App.new("~")
+    app.phase = .Ready
+    app.commands = menu([])
+    app.commands_known = true
+    let s = Session.new("s", "mock/big", Folders { cwd: "/w", home: "/h" })
+    app.draft.insert("/modle")
+    assert !enter(mut app).0 && app.attached.send
+    s.post(mut app)
+    s.post(mut app)
+    assert s.held.len() + s.out.len() == 1
+    s.advance(mut app)
+    assert app.draft.text == "/modle" && app.sent.len() == 0
+    app.found_skills([])
+    s.advance(mut app)
+    assert app.draft.text == "/modle" && app.toast is .Some(t) && t.text.contains("did you mean /model?")
+    // One that is there goes out by itself.
+    app.forget_skills()
+    app.draft.replace("/pdf now")
+    assert !enter(mut app).0
+    app.found_skills([Choice.command("/pdf", "")])
+    s.advance(mut app)
+    assert app.draft.text == "" && app.sent.len() == 1
+}
+
+test "an edit while the skills are read takes the Enter back" {
+    for edited in ["hello", "!make", "/modle x"] {
+        let app = App.new("~")
+        app.phase = .Ready
+        app.commands = menu([])
+        app.commands_known = true
+        let s = Session.new("s", "mock/big", Folders { cwd: "/w", home: "/h" })
+        app.draft.insert("/modle")
+        assert !enter(mut app).0
+        app.draft.replace(edited)
+        s.advance(mut app)
+        app.found_skills([])
+        s.advance(mut app)
+        assert app.draft.text == edited && app.sent.len() == 0 && app.shell.running.is_none() && !app.attached.send
+    }
+}
+
+test "an Enter that waits is not for the same words typed again, nor for another session" {
+    for again in [false, true] {
+        let app = App.new("~")
+        app.phase = .Ready
+        app.commands = menu([])
+        app.commands_known = true
+        let s = Session.new("s", "mock/big", Folders { cwd: "/w", home: "/h" })
+        let acts: Vec<Act> = []
+        app.draft.insert("/pdf")
+        assert !enter(mut app).0 && app.attached.send
+        if again { app.draft.replace("/pd"); app.after_edit(mut acts); app.draft.replace("/pdf"); app.after_edit(mut acts) }
+        else { app.swap_draft("s", "t", true); app.draft.insert("/pdf") }
+        assert !app.attached.send
+        app.found_skills([Choice.command("/pdf", "")])
+        s.advance(mut app)
+        assert app.draft.text == "/pdf" && app.sent.len() == 0
+    }
+}
+
+test "looking around does not forget what was asked, and an edit does" {
+    let app = listing()
+    app.draft.insert("/modle")
+    let acts: Vec<Act> = []
+    assert !enter(mut app).0
+    app.key(terminal.KEY_PAGE_UP, 0, SECOND_NS, mut acts)
+    assert enter(mut app).0
+    app.draft.insert("/modle")
+    assert !enter(mut app).0
+    app.draft.insert("x")
+    app.after_edit(mut acts)
+    app.draft.replace("/modle")
+    assert !enter(mut app).0
+}
+
+test "names of Harness's that are refused do not complete to a plugin's, and what is invisible does not run" {
+    let app = listing()
+    app.commands = menu([Choice.command("/export-all", "")])
+    for typed in ["/Export", "/FEEDBACK", "/export"] {
+        app.draft.replace(typed)
+        app.sync_menu()
+        assert app.list.kind == .Closed
+    }
+    app.draft.insert("-")
+    app.sync_menu()
+    assert app.list.chosen() == .Some("/export-all")
+    app.draft.replace("/export-all a\u{200b}b")
+    let (sent, said) = enter(mut app)
+    assert !sent && said.contains("must be visible")
+}
+
+test "what may be a command waits until Harness has listed them" {
+    let app = App.new("~")
+    app.phase = .Starting
+    app.commands = menu([])
+    app.draft.insert("/land it")
+    let (sent, said) = enter(mut app)
+    assert !sent && said.contains("connecting") && app.draft.text == "/land it"
+}
+
+test "a subagent is not offered what only the main agent has" {
+    let app = listing()
+    app.open_kid("k", "scout")
+    app.turn_page(true)
+    app.draft.replace("/lnad")
+    let (sent, said) = enter(mut app)
+    assert !sent && !said.contains("did you mean")
+}

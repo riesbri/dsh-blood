@@ -1,0 +1,1269 @@
+/// `/update-catalog`: newer Pi AI model data from npm for the next launch, and the
+/// overlay plugin that loads it (docs/parity.md).
+namespace dshblood
+
+priv const CATALOG_PI: str = "@earendil-works/pi-ai"
+priv const CATALOG_DSH: str = "node_modules/.bin/dsh"
+priv const CATALOG_LOCK: str = "pnpm-lock.yaml"
+priv const CATALOG_MANIFEST: str = "package.json"
+priv const CATALOG_SELECTION: str = "selection.json"
+priv const CATALOG_FILE: str = "catalog.json"
+priv const CATALOG_REGISTRY: str = "https://registry.npmjs.org/"
+priv const CATALOG_DATA: str = "package/dist/providers/data"
+
+const CATALOG_PROBE: str = r#"
+const { createRequire } = require('node:module');
+const { existsSync } = require('node:fs');
+const { join } = require('node:path');
+const { pathToFileURL } = require('node:url');
+const name = '@earendil-works/pi-ai';
+const root = createRequire(join(process.cwd(), 'package.json'));
+const dsh = root('@deepseek-ai/dsh/package.json');
+let resolveFrom = root;
+for (const name of ['dsh', 'dsh-official-bundles', 'dsh-llm-pi-ai']) {
+    resolveFrom = createRequire(resolveFrom.resolve('@deepseek-ai/' + name + '/package.json'));
+}
+const adapter = resolveFrom('./package.json');
+const manifest = resolveFrom.resolve.paths(name)
+    .map(dir => join(dir, name, 'package.json')).find(existsSync);
+if (process.argv[1] === 'verify') {
+    import(pathToFileURL(resolveFrom.resolve('./' + adapter.main))).catch(error => {
+        console.error(error);
+        process.exitCode = 1;
+    });
+}
+console.log(JSON.stringify({
+    harness: dsh.version, adapter: adapter.version,
+    range: adapter.dependencies[name], catalog: require(manifest).version,
+}));
+"#
+
+const CATALOG_CALL: str = r#"
+const [plugin, method, input] = process.argv.slice(-3);
+import(require('node:url').pathToFileURL(plugin))
+    .then(module => module[method](JSON.parse(input)))
+    .then(value => console.log(JSON.stringify(value)))
+    .catch(error => { console.error(error.message); process.exitCode = 1; });
+"#
+
+@derive(Eq, Show)
+pub struct CatalogError { why: str }
+
+@derive(Copy, Eq, Show)
+pub enum CatalogAction { Update, Rollback, Check }
+
+pub fn CatalogAction.name(a: CatalogAction) -> str {
+    match a {
+        .Update => "update",
+        .Rollback => "rollback",
+        .Check => "check",
+    }
+}
+
+pub fn CatalogAction.parse(text: str) -> CatalogAction {
+    match text {
+        "rollback" => .Rollback,
+        "check" => .Check,
+        _ => .Update,
+    }
+}
+
+pub struct Report { pub ok: bool, pub text: str }
+
+/// Stops a running catalog operation once its marker file is gone: that can be done also on a full disk, and
+/// happens by itself when the folder it is in is removed.
+pub struct Cancel { marker: str }
+
+pub fn Cancel.none() -> Cancel { Cancel { marker: "" } }
+pub fn Cancel.at(marker: str) -> Cancel { Cancel { marker: marker.clone() } }
+
+pub fn Cancel.is_cancelled(c: Cancel) -> bool needs { std.sys.Fs } {
+    if c.marker.len() == 0 { return false }
+    !(std.sys.Fs.exists(c.marker) ?? false)
+}
+
+pub fn Report.good(text: str) -> Report { Report { ok: true, text: text.clone() } }
+pub fn Report.bad(text: str) -> Report { Report { ok: false, text: text.clone() } }
+
+/// The anchor package and model data the next launch should load.
+pub struct Selected { pub anchor: str, pub file: str }
+
+/// Patch rows that load the catalog plugin and make the adapter wait for it.
+pub fn Selected.rows(sel: Selected, plugin: str) -> str {
+    let config = "{\"anchor\":${quoted(sel.anchor)},\"file\":${quoted(sel.file)}}"
+    "- insert:\n    - id: dsh-blood-catalog\n      name: ${quoted(plugin)}\n      config: $config\n- id: llm-pi-ai\n  inject: [dshbloodCatalog]\n"
+}
+
+/// What starting Harness should use for models.
+pub struct Pick { pub dsh: str, pub model: Option<Selected>, pub warning: str }
+
+priv struct Runtime { source: str, store: str }
+priv struct Overlay { node: str, anchor: str, store: str }
+priv struct Release { version: str, tarball: str, sha512: str }
+priv struct RuntimeProbe { harness: Option<str>, adapter: Option<str>, range: Option<str>, catalog: Option<str>, schema: Option<u64> }
+
+@derive(Copy, Eq, Show)
+pub struct Version { pub major: u64, pub minor: u64, pub patch: u64 }
+
+priv fn data_root() -> str needs { std.sys.Env } {
+    "${data_dir()}/dshblood"
+}
+
+priv fn read_text(path: str) -> Result<str, CatalogError> needs { std.sys.Fs } {
+    let got = try { Option.Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+        std.Malformed { .. } => Option<str>.None,
+    }
+    match got {
+        .Some(text) => .Ok(move text),
+        .None => .Err(CatalogError { why: "Could not read $path." }),
+    }
+}
+
+priv fn read_bytes(path: str) -> Result<Vec<u8>, CatalogError> needs { std.sys.Fs } {
+    let got = try { Option.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option<Vec<u8>>.None }
+    match got {
+        .Some(bytes) => .Ok(move bytes),
+        .None => .Err(CatalogError { why: "Could not read $path." }),
+    }
+}
+
+priv fn write_text(path: str, text: str) -> Result<(), CatalogError> needs { std.sys.Fs } {
+    let got = try std.sys.Fs.write(path, std.bytes.of_str(text))
+    match got {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(CatalogError { why: "Could not write $path: ${e}" }),
+    }
+}
+
+priv fn remove_tree(path: str) -> Result<(), CatalogError> needs { std.sys.Fs } {
+    let got = try std.sys.Fs.remove_tree(path)
+    match got {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(CatalogError { why: "Could not remove $path: ${e}" }),
+    }
+}
+
+priv fn copy_file(from: str, to: str) -> Result<(), CatalogError> needs { std.sys.Fs } {
+    let got = try std.sys.Fs.copy_file(from, to)
+    match got {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(CatalogError { why: "Could not copy $from: ${e}" }),
+    }
+}
+
+priv fn rename(from: str, to: str) -> Result<(), CatalogError> needs { std.sys.Fs } {
+    let got = try std.sys.Fs.rename(from, to)
+    match got {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(CatalogError { why: "Could not rename $from: ${e}" }),
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.path.resolve(path) ?? ""
+    if resolved.len() == 0 { return false }
+    let got: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(resolved)
+    if got is .Ok(st) { return st.kind is .File }
+    false
+}
+
+priv fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.path.resolve(path) ?? ""
+    if resolved.len() == 0 { return false }
+    let got: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(resolved)
+    if got is .Ok(st) { return st.kind is .File && (st.mode & 0o111) != 0 }
+    false
+}
+
+priv fn program_on_path(executable: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if executable.contains("/") { return .Some(executable.clone()) }
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in path.split(":") {
+        let candidate = if dir.len() == 0 { executable.clone() } else { std.path.join(dir, executable) }
+        if is_executable(candidate) { return .Some(move candidate) }
+    }
+    .None
+}
+
+priv fn canonical_shim(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(name_view) = std.path.file_name_view(path) else { return .None }
+    let .Some(parent_view) = std.path.parent_view(path) else { return .None }
+    let name: str = "${name_view}"
+    let parent: str = "${parent_view}"
+    let resolved = std.path.resolve(parent) ?? ""
+    if resolved.len() == 0 { return .None }
+    .Some(std.path.join(resolved, name))
+}
+
+priv fn ancestor(path: str, steps: u64) -> Option<str> {
+    let at = path.clone()
+    for _ in 0..steps {
+        let .Some(up) = std.path.parent_view(at) else { return .None }
+        at = "${up}"
+    }
+    .Some(move at)
+}
+
+priv fn base_name(path: str) -> str {
+    let .Some(name) = std.path.file_name_view(path) else { return "" }
+    name.clone()
+}
+
+priv fn parent_dir(path: str) -> str {
+    let .Some(parent) = std.path.parent_view(path) else { return "" }
+    parent.clone()
+}
+
+priv fn digits_only(text: str) -> bool {
+    if text.len() == 0 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+priv fn parse_part(text: str) -> Option<u64> {
+    if !digits_only(text) { return .None }
+    let value = try { Option.Some(std.num.parse_u64(text)?) } catch {
+        std.Malformed { .. } => Option<u64>.None,
+        std.Overflow { .. } => Option<u64>.None,
+    }
+    value
+}
+
+pub fn parse_stable(text: str) -> Option<Version> {
+    let parts = text.split(".")
+    if parts.len() != 3 { return .None }
+    let .Some(major) = parse_part(parts[0]) else { return .None }
+    let .Some(minor) = parse_part(parts[1]) else { return .None }
+    let .Some(patch) = parse_part(parts[2]) else { return .None }
+    .Some(Version { major, minor, patch })
+}
+
+pub fn Version.earlier(a: Version, b: Version) -> bool {
+    if a.major != b.major { return a.major < b.major }
+    if a.minor != b.minor { return a.minor < b.minor }
+    a.patch < b.patch
+}
+
+pub fn Version.later(a: Version, b: Version) -> bool { b.earlier(a) }
+
+priv fn plist_version(info: str, key: str) -> Option<str> {
+    let needle = "<key>$key</key>"
+    let .Some(at) = std.text.find_sub_in(info, 0, info.len(), needle) else { return .None }
+    let rest = info[at + needle.len()..info.len()].trim()
+    if !rest.starts_with("<string>") { return .None }
+    let body = rest[8..rest.len()].trim_start()
+    let .Some(end) = std.text.find_sub_in(body, 0, body.len(), "</string>") else { return .None }
+    if end == 0 { return .None }
+    .Some(body[0..end].clone())
+}
+
+priv fn plain_version(version: str) -> bool {
+    if version.len() == 0 { return false }
+    for i in 0..version.len() {
+        let b = version.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 46u8 || b == 45u8 || b == 43u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn make_store_dir(store: str) -> Result<(), CatalogError> needs { std.sys.Fs } {
+    if exists(store) { return .Ok(()) }
+    let parent = parent_dir(store)
+    if parent.len() > 0 && !exists(parent) {
+        let made = try std.sys.Fs.make_dir_all(parent)
+        match made {
+            .Ok(()) => (),
+            .Err(e) => return .Err(CatalogError { why: "Could not create $parent: ${e}" }),
+        }
+    }
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(store, 0o700)
+    match made {
+        .Ok(()) => .Ok(()),
+        .Err(_) => if exists(store) { .Ok(()) } else { .Err(CatalogError { why: "Could not create $store." }) },
+    }
+}
+
+priv fn lock_store(store: str) -> Result<std.sys.Fs.Lock, CatalogError> needs { std.sys.Fs } {
+    make_store_dir(store)?
+    let got = try std.sys.Fs.try_lock_path("$store/lock", .Exclusive)
+    match got {
+        .Ok(.Some(lock)) => .Ok(move lock),
+        .Ok(.None) => .Err(CatalogError { why: "Another catalog operation is running." }),
+        .Err(e) => .Err(CatalogError { why: "Could not lock $store: ${e}" }),
+    }
+}
+
+priv fn make_stage(store: str) -> Result<str, CatalogError> needs { std.sys.Fs } {
+    let stamp = std.perf.now_ns()
+    let n: u64 = 0
+    while n < 1000 {
+        let dir = "$store/generation-$stamp-$n"
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(dir, 0o700)
+        match made {
+            .Ok(()) => return .Ok(move dir),
+            .Err(e) => if e.kind is .Exists { n += 1 } else { return .Err(CatalogError { why: "Could not create $dir: ${e}" }) },
+        }
+    }
+    .Err(CatalogError { why: "Could not create a catalog generation." })
+}
+
+priv fn generation_name(id: str) -> bool {
+    if !id.starts_with("generation-") { return false }
+    let rest = id[11..id.len()]
+    if rest.len() == 0 { return false }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || b == 45u8) { return false }
+    }
+    true
+}
+
+priv fn read_selection(store: str) -> Result<(str, str), CatalogError> needs { std.sys.Fs } {
+    let path = "$store/$CATALOG_SELECTION"
+    if !exists(path) { return .Ok(("", "")) }
+    let bytes = read_bytes(path)?
+    let parsed = try { Option.Some(read_selection_bytes(bytes)?) } catch { std.json.Bad { .. } => Option<(str, str)>.None }
+    match parsed {
+        .Some((active, previous)) => .Ok((move active, move previous)),
+        .None => .Err(CatalogError { why: "Invalid $CATALOG_SELECTION in $store." }),
+    }
+}
+
+priv fn read_selection_bytes(bytes: [u8]) -> (str, str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(bytes)
+    let active = c.opt_str("active")? ?? ""
+    let previous = c.opt_str("previous")? ?? ""
+    (active, previous)
+}
+
+priv fn json_string_or_null(text: str) -> str {
+    if text.len() == 0 { "null" } else { quoted(text) }
+}
+
+priv fn write_selection(stage: str, active: str, previous: str) -> Result<(), CatalogError> needs { std.sys.Fs } {
+    let text = "{\"active\":${json_string_or_null(active)},\"previous\":${json_string_or_null(previous)}}"
+    write_text("$stage/$CATALOG_SELECTION", text)
+}
+
+priv struct SelectionWrite { stage: str, store: str, active: str, previous: str }
+
+priv fn select(choice: SelectionWrite, cancel: Cancel) -> Result<(), CatalogError> needs { std.sys.Fs } {
+    write_selection(choice.stage, choice.active, choice.previous)?
+    if cancel.is_cancelled() { return .Err(CatalogError { why: "Catalog operation canceled." }) }
+    rename("${choice.stage}/$CATALOG_SELECTION", "${choice.store}/$CATALOG_SELECTION")
+}
+
+/// Removes every generation but the one in use and the one to roll back to.
+priv fn prune(store: str, active: str, prior: str) needs { std.sys.Fs } {
+    let listed = try std.sys.Fs.list(store)
+    let .Ok(entries) = listed else { return }
+    for entry in entries {
+        if entry.name == active || entry.name == prior || !generation_name(entry.name) { continue }
+        std.sys.Fs.remove_tree("$store/${entry.name}") ?? ()
+    }
+}
+
+priv fn selected_generation(store: str, active: str, marker: str) -> bool needs { std.sys.Fs } {
+    if !generation_name(active) { return false }
+    is_file("$store/$active/$marker")
+}
+
+fn overlay_find(executable: str) -> Result<Option<Overlay>, CatalogError> needs { std.sys.Env, std.sys.Fs } {
+    let shim = program_on_path(executable) ?? return .Ok(.None)
+    let dsh = std.path.resolve(shim) ?? return .Ok(.None)
+    // Desktop app: .../DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh
+    let app = ancestor(dsh, 6) ?? ""
+    if app.len() > 0 && dsh == "$app/Contents/Resources/runtime/cli/bin/dsh" {
+        let info_path = "$app/Contents/Info.plist"
+        if is_file(info_path) && is_file("$app/Contents/MacOS/DeepSeek Harness") && is_file("$app/Contents/Resources/runtime/cli/bin/dsh") {
+            let info = match read_text(info_path) { .Ok(text) => text, .Err(_) => return .Ok(.None) }
+            let .Some(version) = plist_version(info, "CFBundleShortVersionString") else { return .Ok(.None) }
+            if !plain_version(version) { return .Ok(.None) }
+            let node = "$app/Contents/MacOS/DeepSeek Harness"
+            let anchor = "$app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js"
+            let store = "${data_root()}/catalog/desktop-$version"
+            return .Ok(.Some(Overlay { node: move node, anchor: move anchor, store: move store }))
+        }
+    }
+    if dsh.ends_with("@deepseek-ai/dsh/lib/bin.js") {
+        let package = ancestor(dsh, 2) ?? ""
+        if package.len() == 0 { return .Ok(.None) }
+        let anchor = "$package/$CATALOG_MANIFEST"
+        let manifest = read_text(anchor)?
+        let parsed = try { manifest_version(manifest)? } catch { std.json.Bad { .. } => Option<str>.None }
+        let .Some(version) = parsed else { return .Err(CatalogError { why: "Missing version in the bundled Harness package graph." }) }
+        if !plain_version(version) { return .Ok(.None) }
+        let store = "${data_root()}/catalog/npm-$version"
+        return .Ok(.Some(Overlay { node: "node", anchor: move anchor, store: move store }))
+    }
+    .Ok(.None)
+}
+
+priv fn manifest_version(text: str) -> Option<str> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(text))
+    c.opt_str("version")?
+}
+
+fn overlay_selected(overlay: Overlay) -> Result<Option<Selected>, CatalogError> needs { std.sys.Fs } {
+    let (active, _previous) = read_selection(overlay.store)?
+    if active.len() == 0 { return .Ok(.None) }
+    if !selected_generation(overlay.store, active, CATALOG_FILE) { return .Ok(.None) }
+    .Ok(.Some(Selected { anchor: overlay.anchor.clone(), file: "${overlay.store}/$active/$CATALOG_FILE" }))
+}
+
+fn runtime_find(executable: str) -> Option<Runtime> needs { std.sys.Env, std.sys.Fs } {
+    let found = program_on_path(executable) ?? return .None
+    let shim = canonical_shim(found) ?? return .None
+    let dir1 = parent_dir(shim)
+    let dir2 = parent_dir(dir1)
+    let source = parent_dir(dir2)
+    if source.len() == 0 { return .None }
+    if shim != "$source/$CATALOG_DSH" { return .None }
+    if !is_executable(shim) { return .None }
+    if !is_file("$source/$CATALOG_MANIFEST") || !is_file("$source/$CATALOG_LOCK") { return .None }
+    let leaf = base_name(source)
+    if leaf.len() == 0 { return .None }
+    let store = "${parent_dir(source)}/$leaf.dshblood-catalog"
+    .Some(Runtime { source: move source, store: move store })
+}
+
+priv fn runtime_generation(rt: Runtime, id: str) -> Option<str> needs { std.sys.Fs } {
+    if !generation_name(id) { return .None }
+    let dir = "${rt.store}/$id"
+    if !is_executable("$dir/$CATALOG_DSH") { return .None }
+    for file in [CATALOG_MANIFEST, CATALOG_LOCK] {
+        let before = try { Option.Some(std.sys.Fs.read("${rt.source}/$file")?) } catch { std.sys.IoError { .. } => Option<Vec<u8>>.None }
+        let saved = try { Option.Some(std.sys.Fs.read("$dir/source-$file")?) } catch { std.sys.IoError { .. } => Option<Vec<u8>>.None }
+        if before is .None || saved is .None { return .None }
+        let .Some(original) = before else { return .None }
+        let .Some(snapshot) = saved else { return .None }
+        if original != snapshot { return .None }
+    }
+    .Some(move dir)
+}
+
+fn runtime_selected(base: str) -> Result<Option<str>, CatalogError> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(rt) = runtime_find(base) else { return .Ok(.None) }
+    let (active, _previous) = read_selection(rt.store)?
+    if active.len() == 0 { return .Ok(.None) }
+    let .Some(dir) = runtime_generation(rt, active) else { return .Ok(.None) }
+    .Ok(.Some("$dir/$CATALOG_DSH"))
+}
+
+/// What this launch should run, and whether the original Harness is used unchanged.
+pub fn pick(base: str) -> Pick needs { std.sys.Env, std.sys.Fs } {
+    let out = Pick { dsh: base.clone(), model: .None, warning: "" }
+    if runtime_find(base) is .Some(_) {
+        let selected = runtime_selected(base)
+        match selected {
+            .Ok(.Some(shim)) => { out.dsh = move shim },
+            .Ok(.None) => (),
+            .Err(e) => { out.warning = "Using the original Harness: ${e.why}" },
+        }
+        return out
+    }
+    let overlay = overlay_find(base)
+    match overlay {
+        .Err(e) => { out.warning = "Using Harness's own models: ${e.why}" },
+        .Ok(.None) => (),
+        .Ok(.Some(ov)) => {
+            let selected = overlay_selected(ov)
+            match selected {
+                .Ok(.Some(sel)) => { out.model = .Some(move sel) },
+                .Ok(.None) => (),
+                .Err(e) => { out.warning = "Using Harness's own models: ${e.why}" },
+            }
+        },
+    }
+    out
+}
+
+
+priv fn read_probe_output(bytes: [u8]) -> RuntimeProbe fails { std.json.Bad } {
+    let c = std.json.Cursor.new(bytes)
+    RuntimeProbe {
+        harness: c.opt_str("harness")?,
+        adapter: c.opt_str("adapter")?,
+        range: c.opt_str("range")?,
+        catalog: c.opt_str("catalog")?,
+        schema: c.opt_u64("schema")?,
+    }
+}
+
+priv fn parse_probe_output(bytes: [u8]) -> Result<RuntimeProbe, CatalogError> {
+    let parsed = try { Option.Some(read_probe_output(bytes)?) } catch { std.json.Bad { .. } => Option<RuntimeProbe>.None }
+    match parsed {
+        .Some(probe) => .Ok(move probe),
+        .None => .Err(CatalogError { why: "Invalid probe output from the bundled Harness." }),
+    }
+}
+
+priv fn required(field: Option<str>, name: str) -> Result<str, CatalogError> {
+    match field {
+        .Some(value) => .Ok("$value"),
+        .None => .Err(CatalogError { why: "Missing $name in the bundled Harness package graph." }),
+    }
+}
+
+priv fn build_env(extra: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let vars = std.sys.Env.vars()
+    for (key, value) in vars {
+        let replaced = false
+        for (name, _) in extra { if key == name { replaced = true } }
+        if !replaced { out.push("$key=$value") }
+    }
+    for (name, value) in extra { out.push("$name=$value") }
+    out
+}
+
+priv fn kill_group(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    let cmd = std.sys.command("kill")
+    std.sys.arg(mut cmd, "-KILL")
+    // Without this, Linux's `kill` reads `-1234` as `-1`, which is every process of the user.
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "-$pid")
+    let _ran = std.sys.Process.run(cmd) ?? return false
+    true
+}
+
+priv fn exit_ok(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+priv fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit status: $code",
+        .Signal { number } => "signal: $number",
+        .Unknown => "unknown status",
+    }
+}
+
+priv fn clip(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let cut = text.floor_char_boundary(most)
+    text[0..cut].clone()
+}
+
+priv fn run_process(cwd: str, stage: str, program: str, args: Vec<str>, extra: Vec<(str, str)>, cancel: Cancel) -> Result<Vec<u8>, CatalogError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let out_path = "$stage/command.stdout"
+    let err_path = "$stage/command.stderr"
+    let cmd = std.sys.command(program)
+    if cwd.len() > 0 { std.sys.in_dir(mut cmd, cwd) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = Option.Some(build_env(extra))
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: out_path.clone(), append: false },
+        stderr: .File { path: err_path.clone(), append: false },
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let spawned = try std.sys.spawn_io(cmd, options)
+    let child = match spawned {
+        .Ok(child) => child,
+        .Err(e) => return .Err(CatalogError { why: "Could not start $program: ${e}" }),
+    }
+    let started = std.perf.now_ns()
+    let status: Option<std.sys.Exit> = .None
+    while status.is_none() {
+        let now = std.perf.now_ns()
+        if cancel.is_cancelled() || now >= started + 180_000_000_000 {
+            let _ = kill_group(child.pid())
+            std.sys.IoChild.abort(move child)
+            return .Err(CatalogError { why: "Catalog operation canceled or timed out." })
+        }
+        let waited = try child.wait_within(40_000_000)
+        match waited {
+            .Ok(found) => status = found,
+            .Err(e) => {
+                let _ = kill_group(child.pid())
+                std.sys.IoChild.abort(move child)
+                return .Err(CatalogError { why: "Could not wait for $program: ${e}" })
+            },
+        }
+        if status.is_none() { std.sys.Clock.sleep(std.time.millis(40)) }
+    }
+    let closed = try child.close_exit()
+    match closed {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let .Some(exit) = status else { return .Err(CatalogError { why: "Catalog operation ended without a status." }) }
+    if !exit_ok(exit) {
+        let stderr = std.sys.Fs.read_text(err_path) ?? ""
+        let stdout = std.sys.Fs.read_text(out_path) ?? ""
+        let details = ""
+        for line in stderr.lines() {
+            if line.trim().len() > 0 { details = line.trim().clone(); break }
+        }
+        if details.len() == 0 {
+            for line in stdout.lines() {
+                if line.contains("ERR_") || line.contains("[ERROR]") { details = line.trim().clone(); break }
+            }
+        }
+        return .Err(CatalogError { why: "$program failed (${exit_text(exit)}). ${clip(details, 240)}" })
+    }
+    let bytes = read_bytes(out_path)?
+    std.sys.Fs.remove_tree(out_path) ?? ()
+    std.sys.Fs.remove_tree(err_path) ?? ()
+    .Ok(move bytes)
+}
+
+priv struct PluginCall { stage: str, node: str, method: str, input: str }
+
+priv fn call_plugin(call: PluginCall, cancel: Cancel) -> Result<Vec<u8>, CatalogError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let plugin = "${call.stage}/catalog-plugin.mjs"
+    write_text(plugin, CATALOG_PLUGIN)?
+    let args: Vec<str> = ["-e", CATALOG_CALL, "--", plugin.clone(), call.method.clone(), call.input.clone()]
+    let extra: Vec<(str, str)> = [("ELECTRON_RUN_AS_NODE", "1"), ("CI", "true")]
+    let got = run_process(call.stage, call.stage, call.node, args, extra, cancel)
+    std.sys.Fs.remove_tree(plugin) ?? ()
+    got
+}
+
+priv fn parse_range(range: str) -> Result<Version, CatalogError> {
+    if range.starts_with("^") {
+        let rest: str = "${range[1..range.len()]}"
+        if parse_stable(rest) is .Some(floor) && floor.major > 0 { return .Ok(floor) }
+    }
+    .Err(CatalogError { why: "Unsupported Pi AI version range ${quoted(range)}." })
+}
+
+priv struct ReleasePick { version: str, tarball: Option<str>, integrity: Option<str> }
+
+priv fn read_release_pick(bytes: [u8], floor: Version) -> Option<ReleasePick> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let versions = root.field("versions")?
+    let best: Option<Version> = .None
+    let picked = ReleasePick { version: "", tarball: .None, integrity: .None }
+    while versions.next_field()? is .Some(entry) {
+        let key_text = entry.key_str()?
+        let .Some(key) = parse_stable(key_text) else { continue }
+        if key.major != floor.major || key.earlier(floor) { continue }
+        let skipped = false
+        if entry.value.opt_field("deprecated")? is .Some(dep) {
+            if dep.kind()? is .Str && dep.as_str()? != "" { skipped = true }
+        }
+        if skipped { continue }
+        let newer = match best { .Some(prev) => prev.earlier(key), .None => true }
+        if !newer { continue }
+        best = .Some(key)
+        picked.version = key_text
+        picked.tarball = .None
+        picked.integrity = .None
+        if entry.value.opt_field("dist")? is .Some(dist) {
+            if dist.kind()? is .Object {
+                if dist.opt_field("tarball")? is .Some(t) && t.kind()? is .Str { picked.tarball = .Some(t.as_str()?) }
+                if dist.opt_field("integrity")? is .Some(i) && i.kind()? is .Str { picked.integrity = .Some(i.as_str()?) }
+            }
+        }
+    }
+    if best is .None { return .None }
+    .Some(move picked)
+}
+
+priv fn unverifiable(version: str) -> CatalogError {
+    CatalogError { why: "Registry returned no verifiable download for Pi AI $version." }
+}
+
+pub fn select_release(bytes: [u8], range: str) -> Result<Release, CatalogError> {
+    let floor = parse_range(range)?
+    let found = try { read_release_pick(bytes, floor)? } catch { std.json.Bad { .. } => Option<ReleasePick>.None }
+    let .Some(pick) = found else { return .Err(CatalogError { why: "Registry returned no compatible stable Pi AI version." }) }
+    let version = pick.version.clone()
+    let .Some(tarball) = pick.tarball else { return .Err(unverifiable(version)) }
+    if !tarball.starts_with(CATALOG_REGISTRY) { return .Err(unverifiable(version)) }
+    let .Some(integrity) = pick.integrity else { return .Err(unverifiable(version)) }
+    let digest = ""
+    for token in std.text.split_whitespace(integrity) {
+        if token.starts_with("sha512-") { digest = "${token[7..token.len()]}"; break }
+    }
+    if digest.len() == 0 { return .Err(unverifiable(version)) }
+    let decoded = try { Option.Some(std.enc.base64_decode_vec(std.bytes.of_str(digest), .Standard)?) } catch { std.Malformed { .. } => Option<Vec<u8>>.None }
+    let .Some(raw) = decoded else { return .Err(unverifiable(version)) }
+    if raw.len() != 64 { return .Err(unverifiable(version)) }
+    .Ok(Release { version: pick.version, tarball: tarball, sha512: std.enc.hex_str(raw.view_of()) })
+}
+
+priv fn read_newest_stable(bytes: [u8]) -> Option<str> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(bytes)
+    match c.kind()? {
+        .Str => {
+            let version = c.as_str()?
+            if parse_stable(version) is .Some(_) { .Some(move version) } else { .None }
+        },
+        .Array => {
+            let arr = c
+            let best: Option<Version> = .None
+            let text = ""
+            while arr.next_elem()? is .Some(elem) {
+                if elem.kind()? is .Str {
+                    let version = elem.as_str()?
+                    if parse_stable(version) is .Some(key) {
+                        let take = match best { .Some(prev) => prev.earlier(key), .None => true }
+                        if take { best = .Some(key); text = move version }
+                    }
+                }
+            }
+            if best is .Some(_) { .Some(move text) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+pub fn newest_stable_json(bytes: [u8]) -> Result<Option<str>, CatalogError> {
+    let got = try { read_newest_stable(bytes)? } catch { _ => return .Err(CatalogError { why: "Invalid registry response." }) }
+    .Ok(move got)
+}
+
+priv fn read_chat_models(bytes: [u8]) -> Vec<str> fails { std.json.Bad } {
+    let doc = std.json.Doc.parse_bytes(bytes)?
+    let root = doc.root()
+    let out: Vec<str> = []
+    let groups = root.fields()
+    while groups.next(root) is .Some(group) {
+        let models = group.value.fields()
+        while models.next(group.value) is .Some(model) {
+            let chat = false
+            if model.value.get("type") is .Some(kind) {
+                if kind.as_str() is .Some(word) && word == "chat" { chat = true }
+            }
+            if chat {
+                let raw = model.value.raw_bytes()
+                out.push(std.bytes.to_str(raw) ?? "")
+            }
+        }
+    }
+    out
+}
+
+priv fn chat_models(bytes: [u8]) -> Result<Vec<str>, CatalogError> {
+    let got = try { Option.Some(read_chat_models(bytes)?) } catch { std.json.Bad { .. } => Option<Vec<str>>.None }
+    match got {
+        .Some(models) => .Ok(move models),
+        .None => .Err(CatalogError { why: "Invalid model data in the downloaded Pi AI package." }),
+    }
+}
+
+priv fn manifest_schema(bytes: [u8]) -> Result<Option<u64>, CatalogError> {
+    let parsed = try {
+        let c = std.json.Cursor.new(bytes)
+        Option.Some(c.opt_u64("schemaVersion")?)
+    } catch { std.json.Bad { .. } => Option<Option<u64>>.None }
+    match parsed {
+        .Some(value) => .Ok(value),
+        .None => .Err(CatalogError { why: "Invalid manifest in the downloaded Pi AI package." }),
+    }
+}
+
+/// A quiet download over HTTPS only, as dshrs does it. A failed request is an error.
+priv fn fetch(stage: str, more: Vec<str>, cancel: Cancel) -> Result<Vec<u8>, CatalogError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let args: Vec<str> = ["-fsSL", "--proto", "=https", "--tlsv1.2", "--retry", "2", "--connect-timeout", "15"]
+    for one in more { args.push(one.clone()) }
+    run_process(stage, stage, "curl", args, [("CI", "true")], cancel)
+}
+
+priv fn newest_release(stage: str, range: str, cancel: Cancel) -> Result<Release, CatalogError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let url = "${CATALOG_REGISTRY}${CATALOG_PI}"
+    let args: Vec<str> = ["-H", "Accept: application/vnd.npm.install-v1+json", url]
+    let bytes = fetch(stage, args, cancel)?
+    select_release(bytes, range)
+}
+
+priv fn overlay_probe(node: str, anchor: str, stage: str, cancel: Cancel) -> Result<RuntimeProbe, CatalogError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    // `probe` takes the anchor path itself, not a config object like `overlay`.
+    let bytes = call_plugin(PluginCall { stage: stage.clone(), node: node.clone(), method: "probe", input: quoted(anchor) }, cancel)?
+    parse_probe_output(bytes)
+}
+
+priv fn download(stage: str, release: Release, schema: Option<u64>, cancel: Cancel) -> Result<str, CatalogError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let archive = "$stage/pi-ai.tgz"
+    let curl_args: Vec<str> = ["--max-filesize", "33554432", "-o", archive.clone(), release.tarball.clone()]
+    let _ = fetch(stage, curl_args, cancel)?
+    let digest = if std.os.target() == .MacOs {
+        let tool_args: Vec<str> = ["-a", "512", "pi-ai.tgz"]
+        run_process(stage, stage, "shasum", tool_args, [("CI", "true")], cancel)?
+    } else {
+        let tool_args: Vec<str> = ["pi-ai.tgz"]
+        run_process(stage, stage, "sha512sum", tool_args, [("CI", "true")], cancel)?
+    }
+    let digest_text = std.bytes.to_str(digest) ?? ""
+    let words = std.text.split_whitespace(digest_text)
+    if words.len() == 0 || words[0] != release.sha512 {
+        return .Err(CatalogError { why: "The downloaded Pi AI package failed its checksum." })
+    }
+    let tar_args: Vec<str> = ["-xzf", "pi-ai.tgz", CATALOG_DATA]
+    let _ = run_process(stage, stage, "tar", tar_args, [("CI", "true")], cancel)?
+    let data_dir = "$stage/$CATALOG_DATA"
+    let manifest_bytes = read_bytes("$data_dir/.manifest.json")?
+    let installed_schema = manifest_schema(manifest_bytes)?
+    if !same_schema(installed_schema, schema) {
+        return .Err(CatalogError { why: "Pi AI ${release.version} stores its models in a format this Harness does not know. Update Harness instead." })
+    }
+    let entries = try std.sys.Fs.list(data_dir)
+    let listed = match entries { .Ok(list) => list, .Err(e) => return .Err(CatalogError { why: "Could not list models in the downloaded Pi AI package: ${e}" }) }
+    let providers = "{"
+    let first_provider = true
+    for entry in listed {
+        if !entry.name.ends_with(".json") || entry.name.starts_with(".") || !(entry.kind is .File) { continue }
+        let provider: str = "${entry.name[0..entry.name.len() - 5]}"
+        let bytes = read_bytes("$data_dir/${entry.name}")?
+        let models = chat_models(bytes)?
+        if !first_provider { providers.push(",") }
+        first_provider = false
+        providers.push("${quoted(provider)}:[")
+        let first_model = true
+        for model in models {
+            if !first_model { providers.push(",") }
+            first_model = false
+            providers.push(model)
+        }
+        providers.push("]")
+    }
+    providers.push("}")
+    remove_tree("$stage/package")?
+    remove_tree(archive)?
+    .Ok(move providers)
+}
+
+priv fn same_schema(installed: Option<u64>, wanted: Option<u64>) -> bool {
+    match (installed, wanted) {
+        (.Some(a), .Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// What the newer data changes, and the first of the models it adds.
+priv struct Merged { added: u64, corrected: u64, names: Vec<str> }
+
+priv fn read_merged(bytes: [u8]) -> Merged fails { std.json.Bad } {
+    let c = std.json.Cursor.new(bytes)
+    let out = Merged { added: c.opt_u64("added")? ?? 0, corrected: c.opt_u64("corrected")? ?? 0, names: [] }
+    if c.get_field("names")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(one) { out.names.push(one.as_str()?) }
+    }
+    out
+}
+
+/// ` New: a, b and 3 more.`, or nothing.
+priv fn Merged.listed(m: Merged) -> str {
+    if m.names.len() == 0 { return "" }
+    let rest = m.added.saturating_sub(m.names.len())
+    " New: ${std.text.join(m.names, ", ")}${if rest > 0 { " and $rest more" } else { "" }}."
+}
+
+priv fn merge_counts(bytes: [u8]) -> Result<Merged, CatalogError> {
+    let parsed = try { Option.Some(read_merged(bytes)?) } catch { std.json.Bad { .. } => Option<Merged>.None }
+    match parsed {
+        .Some(merged) => .Ok(move merged),
+        .None => .Err(CatalogError { why: "Invalid overlay report from the catalog plugin." }),
+    }
+}
+
+priv fn read_catalog_version(path: str, base: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = match read_bytes(path) { .Ok(found) => found, .Err(_) => return .None }
+    let got = try {
+        let c = std.json.Cursor.new(bytes)
+        Option.Some((c.opt_str("base")? ?? "", c.opt_str("version")? ?? ""))
+    } catch { std.json.Bad { .. } => Option<(str, str)>.None }
+    let .Some((at_base, version)) = got else { return .None }
+    if at_base == base && version.len() > 0 { .Some(move version) } else { .None }
+}
+
+priv fn config_json(anchor: str, file: str) -> str {
+    "{\"anchor\":${quoted(anchor)},\"file\":${quoted(file)}}"
+}
+
+priv struct OverlayPlan {
+    version: str,
+    release: Release,
+    up_to_date: bool,
+    prior: str,
+    merged: Merged,
+}
+
+priv fn overlay_plan(ov: Overlay, stage: str, cancel: Cancel) -> Result<OverlayPlan, CatalogError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let (active, _previous) = read_selection(ov.store)?
+    let active_ok = active.len() > 0 && selected_generation(ov.store, active, CATALOG_FILE)
+    let probe = overlay_probe(ov.node, ov.anchor, stage, cancel)?
+    let base = required(probe.catalog, "catalog")?
+    let current: Option<str> = if active_ok {
+        read_catalog_version("${ov.store}/$active/$CATALOG_FILE", base)
+    } else { .None }
+    let version = match current { .Some(v) => v.clone(), .None => base.clone() }
+    let range = required(probe.range, "range")?
+    let release = newest_release(stage, range, cancel)?
+    let up_to_date = release.version == version
+        || (parse_stable(version) is .Some(old) && parse_stable(release.version) is .Some(new) && old.later(new))
+    if up_to_date {
+        return .Ok(OverlayPlan { version, release, up_to_date: true, prior: "", merged: Merged { added: 0, corrected: 0, names: [] } })
+    }
+    let providers = download(stage, release, probe.schema, cancel)?
+    let file = "$stage/$CATALOG_FILE"
+    let catalog_text = "{\"version\":${quoted(release.version)},\"base\":${quoted(base)},\"providers\":$providers}"
+    write_text(file, catalog_text)?
+    let input = config_json(ov.anchor, file)
+    let merged = call_plugin(PluginCall { stage: stage.clone(), node: ov.node.clone(), method: "overlay", input }, cancel)?
+    let found = merge_counts(merged)?
+    let prior = if current is .Some(_) { active.clone() } else { "" }
+    .Ok(OverlayPlan { version, release, up_to_date: false, prior, merged: move found })
+}
+
+priv fn overlay_change_stage(ov: Overlay, rollback: bool, cancel: Cancel, stage: str) -> Result<(str, bool), CatalogError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let (active, previous) = read_selection(ov.store)?
+    let active_ok = active.len() > 0 && selected_generation(ov.store, active, CATALOG_FILE)
+    if rollback {
+        if !active_ok { return .Ok(("No catalog update to roll back.", false)) }
+        let prior = if previous.len() > 0 && selected_generation(ov.store, previous, CATALOG_FILE) { previous.clone() } else { "" }
+        select(SelectionWrite { stage: stage.clone(), store: ov.store.clone(), active: prior, previous: "" }, cancel)?
+        return .Ok(("Catalog rolled back for the next launch. If your start model came from the update, start with --model PROVIDER/MODEL to use another.", false))
+    }
+    let plan = overlay_plan(ov, stage, cancel)?
+    if plan.up_to_date {
+        return .Ok(("Pi AI ${plan.version} is already up to date for this Harness.", false))
+    }
+    let id = base_name(stage)
+    select(SelectionWrite { stage: stage.clone(), store: ov.store.clone(), active: id.clone(), previous: plan.prior.clone() }, cancel)?
+    prune(ov.store, id, plan.prior)
+    .Ok(("Pi AI models ${plan.version} → ${plan.release.version}: ${plan.merged.added} added, ${plan.merged.corrected} corrected compared with this Harness. Restart dshblood to use them.", true))
+}
+
+priv fn make_scratch() -> Result<str, CatalogError> needs { std.sys.Env, std.sys.Fs } {
+    let base = std.sys.temp_dir()
+    let stamp = std.perf.now_ns()
+    let n: u64 = 0
+    while n < 1000 {
+        let dir = "$base/dshblood-catalog-check-$stamp-$n"
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(dir, 0o700)
+        match made {
+            .Ok(()) => return .Ok(move dir),
+            .Err(e) => if e.kind is .Exists { n += 1 } else { return .Err(CatalogError { why: "Could not create $dir: ${e}" }) },
+        }
+    }
+    .Err(CatalogError { why: "Could not create a catalog check folder." })
+}
+
+priv fn overlay_check_stage(ov: Overlay, cancel: Cancel, stage: str) -> Result<str, CatalogError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let plan = overlay_plan(ov, stage, cancel)?
+    if plan.up_to_date {
+        return .Ok("Pi AI ${plan.version} is already up to date for this Harness.")
+    }
+    .Ok("Pi AI models ${plan.version} → ${plan.release.version} is available: ${plan.merged.added} added, ${plan.merged.corrected} corrected compared with this Harness.${plan.merged.listed()} Run /update-catalog to apply it for the next launch.")
+}
+
+priv fn overlay_check(ov: Overlay, cancel: Cancel) -> Result<str, CatalogError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let stage = make_scratch()?
+    let outcome = overlay_check_stage(ov, cancel, stage)
+    std.sys.Fs.remove_tree(stage) ?? ()
+    outcome
+}
+
+priv fn overlay_change(ov: Overlay, rollback: bool, cancel: Cancel) -> Result<str, CatalogError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let lock = lock_store(ov.store)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let stage = make_stage(ov.store)?
+    let outcome = overlay_change_stage(ov, rollback, cancel, stage)
+    match outcome {
+        .Ok((message, keep)) => {
+            if !keep { std.sys.Fs.remove_tree(stage) ?? () }
+            .Ok(move message)
+        },
+        .Err(e) => {
+            std.sys.Fs.remove_tree(stage) ?? ()
+            .Err(move e)
+        },
+    }
+}
+
+priv fn runtime_probe(cwd: str, stage: str, verify: bool, cancel: Cancel) -> Result<RuntimeProbe, CatalogError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let mode = if verify { "verify" } else { "read" }
+    let args: Vec<str> = ["-e", CATALOG_PROBE, mode]
+    let bytes = run_process(cwd, stage, "node", args, [("CI", "true")], cancel)?
+    parse_probe_output(bytes)
+}
+
+priv fn runtime_change_stage(rt: Runtime, rollback: bool, cancel: Cancel, stage: str) -> Result<(str, bool), CatalogError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let (active, previous) = read_selection(rt.store)?
+    let active_dir = if active.len() > 0 { runtime_generation(rt, active) } else { Option<str>.None }
+    if rollback {
+        if active_dir is .None { return .Ok(("No catalog update to roll back.", false)) }
+        let prior = if previous.len() > 0 && runtime_generation(rt, previous) is .Some(_) { previous.clone() } else { "" }
+        select(SelectionWrite { stage: stage.clone(), store: rt.store.clone(), active: prior, previous: "" }, cancel)?
+        return .Ok(("Catalog rolled back for the next launch.", false))
+    }
+    let current = match active_dir { .Some(dir) => dir, .None => rt.source.clone() }
+    let installed = runtime_probe(current, stage, false, cancel)?
+    let range = required(installed.range, "range")?
+    let view_args: Vec<str> = ["view", "${CATALOG_PI}@${range}", "version", "--json"]
+    let listing = run_process(stage, stage, "pnpm", view_args, [("CI", "true")], cancel)?
+    let maybe_latest = newest_stable_json(listing)?
+    let .Some(latest) = maybe_latest else {
+        return .Err(CatalogError { why: "Registry returned no compatible stable Pi AI version." })
+    }
+    let version = required(installed.catalog, "catalog")?
+    if latest == version {
+        return .Ok(("Pi AI $version is already up to date for this Harness.", false))
+    }
+    if parse_stable(version) is .Some(old) && parse_stable(latest) is .Some(new) && old.later(new) {
+        return .Ok(("Pi AI $version is already up to date for this Harness.", false))
+    }
+    if exists("${rt.source}/pnpm-workspace.yaml") || exists("${rt.source}/.npmrc") {
+        return .Err(CatalogError { why: "Catalog updates require a standalone pnpm runtime without local workspace or npm configuration." })
+    }
+    for file in [CATALOG_MANIFEST, CATALOG_LOCK] {
+        copy_file("${rt.source}/$file", "$stage/source-$file")?
+        copy_file("$stage/source-$file", "$stage/$file")?
+    }
+    let workspace = "packages:\n  - '.'\noverrides:\n  '@deepseek-ai/dsh-llm-pi-ai>${CATALOG_PI}': '$latest'\n"
+    write_text("$stage/pnpm-workspace.yaml", workspace)?
+    let install_args: Vec<str> = ["install", "--no-frozen-lockfile", "--ignore-scripts"]
+    let _ = run_process(stage, stage, "pnpm", install_args, [("CI", "true")], cancel)?
+    let candidate = runtime_probe(stage, stage, true, cancel)?
+    let dsh_path = "$stage/$CATALOG_DSH"
+    let version_output = run_process(stage, stage, dsh_path, ["--version"], [("CI", "true")], cancel)?
+    let cli_version = (std.bytes.to_str(version_output) ?? "").trim()
+    let harness = required(installed.harness, "harness")?
+    let adapter = match installed.adapter { .Some(found) => found, .None => "" }
+    let candidate_catalog = match candidate.catalog { .Some(found) => found, .None => "" }
+    let candidate_harness = match candidate.harness { .Some(found) => found, .None => "" }
+    let candidate_adapter = match candidate.adapter { .Some(found) => found, .None => "" }
+    if candidate_catalog != latest || candidate_harness != harness || candidate_adapter != adapter || cli_version != harness {
+        return .Err(CatalogError { why: "The staged Harness did not load the requested catalog with the original adapter." })
+    }
+    let id = base_name(stage)
+    if runtime_generation(rt, id) is .None {
+        return .Err(CatalogError { why: "The base Harness changed during the update; try again." })
+    }
+    let prior = if active_dir is .Some(_) { active.clone() } else { "" }
+    select(SelectionWrite { stage: stage.clone(), store: rt.store.clone(), active: id.clone(), previous: prior.clone() }, cancel)?
+    prune(rt.store, id, prior)
+    .Ok(("Pi AI $version → $latest verified. Restart dshblood to use the new catalog.", true))
+}
+
+priv fn runtime_check_stage(rt: Runtime, cancel: Cancel, stage: str) -> Result<str, CatalogError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let (active, _previous) = read_selection(rt.store)?
+    let active_dir = if active.len() > 0 { runtime_generation(rt, active) } else { Option<str>.None }
+    let current = match active_dir { .Some(dir) => dir, .None => rt.source.clone() }
+    let installed = runtime_probe(current, stage, false, cancel)?
+    let range = required(installed.range, "range")?
+    let view_args: Vec<str> = ["view", "${CATALOG_PI}@${range}", "version", "--json"]
+    let listing = run_process(stage, stage, "pnpm", view_args, [("CI", "true")], cancel)?
+    let maybe_latest = newest_stable_json(listing)?
+    let .Some(latest) = maybe_latest else {
+        return .Err(CatalogError { why: "Registry returned no compatible stable Pi AI version." })
+    }
+    let version = required(installed.catalog, "catalog")?
+    if latest == version || (parse_stable(version) is .Some(old) && parse_stable(latest) is .Some(new) && old.later(new)) {
+        return .Ok("Pi AI $version is already up to date for this Harness.")
+    }
+    .Ok("Pi AI $version → $latest is available for this Harness. Run /update-catalog to stage it for the next launch.")
+}
+
+priv fn runtime_check(rt: Runtime, cancel: Cancel) -> Result<str, CatalogError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let stage = make_scratch()?
+    let outcome = runtime_check_stage(rt, cancel, stage)
+    std.sys.Fs.remove_tree(stage) ?? ()
+    outcome
+}
+
+priv fn runtime_change(rt: Runtime, rollback: bool, cancel: Cancel) -> Result<str, CatalogError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let lock = lock_store(rt.store)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let stage = make_stage(rt.store)?
+    let outcome = runtime_change_stage(rt, rollback, cancel, stage)
+    match outcome {
+        .Ok((message, keep)) => {
+            if !keep { std.sys.Fs.remove_tree(stage) ?? () }
+            .Ok(move message)
+        },
+        .Err(e) => {
+            std.sys.Fs.remove_tree(stage) ?? ()
+            .Err(move e)
+        },
+    }
+}
+
+/// Runs one `/update-catalog` operation for `base`, the Harness command the user launched.
+pub fn update(base: str, action: CatalogAction, cancel: Cancel) -> Report
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    if runtime_find(base) is .Some(rt) {
+        let result = match action {
+            .Check => runtime_check(rt, cancel),
+            .Rollback => runtime_change(rt, true, cancel),
+            .Update => runtime_change(rt, false, cancel),
+        }
+        return match result {
+            .Ok(message) => Report.good(message),
+            .Err(e) => Report.bad(e.why),
+        }
+    }
+    let found = overlay_find(base)
+    let overlay = match found {
+        .Ok(.Some(ov)) => ov,
+        .Ok(.None) => return Report.bad("This command needs the DeepSeek Harness desktop app, or Harness installed with npm or pnpm. Launch with its own dsh, not a wrapper."),
+        .Err(e) => return Report.bad(e.why),
+    }
+    let result = match action {
+        .Check => overlay_check(overlay, cancel),
+        .Rollback => overlay_change(overlay, true, cancel),
+        .Update => overlay_change(overlay, false, cancel),
+    }
+    match result {
+        .Ok(message) => Report.good(message),
+        .Err(e) => Report.bad(e.why),
+    }
+}
+
+/// The copy of this program that runs `/update-catalog`, if one does. Its files are in the connection's folder,
+/// which nobody else can enter.
+pub struct CatalogJob { pid: u32, result: str, marker: str }
+
+pub fn CatalogJob.none() -> CatalogJob { CatalogJob { pid: 0, result: "", marker: "" } }
+pub fn CatalogJob.runs(j: CatalogJob) -> bool { j.pid != 0 }
+
+/// Starts it. Returns what went wrong, if anything.
+pub fn CatalogJob.start(mut j: CatalogJob, base: str, action: CatalogAction, dir: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    j.result = "$dir/catalog.json"
+    j.marker = "$dir/catalog.run"
+    std.sys.Fs.remove_tree(j.result) ?? ()
+    if write_text(j.marker, "") is .Err(e) { return e.why.clone() }
+    match start_worker(base, action, j.result, j.marker) {
+        .Ok(pid) => { j.pid = pid; "" },
+        .Err(e) => e.why.clone(),
+    }
+}
+
+/// Whether it has ended, waiting for that at most `wait` ns.
+priv fn CatalogJob.ended(j: CatalogJob, wait: u64) -> bool needs { std.sys.Clock, JobSys } {
+    let until = std.perf.now_ns() + wait
+    let status = std.sys.SpawnStatus { value: 0 }
+    while true {
+        let reaped: Result<i32, std.os.Errno> = try JobSys.waitpid(j.pid.to_i32(), mut status, std.sys.WNOHANG)
+        if !(reaped is .Ok(0)) { return true }
+        if std.perf.now_ns() >= until { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    true
+}
+
+/// What it did, once it has ended: only then is its answer whole.
+pub fn CatalogJob.done(mut j: CatalogJob) -> Option<Report> needs { std.sys.Fs, std.sys.Clock, JobSys } {
+    if j.pid == 0 || !j.ended(0) { return .None }
+    let report = if exists(j.result) { match read_report(j.result) { .Ok(r) => r, .Err(e) => Report.bad(e.why) } } else { Report.bad("Catalog worker failed.") }
+    j.forget()
+    .Some(move report)
+}
+
+/// Gives it up. It cleans up after itself within a moment, or else is killed.
+pub fn CatalogJob.stop(mut j: CatalogJob) needs { std.sys.Fs, std.sys.Clock, JobSys } {
+    if j.pid == 0 { return }
+    std.sys.Fs.remove_tree(j.marker) ?? ()
+    if !j.ended(3_000_000_000) {
+        let _ = JobSys.kill(-j.pid.to_i32(), std.sys.SIGKILL)
+        let _ = j.ended(1_000_000_000)
+    }
+    j.forget()
+}
+
+priv fn CatalogJob.forget(mut j: CatalogJob) needs { std.sys.Fs } {
+    j.pid = 0
+    std.sys.Fs.remove_tree(j.result) ?? ()
+    std.sys.Fs.remove_tree(j.marker) ?? ()
+}
+
+/// Starts a separate copy of this program to run `/update-catalog`, writing its result to `result`.
+priv fn start_worker(base: str, action: CatalogAction, result: str, marker: str) -> Result<u32, CatalogError> needs { std.sys.Process } {
+    let self_path = std.sys.Process.self_path() ?? return .Err(CatalogError { why: "Could not find this program." })
+    let cmd = std.sys.command(self_path)
+    for a in ["__catalog", result.clone(), marker.clone(), base.clone(), action.name()] { std.sys.arg(mut cmd, a) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null,
+        own_group: true, reset_sigpipe: true, detached: false,
+    }
+    let spawned = try std.sys.spawn_io(cmd, options)
+    let child = match spawned {
+        .Ok(found) => found,
+        .Err(e) => return .Err(CatalogError { why: "Could not start the catalog worker: ${e}" }),
+    }
+    let detached = std.sys.IoChild.detach(move child)
+    match detached {
+        .Ok(pid) => .Ok(pid),
+        .Err(e) => {
+            let std.sys.IoDetachError { child, error } = move e
+            std.sys.IoChild.abort(move child)
+            .Err(CatalogError { why: "Could not start the catalog worker: ${error}" })
+        },
+    }
+}
+
+pub fn read_report(path: str) -> Result<Report, CatalogError> needs { std.sys.Fs } {
+    let bytes = read_bytes(path)?
+    let parsed = try {
+        let c = std.json.Cursor.new(bytes)
+        Option.Some(Report { ok: c.bool_or("ok", false)?, text: c.str_or("text", "")? })
+    } catch { std.json.Bad { .. } => Option<Report>.None }
+    match parsed {
+        .Some(report) => .Ok(move report),
+        .None => .Err(CatalogError { why: "The catalog worker returned an invalid result." }),
+    }
+}
+
+/// The hidden mode: runs one catalog operation and writes its result for the parent.
+pub fn worker_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let result = "${args[0]}"
+    let cancel = Cancel.at("${args[1]}")
+    let report = update("${args[2]}", CatalogAction.parse("${args[3]}"), cancel)
+    let text = "{\"ok\":${if report.ok { "true" } else { "false" }},\"text\":${quoted(report.text)}}"
+    let wrote = try std.sys.Fs.write(result, std.bytes.of_str(text))
+    match wrote {
+        .Ok(()) => 0,
+        .Err(_) => 1,
+    }
+}

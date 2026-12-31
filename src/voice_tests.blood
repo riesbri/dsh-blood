@@ -1,0 +1,120 @@
+namespace dshblood
+
+priv fn talker(how: str) -> App {
+    let app = App.new("~")
+    app.phase = .Ready
+    app.whale.how = "off"
+    app.set_voice(how)
+    app.voice.releases = true
+    app
+}
+
+priv fn space(mut app: App, kind: u8, now: u64) -> bool {
+    let acts: Vec<Act> = []
+    app.voice_key(' ', 0, kind, now, mut acts)
+}
+
+priv fn say_voice(mut app: App, more: str) { app.heard(std.json.Cursor.new(std.bytes.of_str("{\"run\":${app.voice.run},$more}"))) ?? () }
+
+test "space is a space until it is held, and then talks until it is let go" {
+    let app = talker("on")
+    assert space(mut app, terminal.KEY_PRESS, 1) && app.draft.text == ""
+    assert space(mut app, terminal.KEY_RELEASE, 100_000_000) && app.draft.text == " " && app.post.len() == 0
+    let _ = space(mut app, terminal.KEY_PRESS, 1_000_000_000)
+    assert app.voice.due() == 1_350_000_000 && !app.voice_on(1_349_999_999)
+    assert app.voice_on(1_350_000_000) && app.voice.state == .Recording && app.voice.due() == 0
+    let _ = space(mut app, terminal.KEY_REPEAT, 1_400_000_000)
+    say_voice(mut app, "\"level\":50")
+    say_voice(mut app, "\"partial\":\"hello wor\"")
+    let g = terminal.new_grid(80, 24)
+    app.draw(mut g, 0)
+    assert on_screen(g).contains("● Listening ━━━━━━────── · hello wor")
+    let _ = space(mut app, terminal.KEY_RELEASE, 2_000_000_000)
+    assert app.voice.state == .Finalizing && app.post.len() == 2 && app.post[1].1 == ",\"run\":1,\"on\":false"
+    say_voice(mut app, "\"final\":\"hello world\"")
+    say_voice(mut app, "\"done\":true")
+    assert app.draft.text == " hello world " && app.voice.state == .Ready && app.post.len() == 2
+}
+
+test "a letter typed before space is let go comes after it" {
+    let app = talker("on")
+    let acts: Vec<Act> = []
+    let _ = space(mut app, terminal.KEY_PRESS, 1)
+    assert !app.voice_key('b', 0, terminal.KEY_PRESS, 2, mut acts)
+    app.key('b', 0, 2, mut acts)
+    assert !space(mut app, terminal.KEY_RELEASE, 3) && app.draft.text == " b"
+}
+
+test "without key releases space stays a space, and tapping works" {
+    let app = App.new("~")
+    app.phase = .Ready
+    app.set_voice("on")
+    assert !space(mut app, terminal.KEY_PRESS, 1) && app.voice.pressed == 0
+    app.set_voice("tap")
+    assert space(mut app, terminal.KEY_PRESS, 1) && app.voice.state == .Recording
+    assert space(mut app, terminal.KEY_PRESS, 2) && app.voice.state == .Finalizing
+}
+
+test "what covers the prompt drops the recording, and its late words are ignored" {
+    let app = talker("tap")
+    let _ = space(mut app, terminal.KEY_PRESS, 1)
+    app.help = true
+    assert app.voice_on(2) && app.voice.state == .Ready && app.post[1].1.contains("\"drop\":true")
+    app.help = false
+    say_voice(mut app, "\"final\":\"too late\"")
+    assert app.draft.text == ""
+    let _ = space(mut app, terminal.KEY_PRESS, 3)
+    app.heard(std.json.Cursor.new(std.bytes.of_str("{\"run\":1,\"final\":\"older\"}"))) ?? ()
+    assert app.draft.text == "" && app.voice.state == .Recording
+    say_voice(mut app, "\"bad\":\"DEEPGRAM_API_KEY is not set\"")
+    assert app.voice.error == "DEEPGRAM_API_KEY is not set" && app.voice.state == .Ready && app.post.len() == 3
+}
+
+test "space in a command is a space" {
+    let app = talker("tap")
+    app.draft.replace("/cd")
+    assert !space(mut app, terminal.KEY_PRESS, 1) && app.voice.state == .Ready
+}
+
+test "the same words may be said twice, and none go into a command unnoticed" {
+    let app = talker("tap")
+    let _ = space(mut app, terminal.KEY_PRESS, 1)
+    say_voice(mut app, "\"final\":\"yes\"")
+    say_voice(mut app, "\"final\":\"yes\"")
+    assert app.draft.text == "yes yes "
+    app.draft.replace("/cd")
+    say_voice(mut app, "\"final\":\"home\"")
+    assert app.draft.text == "/cd" && app.toast is .Some(t) && t.text.contains("home")
+}
+
+test "a recording that the plugin could not begin is over, and so is one of a session that is left" {
+    let app = talker("tap")
+    let s = Session.new("s", "mock/big", Folders { cwd: "/w", home: "/h" })
+    let _ = space(mut app, terminal.KEY_PRESS, 1)
+    s.line(mut app, "{\"method\":\"live/error\",\"params\":{\"about\":\"live/voice\",\"message\":\"broken\"}}") ?? ()
+    assert app.voice.state == .Ready && app.voice.error == "broken"
+    let _ = space(mut app, terminal.KEY_PRESS, 2)
+    assert app.voice.state == .Recording && app.voice.error == ""
+    let _ = s.submit(mut app, "/new")
+    assert app.voice.state == .Ready && app.post[app.post.len() - 1].1.contains("\"drop\":true")
+}
+
+test "voice is turned off with its recording, and tells how it is" {
+    let app = talker("tap")
+    let _ = space(mut app, terminal.KEY_PRESS, 1)
+    app.set_voice("status")
+    assert app.voice.state == .Recording && app.toast is .Some(t) && t.text.contains("tap Space")
+    app.set_voice("off")
+    assert app.voice.state == .Ready && !app.voice.shows() && app.post[1].1.contains("\"drop\":true")
+    assert !space(mut app, terminal.KEY_PRESS, 2)
+}
+
+test "a repeat does not begin a hold, and a held space leaves the list of subagents" {
+    let app = talker("on")
+    let _ = space(mut app, terminal.KEY_REPEAT, 1)
+    assert app.voice.pressed == 0
+    app.crew.focused = true
+    let _ = space(mut app, terminal.KEY_PRESS, 2)
+    let _ = space(mut app, terminal.KEY_RELEASE, 3)
+    assert !app.crew.focused && app.draft.text == " "
+}

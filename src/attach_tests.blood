@@ -1,0 +1,125 @@
+/// Attachments.
+namespace dshblood
+
+/// Takes an answer; whether the Enter that waited for it is pressed now.
+fn takes(mut app: App, text: str) -> bool { app.got_attachment(std.json.Cursor.new(std.bytes.of_str(text))) ?? (); app.takes_enter() }
+
+fn idle_app() -> App { let app = App.new("~"); app.phase = .Ready; app }
+
+test "enter waits for what is being read, and esc gives it up" {
+    let app = idle_app()
+    app.attach("image", "a.png", "/w")
+    let acts: Vec<Act> = []
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert acts.len() == 0 && app.attached.send
+    assert takes(mut app, "{\"n\":1,\"name\":\"a.png\",\"size\":\"1 B\",\"block\":\"{}\"}")
+    assert app.attached.staged.len() == 1
+    app.attach("paste", "", "")
+    app.key(terminal.KEY_ESCAPE, 0, 0, mut acts)
+    assert !takes(mut app, "{\"n\":2,\"text\":\"late\"}") && app.draft.text.len() == 0
+    // An image is a message by itself; Backspace removes it.
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert acts.len() == 1
+    app.key(terminal.KEY_BACKSPACE, 0, 0, mut acts)
+    assert app.attached.staged.len() == 0
+}
+
+test "an edit takes back the Enter that waits for a file, and what is read itself does not" {
+    for edit in [false, true] {
+        let app = idle_app()
+        let acts: Vec<Act> = []
+        app.attach("paste", "", "")
+        app.draft.replace("hi ")
+        app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+        assert app.attached.send
+        if edit { app.draft.insert("!"); app.after_edit(mut acts) }
+        assert takes(mut app, "{\"n\":1,\"text\":\"there\"}") != edit
+        assert app.draft.text == (if edit { "hi !there" } else { "hi there" }) && acts.len() == 0
+    }
+}
+
+test "a prompt carries its attachments, and gets them back when it is not sent" {
+    let with: Vec<Staged> = [Staged { name: "a.png", size: "1 B", block: "{\"type\":\"image\"}", file: false }]
+    assert content_blocks("hi", with) == "[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"image\"}]"
+    assert content_blocks("", with) == "[{\"type\":\"image\"}]"
+    assert with_names("hi", with) == "hi\n▣ a.png"
+    assert (user_text(std.json.Cursor.new(std.bytes.of_str("{\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"file\",\"attachment\":{\"name\":\"n\"}}]}"))) ?? "") == "hi\n▤ n"
+    let app = idle_app()
+    app.sent.push(Sent { request: 1, id: "m", text: "hi", how: .Queued, with: [Staged { name: "a.png", size: "1 B", block: "", file: false }] })
+    assert app.untaken(["m"]).len() == 1 && app.attached.staged.len() == 1
+}
+
+priv fn picture_of(name: str, file: bool) -> Staged { Staged { name: name.clone(), size: "1 B", block: "{}", file } }
+
+priv fn names(app: App) -> str {
+    let out = ""
+    for one in app.attached.staged { out.push(one.name) }
+    out
+}
+
+test "what comes back is staged in the order it was sent" {
+    let app = idle_app()
+    app.sent.push(Sent { request: 1, id: "m", text: "one", how: .Queued, with: [picture_of("a", false)] })
+    app.sent.push(Sent { request: 2, id: "n", text: "two", how: .Queued, with: [picture_of("b", false), picture_of("c", true)] })
+    app.attached.staged.push(picture_of("d", true))
+    assert app.untaken(["m", "n"]).len() == 2 && names(app) == "abcd"
+    app.detach()
+    assert names(app) == ""
+    // `/queue clear` keeps them too.
+    app.shell.waiting.push(Waits { text: "one", command: false, with: [picture_of("a", false)] })
+    app.shell.waiting.push(Waits { text: "ls", command: true, with: [] })
+    app.shell.waiting.push(Waits { text: "two", command: false, with: [picture_of("b", false)] })
+    assert app.drop_waiting() == 3 && names(app) == "ab"
+}
+
+test "images that are still read count, and too many are not sent" {
+    let app = idle_app()
+    for _ in 0..19 { app.attached.staged.push(picture_of("a", false)) }
+    app.attach("image", "b.png", "/w")
+    app.attach("image", "c.png", "/w")
+    assert app.attached.reading.len() == 1 && app.post.len() == 1
+    app.attach("file", "d", "/w")
+    assert app.attached.reading.len() == 2
+    app.forget_reading()
+    for _ in 0..2 { app.attached.staged.push(picture_of("a", false)) }
+    app.draft.replace("hi")
+    let acts: Vec<Act> = []
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert acts.len() == 0 && app.draft.text == "hi"
+    let _ = app.attached.staged.try_remove(0)
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert acts.len() == 1
+}
+
+test "the enter that waits is kept while something covers the prompt, and esc tells the plugin" {
+    let app = idle_app()
+    let acts: Vec<Act> = []
+    app.attach("file", "a", "/w")
+    app.draft.replace("hi")
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    app.help = true
+    assert !takes(mut app, "{\"n\":1,\"name\":\"a\",\"size\":\"1 B\",\"block\":\"{}\",\"file\":true}")
+    app.help = false
+    assert app.takes_enter() && !app.takes_enter()
+    app.attach("file", "b", "/w")
+    app.key(terminal.KEY_ESCAPE, 0, 0, mut acts)
+    let last = app.post[app.post.len() - 1].clone()
+    assert last.0 == "unattach" && last.1 == ",\"upto\":2" && acts.len() == 0
+}
+
+test "a message sent while its attachment is read goes to Harness with it, and nothing is waited for once Harness is gone" {
+    let app = idle_app()
+    let s = Session.new("s", "mock/big", Folders { cwd: "/w", home: "/h" })
+    app.attach("file", "a", "/w")
+    app.draft.replace("hi")
+    let acts: Vec<Act> = []
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    s.line(mut app, "{\"method\":\"live/attached\",\"params\":{\"n\":1,\"name\":\"a\",\"size\":\"1 B\",\"block\":\"{\\\"type\\\":\\\"file\\\"}\",\"file\":true}}") ?? ()
+    assert app.sent.len() == 0
+    s.advance(mut app)
+    assert app.sent.len() == 1 && app.sent[0].with.len() == 1 && app.draft.text == ""
+    app.attach("file", "b", "/w")
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    s.closed(mut app, "")
+    assert app.attached.reading.len() == 0 && !app.attached.send && app.attached.staged.len() == 1
+}

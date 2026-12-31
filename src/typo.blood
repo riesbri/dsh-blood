@@ -1,0 +1,72 @@
+/// Enter keeps a prompt that begins with a command nobody knows, once, as it is likely a slip of the
+/// finger. Harness would send it to the model.
+namespace dshblood
+
+/// Whether Enter has to wait: for the skills, or once more for the user.
+pub fn App.doubts(mut app: App) -> bool {
+    let .Some(name) = app.unknown_name() else { return false }
+    if app.skills_are == .Unread {
+        app.hold_enter(true)
+        app.say("Sending once Harness has listed its skills", ACCENT)
+        return true
+    }
+    // Without them it could be one that is only not known.
+    if app.skills_are == .Failed { return false }
+    if app.doubted == app.draft.text { app.doubted = ""; app.toast = .None; return false }
+    app.doubted = app.draft.text.clone()
+    app.say(if app.nearest(name) is .Some(near) { "No command $name · did you mean $near? · Enter again sends it" } else { "No command or skill $name · Enter again sends it" }, WARN)
+    true
+}
+
+/// The name the draft begins with, if it is shaped like a command's and neither Harness nor dshblood has it.
+priv fn App.unknown_name(app: App) -> Option<str> {
+    if !app.commands_known || app.is_command(app.draft.text) { return .None }
+    let typed = app.draft.text.trim_start()
+    if !typed.starts_with("/") { return .None }
+    let name = typed[0..name_end(typed)].clone()
+    if name.len() < 2 || !std.text.is_ascii_alpha(name.byte(1)) { return .None }
+    // `/tmp/x` is a path.
+    for i in 2..name.len() { let b = name.byte(i); if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return .None } }
+    // What is folded was pasted, not typed.
+    let end = app.draft.text.len() - typed.len() + name.len()
+    for f in app.draft.folds { if f.from < end { return .None } }
+    for one in app.skills { if one.value == name { return .None } }
+    .Some(move name)
+}
+
+/// The name that was most likely meant: one a slip or two away, or else the first that this one begins.
+priv fn App.nearest(app: App, name: str) -> Option<str> {
+    let low = name.lower()
+    let most: u64 = if low.len() < 4 { 0 } else if low.len() < 7 { 1 } else { 2 }
+    let best = Option<(u64, str)>.None
+    let begun = Option<str>.None
+    for i in 0..app.commands.len() + app.skills.len() {
+        let known = app.commands.len()
+        let one = if i < known { app.commands[i].value.clone() } else { app.skills[i - known].value.clone() }
+        if app.refusal(one).len() > 0 { continue }
+        if begun.is_none() && low.len() > 2 && one.starts_with(low) { begun = .Some(one.clone()) }
+        let far = slips(low, one)
+        if far <= most && (if best is .Some((least, _)) { far < least } else { true }) { best = .Some((far, move one)) }
+    }
+    if best is .Some((_, near)) { .Some(near.clone()) } else { begun }
+}
+
+/// Letters that are missing, too many, wrong, or swapped with the next one.
+fn slips(a: str, b: str) -> u64 {
+    let n = b.len() + 1
+    // The row before the last, the last, and this one.
+    let older: Vec<u64> = []
+    let old: Vec<u64> = []
+    for j in 0..n { old.push(j); older.push(0) }
+    for i in 1..a.len() + 1 {
+        let row: Vec<u64> = [i]
+        for j in 1..n {
+            let wrong: u64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+            let least = std.num.min<u64>(old[j - 1] + wrong, std.num.min<u64>(old[j], row[j - 1]) + 1)
+            if i > 1 && j > 1 && a.byte(i - 1) == b.byte(j - 2) && a.byte(i - 2) == b.byte(j - 1) { least = std.num.min<u64>(least, older[j - 2] + 1) }
+            row.push(least)
+        }
+        older = std.mem.replace(mut old, row)
+    }
+    old[n - 1]
+}

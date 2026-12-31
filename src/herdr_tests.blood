@@ -1,0 +1,176 @@
+/// What Herdr is told: the state, the way back and the shape of a report.
+namespace dshblood
+
+priv fn at_rest() -> App {
+    let app = App.new("~")
+    app.phase = .Ready
+    app
+}
+
+priv fn asks(mut app: App, params: str) fails { std.json.Bad } {
+    if Inquiry.read("q", std.json.Cursor.new(std.bytes.of_str(params)))? is .Some(q) { app.inquiries.push(q) }
+}
+
+test "the state is what the main agent does" {
+    let app = App.new("~")
+    app.phase = .Starting
+    assert app.standing() == .Working
+    app.phase = .Ready
+    assert app.standing() == .Idle
+    for turn in [Turn.Sent, .Running, .Stopping, .Opening] { app.turn = turn; assert app.standing() == .Working }
+    app.turn = .Idle
+    app.jobs = 1
+    assert app.standing() == .Working
+    app.jobs = 0
+    app.schedules = 2
+    assert app.standing() == .Idle
+}
+
+test "what waits for the user outranks a turn, and a lost Harness everything" {
+    let app = at_rest()
+    app.turn = .Running
+    asks(mut app, "{\"questions\":[{\"question\":\"Go?\",\"intent\":{\"kind\":\"plan-review\"}}]}")?
+    assert app.standing() == .Plan
+    app.inquiries = []
+    asks(mut app, "{\"questions\":[{\"question\":\"Which?\",\"intent\":null}]}")?
+    assert app.standing() == .Question
+    app.phase = .Lost
+    assert app.standing() == .Lost
+    assert app.standing().words() == ("blocked", "Harness disconnected")
+}
+
+test "an open subagent does not hide the main agent's turn" {
+    let app = at_rest()
+    app.turn = .Running
+    app.open_kid("k", "scout")
+    app.turn = .Idle
+    assert app.viewing() && app.standing() == .Working
+}
+
+test "the mark is plain ASCII, with the reason in base64" {
+    assert Standing.Approval.mark() == "\x1b]7501;state=blocked:app=dshblood:msg=VG9vbCBhcHByb3ZhbA==\x1b\\"
+    assert Standing.Idle.mark() == "\x1b]7501;state=idle:app=dshblood\x1b\\"
+}
+
+test "the command to come back has what this one was started with" {
+    let launch = Launch { dsh: "/a b/dsh", home: "", profile: "sdk", patches: ["-x.yml"] }
+    assert std.text.join(resume_argv(launch, "lab/m", "s-1"), "|") == "dshblood|--model|lab/m|--dsh|/a b/dsh|--patch=-x.yml|--resume|s-1"
+}
+
+test "a command that Herdr would refuse is left out" {
+    assert back_to("s-1", ["dshblood", "--resume", "s-1"]) == ",\"agent_session_id\":\"s-1\",\"resume_argv\":[\"dshblood\",\"--resume\",\"s-1\"]"
+    assert back_to("s", ["dshblood", "caf\u{e9} \"x\""]).contains("caf\u{e9} \\\"x\\\"")
+    for bad in ["it's", "a\u{1b}b", "a\u{7f}", "a\u{85}b"] { assert back_to("s", ["dshblood", bad.clone()]) == "" }
+    let many: Vec<str> = []
+    for _ in 0..64 { many.push("x") }
+    assert back_to("s", many).len() > 0
+    many.push("x")
+    assert back_to("s", many) == ""
+    // 8 KiB, with a byte for the end of each.
+    let long = ""
+    for _ in 0..8191 { long.push("x") }
+    assert back_to("s", [long.clone()]).len() > 8192
+    long.push("x")
+    assert back_to("s", [long]) == ""
+}
+
+test "only signing in blocks, and a subagent that runs is work" {
+    let app = at_rest()
+    app.asked_for(std.json.Cursor.new(std.bytes.of_str("{\"id\":1,\"title\":\"API key\",\"typed\":true}")))?
+    assert app.asked.is_some() && app.standing() == .Idle
+    app.asked_for(std.json.Cursor.new(std.bytes.of_str("{\"id\":2,\"title\":\"Sign in\",\"signIn\":true}")))?
+    assert app.standing() == .SignIn && app.standing().words().1 == "Sign-in"
+    let busy = staffed()?
+    busy.phase = .Ready
+    assert busy.standing() == .Working
+}
+
+test "the command to come back is read as what was meant" {
+    let launch = Launch { dsh: "-d", home: "/h", profile: "lab", patches: ["a.yml", "-x.yml"] }
+    let argv = resume_argv(launch, "lab/m", "s-1")
+    let o = options(argv[1..argv.len()].to_vec())?
+    assert o.launch.dsh == "-d" && o.launch.home == "/h" && o.launch.profile == "lab" && o.launch.patches == ["a.yml", "-x.yml"]
+    assert o.model == "lab/m" && o.begin is .Past(id) && id == "s-1"
+    // Quoting must not change what a shell reads.
+    assert resume_hint(o, "s-1") == "dshblood --model lab/m '--dsh=-d' --home /h --profile lab --patch a.yml '--patch=-x.yml' --resume s-1"
+}
+
+test "a program on PATH may be a link, but not a folder, a plain file or a dead link" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = "${std.sys.temp_dir()}/dshblood-path-${std.Uuid.v7()?}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        for one in ["link", "folder", "plain", "dead"] { std.sys.Fs.create_dir_mode("$dir/$one", 0o700)? }
+        std.sys.Fs.symlink("/bin/sh", "$dir/link/dshblood")?
+        std.sys.Fs.create_dir_mode("$dir/folder/dshblood", 0o700)?
+        std.sys.Fs.write("$dir/plain/dshblood", std.bytes.of_str("x"))?
+        std.sys.Fs.symlink("$dir/none", "$dir/dead/dshblood")?
+        assert !on_path("dshblood", "$dir/folder:$dir/plain:$dir/dead")
+        assert on_path("dshblood", "$dir/dead:$dir/link")
+        // An empty entry is the folder we are in, and not the root.
+        let there = "${dir[1..]}/link/dshblood"
+        let here = std.sys.cwd()?
+        assert here == "/" || !on_path(there, "/none:")
+        assert on_path("${repeat("../", here.split("/").len())}$there", "/none:")
+    }
+}
+
+test "a report that is cut short is sent again, whole, and not for ever" {
+    provide { std.sys.Host, std.os.Libc } {
+        let path = "/tmp/dshblood-${std.Uuid.v7()?}"
+        let listener = std.os.unix_listen(path, 16)?
+        errdefer std.os.close_quiet(move listener)
+        // More than the socket takes while nobody reads.
+        let h = Herdr { socket: path.clone(), pane: "\"p\"", told: .Idle, session: "", back: repeat("x", 2000000), moved: false, due: 0, wait: SECOND_NS, seq: 0, sent: .None }
+        let at: u64 = 100
+        let waits: Vec<u64> = []
+        h.push(at)
+        while h.due > 0 && waits.len() < 9 { waits.push((h.due - at) / SECOND_NS); at = h.due; h.push(at) }
+        assert waits == [1, 2, 4, 8, 16, 32]
+        // The next change begins anew.
+        h.back = ""
+        h.wait = SECOND_NS
+        h.push(at)
+        let through = h.due == 0
+        Herdr.close(move h)
+        // Seven that were cut, and the one that was not.
+        for i in 0..8 {
+            let near = std.os.unix_accept(listener)?
+            errdefer std.os.close_quiet(move near)
+            let got = std.bytes.Bytes.new()
+            while std.sys.Net.recv_upto(near, mut got, 65536)? > 0 {}
+            let whole = got.len() > 0 && got.byte(got.len() - 1) == 10
+            assert got.len() > 0 && whole == (i == 7)
+            std.os.close_quiet(move near)
+        }
+        std.os.close_quiet(move listener)
+        std.sys.Fs.remove(path) ?? ()
+        assert through
+    }
+}
+
+test "the longest report goes out whole, and one that finds nobody says so" {
+    provide { std.sys.Host, std.os.Libc } {
+        let path = "/tmp/dshblood-${std.Uuid.v7()?}"
+        let listener = std.os.unix_listen(path, 4)?
+        errdefer std.os.close_quiet(move listener)
+        let h = Herdr { socket: "$path.none", pane: "\"p\"", told: .Idle, session: "", back: "", moved: false, due: 0, wait: 0, seq: 0, sent: .None }
+        let refused = !h.send("report_agent", "")
+        h.socket = path.clone()
+        let long = ""
+        for _ in 0..8180 { long.push("\"") }
+        h.back = back_to("s", ["dshblood", long[0..8180].clone()])
+        let whole = h.send("report_agent", h.report())
+        // It is in the socket already, so nobody needs to be there any more.
+        Herdr.close(move h)
+        assert refused && whole
+        let near = std.os.unix_accept(listener)?
+        errdefer std.os.close_quiet(move near)
+        let got = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(near, mut got, 65536)? > 0 {}
+        assert got.len() > 16000 && got.view_of()[got.len() - 1] == 10
+        std.os.close_quiet(move near)
+        std.os.close_quiet(move listener)
+        std.sys.Fs.remove(path) ?? ()
+    }
+}

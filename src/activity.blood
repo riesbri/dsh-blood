@@ -1,0 +1,174 @@
+/// What Harness is doing, for how long, and what the last turn mostly did.
+namespace dshblood
+
+/// The latest kind of output the model streamed.
+@derive(Copy, Eq, Show)
+pub enum Output { None, Text, Thought, Tool }
+
+/// Time spent per kind of work in the running turn, and the line it leaves behind.
+pub struct Activity {
+    output: Output
+    thought: Stopwatch
+    wrote: Stopwatch
+    worked: Stopwatch
+    /// `Thought for 2m 57s`, and ` · done 3:29 PM`. Empty when there is nothing to say.
+    done: str
+    at: str
+}
+
+pub fn Activity.new() -> Activity {
+    Activity { output: .None, thought: Stopwatch.new(), wrote: Stopwatch.new(), worked: Stopwatch.new(), done: "", at: "" }
+}
+
+/// Harness is starting or opening a session.
+priv const SLOW_START_NS: u64 = 20_000_000_000
+
+pub fn App.connecting(app: App) -> bool { app.phase == .Starting || (app.phase == .Ready && app.turn == .Opening) }
+
+/// The activity row shows work.
+pub fn App.working(app: App) -> bool { app.busy() || app.compacting || app.shell.running.is_some() }
+
+pub fn App.verb(app: App) -> str {
+    if app.compacting { return "Compacting context…" }
+    if app.turn == .Stopping { return "Stopping…" }
+    if !app.busy() && app.shell.running.is_some() { return if app.shell.stopping { "Stopping…" } else { "Running" } }
+    if app.turn == .Sent { return "Sending" }
+    match app.act.output { .Text => "Writing", .Thought => "Thinking", .Tool | .None => "Working" }
+}
+
+/// Counts the time of what is shown. True when a turn has just ended and left a line.
+pub fn App.track(mut app: App, now: u64) -> bool {
+    let deciding = app.asks.len() + app.inquiries.len() > 0
+    let running = app.phase == .Ready && (app.turn == .Running || app.turn == .Stopping)
+    // Compacting is neither thinking nor writing.
+    let work = running && !deciding && !app.compacting
+    let output = app.act.output
+    if work && output == .Thought { app.act.thought.run(now) } else { app.act.thought.pause(now) }
+    if work && (output == .Text || output == .Tool) { app.act.wrote.run(now) } else { app.act.wrote.pause(now) }
+    if work && output == .None { app.act.worked.run(now) } else { app.act.worked.pause(now) }
+    if running { app.act.done = ""; return false }
+    app.act.output = .None
+    let (a, b, c) = (app.act.thought.spent, app.act.wrote.spent, app.act.worked.spent)
+    let all = a + b + c
+    if all == 0 || app.busy() || deciding { return false }
+    app.act = Activity.new()
+    if all < SECOND_NS { return false }
+    let verb = if a >= b && a >= c { "Thought" } else if b >= c { "Wrote" } else { "Worked" }
+    app.act.done = "$verb for ${duration(all / SECOND_NS)}"
+    true
+}
+
+/// When something on screen moves next by itself; 0 for never.
+pub fn App.next_tick(app: App, now: u64) -> u64 {
+    let due = if app.toast is .Some(t) { t.until } else { 0 }
+    if app.flash_until > now { due = earlier(due, app.flash_until) }
+    due = earlier(due, earlier(app.next_scroll(), app.whale.next))
+    due = earlier(due, app.crew_tick(now))
+    due = earlier(due, earlier(app.board.tick(now), app.asked_tick(now)))
+    due = earlier(due, app.voice.due())
+    if app.setup.up && !app.setup.known { due = earlier(due, next_step(app.setup.since, now, SPIN_NS)) }
+    if app.asks.len() + app.inquiries.len() > 0 { return due }
+    if app.connecting() || (app.working() && app.phase == .Ready) { due = earlier(due, next_step(app.since, now, SHIMMER_NS)) }
+    due
+}
+
+/// The row above the composer.
+pub fn App.draw_activity(app: App, mut g: terminal.Grid, mut spots: Spots, y: u64, now: u64) {
+    let below = app.view.below()
+    let line = Ink.of(" ", plain())
+    let parts: Vec<str> = []
+    let took = duration(less(now, app.since) / SECOND_NS)
+    let dragging = app.mouse.sel.dragging
+    let (_, fresh) = app.unseen()
+    let back = if app.reading() { if dragging { "Esc cancel selection" } else { "Esc to latest" } }
+        else if below > 0 { "${if fresh.len() > 0 { "$fresh " } else { "" }}↓ $below · Esc" } else { "" }
+    let away = back.len() > 0
+    if app.asks.len() > 0 && app.phase == .Ready {
+        line.push("Waiting for your approval", bold(fg(WARN)))
+        if away { parts.push(back.clone()) }
+    } else if app.viewing() && app.phase == .Ready {
+        let (doing, works, time) = app.kid_doing(now)
+        let room = truncate(doing, std.num.max<u64>(less(g.cols, 24), 8))
+        if works { shimmer(mut line, room, app.since, now) } else { line.push(room, fg(if doing == "Finished" { SUBDUED } else { MUTED })) }
+        parts.push(if away { back.clone() } else { "Esc main agent" })
+        if time.len() > 0 { parts.push(time) }
+    } else if app.phase == .Lost {
+        line.push("✕ ", bold(fg(BAD)))
+        line.push("Harness disconnected", fg(BAD))
+        parts.push("ctrl+c to quit")
+        if away { parts.push(back.clone()) }
+    } else if app.connecting() {
+        line.push("${spinner(app.since, now)} ", bold(fg(ACCENT)))
+        shimmer(mut line, if app.phase == .Starting { "Connecting to Harness" } else { "Reopening session" }, app.since, now)
+        parts.push(took)
+        // A Harness too old for this client may say nothing at all.
+        if app.phase == .Starting && now > app.since + SLOW_START_NS { parts.push("no answer yet; is this Harness 0.3.0-rc.5 or newer?") }
+        if away { parts.push(back.clone()) }
+    } else if app.asking() && app.turn != .Stopping {
+        line.push("Waiting for your response", bold(fg(WARN)))
+        if away { parts.push(back.clone()) }
+    } else if app.working() {
+        let verb = app.verb()
+        if verb.starts_with("Stopping") { line.push(verb, bold(fg(ACCENT))) } else { shimmer(mut line, verb, app.since, now) }
+        // The way out comes first, so a narrow row cuts the time and not the cue.
+        if away { parts.push(back.clone()) }
+        parts.push(took)
+        if !away && !verb.starts_with("Stopping") { parts.push(if app.turn == .Running { "Esc interrupt" } else if app.shell.running.is_some() { "Esc stop" } else { "Esc cancel" }) }
+    } else {
+        app.draw_done(mut g, mut spots, y, below)
+        return
+    }
+    for part in parts {
+        line.push(" • ", fg(CHROME))
+        if part == back && !(app.reading() && dragging) { spots.add(line.width(), y, std.text.str_width(part), .Open(.Latest), 0) }
+        line.push(part, fg(MUTED))
+    }
+    draw_ink(mut g, 0, y, g.cols, line)
+}
+
+/// What the last turn did on the left, and the way back to the latest on the right.
+priv fn App.draw_done(app: App, mut g: terminal.Grid, mut spots: Spots, y: u64, below: u64) {
+    let line = Ink.new()
+    if app.act.done.len() > 0 {
+        line.push(" ", plain())
+        line.push("✻ ", fg(MUTED))
+        line.push(app.act.done, fg(SUBDUED))
+        let at = if app.act.at.len() > 0 { " · done ${app.act.at}" } else { "" }
+        if line.width() + std.text.str_width(at) <= g.cols { line.push(at, fg(MUTED)) }
+    }
+    // What arrived meanwhile comes first, in bold; a narrow row leaves it out.
+    let labels: Vec<(str, str)> = []
+    if app.reading() && !app.mouse.sel.dragging { labels.push(("", " Selection · Esc to latest ")); labels.push(("", " Esc ")) }
+    else if below > 0 {
+        let more = if below == 1 { "line" } else { "lines" }
+        let (long, short) = app.unseen()
+        if long.len() > 0 {
+            labels.push((" $long", " · ↓ $below more $more · Esc to latest "))
+            labels.push((" $short", " · ↓ $below · Esc "))
+        }
+        labels.push(("", " ↓ $below more $more · Esc to latest "))
+        labels.push(("", " ↓ $below · Esc "))
+    }
+    let done = line.width()
+    for (fresh, label) in labels {
+        let w = std.text.str_width(fresh) + std.text.str_width(label)
+        if w + 2 > g.cols { continue }
+        if done + w + 3 <= g.cols { draw_ink(mut g, 0, y, g.cols, line) }
+        let cue = Ink.of(fresh, bold(on(fg(ACCENT), BAND)))
+        cue.push(label, on(fg(ACCENT), BAND))
+        draw_ink(mut g, g.cols - w - 2, y, w, cue)
+        spots.add(g.cols - w - 2, y, w + 2, .Open(.Latest), 0)
+        return
+    }
+    draw_ink(mut g, 0, y, g.cols, line)
+}
+
+/// What arrived since the end was last on screen, long and short: messages, or if there are none, calls.
+priv fn App.unseen(app: App) -> (str, str) {
+    if app.view.below() == 0 { return ("", "") }
+    let (messages, calls) = app.log.arrived
+    let n = messages - app.seen.0
+    let what = "message"
+    if n == 0 { n = calls - app.seen.1; what = "tool call" }
+    if n == 0 { ("", "") } else { ("$n new $what${if n == 1 { "" } else { "s" }}", "$n new") }
+}

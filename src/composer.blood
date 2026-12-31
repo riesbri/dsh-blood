@@ -1,0 +1,772 @@
+/// The draft: its text, the cursor, and long pastes, each of which shows as one marker.
+namespace dshblood
+
+/// The largest draft, in bytes.
+priv const LIMIT: u64 = 128 * 1024 * 1024
+/// Undo keeps this many steps and this much text; a longer draft is edited without undo.
+priv const UNDO_STEPS: u64 = 100
+priv const UNDO_BYTES: u64 = 4 * 1024 * 1024
+/// A paste stays plain text up to this many characters and lines.
+priv const INLINE_CHARS: u64 = 800
+priv const INLINE_LINES: u64 = 3
+
+/// A stretch of the draft that shows as `[Pasted text id: n lines]`.
+@derive(Copy, Eq)
+pub struct Fold { from: u64, to: u64, id: u64, lines: u64 }
+
+/// Edits of one kind in a row undo together.
+@derive(Copy, Eq)
+priv enum Edit { Type, Erase, Other }
+
+/// The draft as it was before an edit.
+priv struct Step { text: str, cursor: u64, folds: Vec<Fold>, pasted: bool }
+
+/// The column that Up and Down aim for while they repeat, and the state they left.
+@derive(Copy)
+priv struct Goal { cursor: u64, len: u64, col: u64 }
+
+pub struct Composer {
+    text: str
+    cursor: u64
+    folds: Vec<Fold>
+    last_fold: u64
+    /// It holds pasted text, so it is sent byte for byte.
+    pasted: bool
+    /// Changes with every edit.
+    revision: u64
+    goal: Option<Goal>
+    undo: Vec<Step>
+    redo: Vec<Step>
+    /// The last edit, and the state it left; the next one joins it only if that still holds.
+    last: Edit
+    last_cursor: u64
+    last_len: u64
+}
+
+pub fn Composer.new() -> Composer {
+    Composer {
+        text: "", cursor: 0, folds: [], last_fold: 0, pasted: false, revision: 0, goal: .None,
+        undo: [], redo: [], last: .Other, last_cursor: 0, last_len: 0,
+    }
+}
+
+/// A draft with these stretches folded, and the cursor at its end.
+pub fn Composer.restored(text: str, folds: Vec<(u64, u64)>, pasted: bool) -> Composer {
+    let c = Composer.new()
+    c.text = text.clone()
+    c.cursor = text.len()
+    c.pasted = pasted
+    for i in 0..folds.len() {
+        let (from, to) = folds[i]
+        c.folds.push(Fold { from, to, id: i + 1, lines: line_count(text[from..to]) })
+    }
+    c.last_fold = folds.len()
+    c
+}
+
+/// CRLF, a lone CR and a lone LF each end a line.
+priv fn line_count(text: str) -> u64 {
+    let n: u64 = 1
+    let before: u8 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 13 || (b == 10 && before != 13) { n += 1 }
+        before = b
+    }
+    n
+}
+
+priv fn Composer.step(c: Composer) -> Step {
+    Step { text: c.text.clone(), cursor: c.cursor, folds: c.folds.clone(), pasted: c.pasted }
+}
+
+/// Remembers the draft before an edit, unless the edit continues the last one.
+priv fn Composer.checkpoint(mut c: Composer, kind: Edit) {
+    if kind != .Other && c.last == kind && c.last_cursor == c.cursor && c.last_len == c.text.len() { return }
+    c.redo = []
+    if c.text.len() > UNDO_BYTES { c.undo = []; return }
+    let step = c.step()
+    c.undo.push(move step)
+    let bytes: u64 = 0
+    for s in c.undo { bytes += s.text.len() }
+    while c.undo.len() > UNDO_STEPS || bytes > UNDO_BYTES {
+        let .Some(old) = c.undo.try_remove(0) else { return }
+        bytes -= old.text.len()
+    }
+}
+
+priv fn Composer.edited(mut c: Composer, kind: Edit) {
+    c.last = kind
+    c.last_cursor = c.cursor
+    c.last_len = c.text.len()
+}
+
+/// Swaps the draft for `step` and returns what it was.
+priv fn Composer.restore(mut c: Composer, move step: Step) -> Step {
+    let was = c.step()
+    c.revision += 1
+    c.goal = .None
+    c.last = .Other
+    for f in step.folds { c.last_fold = std.num.max<u64>(c.last_fold, f.id) }
+    c.text = step.text.clone()
+    c.cursor = step.cursor
+    c.folds = step.folds.clone()
+    c.pasted = step.pasted
+    was
+}
+
+/// Takes back the last edit; false when there is none.
+pub fn Composer.undo_edit(mut c: Composer) -> bool {
+    loop {
+        let n = c.undo.len()
+        if n == 0 { return false }
+        let .Some(step) = c.undo.try_remove(n - 1) else { return false }
+        if step.text == c.text && step.folds == c.folds { continue }
+        let was = c.restore(move step)
+        if was.text.len() > UNDO_BYTES { c.redo = [] } else { c.redo.push(move was) }
+        return true
+    }
+}
+
+/// Repeats the edit last taken back; false when there is none.
+pub fn Composer.redo_edit(mut c: Composer) -> bool {
+    let n = c.redo.len()
+    if n == 0 { return false }
+    let .Some(step) = c.redo.try_remove(n - 1) else { return false }
+    let was = c.restore(move step)
+    c.undo.push(move was)
+    true
+}
+
+/// Puts `piece` in at the cursor.
+priv fn Composer.put(mut c: Composer, piece: str) {
+    let (at, n) = (c.cursor, piece.len())
+    for i in 0..c.folds.len() {
+        if c.folds[i].from >= at { c.folds[i].from += n; c.folds[i].to += n }
+    }
+    let text = c.text[0..at].clone()
+    text.push(piece)
+    text.push(c.text[at..c.text.len()])
+    c.text = move text
+    c.cursor = at + n
+    c.revision += 1
+}
+
+/// Takes `from..to` out, and any fold it touches.
+priv fn Composer.drop_range(mut c: Composer, from: u64, to: u64) {
+    if from == to { return }
+    let text = c.text[0..from].clone()
+    text.push(c.text[to..c.text.len()])
+    c.text = move text
+    c.revision += 1
+    c.folds.retain(|f| f.to <= from || f.from >= to)
+    for i in 0..c.folds.len() {
+        if c.folds[i].from >= to { c.folds[i].from -= to - from; c.folds[i].to -= to - from }
+    }
+}
+
+/// The plain text around `at`: from the fold before it to the fold after it. Characters are found
+/// in it alone, so none ever joins one inside a fold.
+priv fn Composer.plain_at(c: Composer, at: u64) -> (u64, u64) {
+    let from: u64 = 0
+    for f in c.folds {
+        if f.to > at { return (from, f.from) }
+        from = f.to
+    }
+    (from, c.text.len())
+}
+
+/// `at` is not inside a character of `text`.
+priv fn whole_at(text: str, at: u64) -> bool {
+    if at == 0 || at >= text.len() { return true }
+    if text.byte(at) < 128 && text.byte(at - 1) < 128 { return !(text.byte(at) == 10 && text.byte(at - 1) == 13) }
+    let start = std.text.prev_grapheme(text, at)
+    std.text.next_grapheme(text, start) == at
+}
+
+/// Moves the cursor out of a fold or a character, forwards.
+priv fn Composer.settle(mut c: Composer) {
+    for f in c.folds { if f.from < c.cursor && c.cursor < f.to { c.cursor = f.to; return } }
+    let (from, to) = c.plain_at(c.cursor)
+    let at = c.cursor - from
+    let plain = c.text[from..to].clone()
+    if !whole_at(plain, at) { c.cursor = from + std.text.next_grapheme(plain, std.text.prev_grapheme(plain, at)) }
+}
+
+/// The place before `at` where the cursor can be. A fold is one step.
+priv fn Composer.prev(c: Composer, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    for f in c.folds { if f.to == at { return f.from } }
+    let (from, _) = c.plain_at(at)
+    from + std.text.prev_grapheme(c.text[from..at], at - from)
+}
+
+priv fn Composer.next(c: Composer, at: u64) -> u64 {
+    if at >= c.text.len() { return at }
+    for f in c.folds { if f.from == at { return f.to } }
+    let (from, to) = c.plain_at(at)
+    from + std.text.next_grapheme(c.text[from..to], at - from)
+}
+
+priv fn Composer.line_start(c: Composer) -> u64 {
+    let at = c.cursor
+    while at > 0 {
+        let jump = at
+        for f in c.folds { if f.to == at { jump = f.from } }
+        if jump < at { at = jump; continue }
+        if c.text.byte(at - 1) == 10 { break }
+        at -= 1
+    }
+    at
+}
+
+priv fn Composer.line_end(c: Composer) -> u64 {
+    let n = c.text.len()
+    let at = c.cursor
+    while at < n {
+        let jump = at
+        for f in c.folds { if f.from == at { jump = f.to } }
+        if jump > at { at = jump; continue }
+        let b = c.text.byte(at)
+        if b == 10 || (b == 13 && at + 1 < n && c.text.byte(at + 1) == 10) { break }
+        at += 1
+    }
+    at
+}
+
+/// What separates words, or the kind of character: runs of one kind make a word.
+@derive(Copy, Eq)
+priv enum Part { Gap, Letters, Hiragana, Katakana, Ideograph }
+
+/// With `spaced`, words are everything between spaces; else runs of letters and digits.
+priv fn part_of(piece: str, spaced: bool) -> Part {
+    let c = std.text.decode_char(piece, 0).c
+    if spaced { return if std.text.is_whitespace(c) { .Gap } else { .Letters } }
+    if !std.text.is_alphanumeric(c) { return .Gap }
+    let n: u32 = c
+    if n >= 0x3041 && n <= 0x309f { return .Hiragana }
+    if (n >= 0x30a0 && n <= 0x30ff) || (n >= 0x31f0 && n <= 0x31ff) || (n >= 0xff66 && n <= 0xff9d) { return .Katakana }
+    if n == 0x3005 || (n >= 0x3400 && n <= 0x4dbf) || (n >= 0x4e00 && n <= 0x9fff) || (n >= 0xf900 && n <= 0xfaff) || (n >= 0x20000 && n <= 0x3ffff) { return .Ideograph }
+    .Letters
+}
+
+/// Where the word before the cursor starts. A fold is one word.
+priv fn Composer.word_start(c: Composer, spaced: bool) -> u64 {
+    let at = c.cursor
+    let inside = Part.Gap
+    while at > 0 {
+        for f in c.folds { if f.to == at { return if inside == .Gap { f.from } else { at } } }
+        let before = c.prev(at)
+        let part = part_of(c.text[before..at], spaced)
+        if inside != .Gap && (part != inside || part == .Ideograph) { break }
+        inside = part
+        at = before
+    }
+    at
+}
+
+priv fn Composer.word_end(c: Composer) -> u64 {
+    let at = c.cursor
+    let inside = Part.Gap
+    while at < c.text.len() {
+        for f in c.folds { if f.from == at { return if inside == .Gap { f.to } else { at } } }
+        let after = c.next(at)
+        let part = part_of(c.text[at..after], false)
+        if inside != .Gap && (part != inside || part == .Ideograph) { break }
+        inside = part
+        at = after
+    }
+    at
+}
+
+/// Types one character. Every word is its own step for undo.
+priv fn Composer.type_in(mut c: Composer, piece: str) {
+    if c.text.len() + piece.len() > LIMIT { return }
+    if piece.byte(0) > 32 && c.cursor > 0 && c.text.byte(c.cursor - 1) <= 32 { c.last = .Other }
+    c.checkpoint(.Type)
+    c.put(piece)
+    c.settle()
+    c.edited(.Type)
+}
+
+/// Puts text in at the cursor as one edit.
+pub fn Composer.insert(mut c: Composer, text: str) {
+    if text.len() == 0 || c.text.len() + text.len() > LIMIT { return }
+    c.checkpoint(.Other)
+    c.put(text)
+    c.settle()
+    c.last = .Other
+}
+
+/// Replaces the whole draft as one edit.
+pub fn Composer.replace(mut c: Composer, text: str) {
+    c.checkpoint(.Other)
+    c.text = text.clone()
+    c.cursor = text.len()
+    c.folds = []
+    c.pasted = false
+    c.revision += 1
+    c.last = .Other
+}
+
+/// Characters that show nothing, so they could carry text nobody sees.
+priv fn unseen(c: u32) -> bool {
+    c == 0x34f || c == 0x115f || c == 0x1160 || c == 0x17b4 || c == 0x17b5 || (c >= 0x180b && c <= 0x180f) || c == 0x200c
+        || (c >= 0x2060 && c <= 0x206f) || c == 0x3164 || (c >= 0xfe00 && c <= 0xfe0d) || c == 0xffa0
+        || (c >= 0xfff0 && c <= 0xfffb) || (c >= 0xe0000 && c <= 0xe0fff)
+}
+
+/// Every character of `text` shows as what it is.
+pub fn displayable(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        let end = std.text.next_grapheme(text, at)
+        if (b == 10 || b == 9) && end == at + 1 { at = end; continue }
+        if b == 13 { if end == at + 2 { at = end; continue }; return false }
+        if std.text.grapheme_width(text[at..end]) == 0 { return false }
+        let i = at
+        while i < end {
+            let d = std.text.decode_char(text, i)
+            let c: u32 = d.c
+            if std.text.is_term_hazard(c) || unseen(c) || (c == 0x200d && i + d.len == end) { return false }
+            i += d.len
+        }
+        at = end
+    }
+    true
+}
+
+/// Pasted text stays plain when it is short and shows in full; otherwise it is folded.
+pub fn shown_inline(text: str) -> bool {
+    let body = if text.ends_with("\r\n") { text[0..text.len() - 2] } else if text.ends_with("\n") { text[0..text.len() - 1] } else { text[0..text.len()] }
+    text.len() <= INLINE_CHARS * 4 && std.text.char_count(text) <= INLINE_CHARS && line_count(body) <= INLINE_LINES && displayable(text)
+}
+
+/// Pastes text byte for byte. Pasting the text of the fold before the cursor again unfolds it.
+/// False when it does not fit.
+pub fn Composer.paste(mut c: Composer, text: str) -> bool {
+    if text.len() == 0 { return true }
+    for i in 0..c.folds.len() {
+        let f = c.folds[i]
+        if f.to != c.cursor || c.text[f.from..f.to] != text { continue }
+        if !displayable(text) { break }
+        c.checkpoint(.Other)
+        let _ = c.folds.try_remove(i)
+        c.revision += 1
+        c.goal = .None
+        c.settle()
+        c.last = .Other
+        return true
+    }
+    if c.text.len() + text.len() > LIMIT { return false }
+    c.checkpoint(.Other)
+    let from = c.cursor
+    c.put(text)
+    if !shown_inline(text) {
+        let id = c.last_fold + 1
+        c.last_fold = id
+        c.add_fold(Fold { from, to: c.cursor, id, lines: line_count(text) })
+    }
+    c.pasted = true
+    c.settle()
+    c.last = .Other
+    true
+}
+
+priv fn Composer.add_fold(mut c: Composer, fold: Fold) {
+    let at: u64 = 0
+    for f in c.folds { if f.from < fold.from { at += 1 } }
+    c.folds.insert(at, fold) ?? ()
+}
+
+/// The whole draft shows on one line, so it may be a command.
+pub fn Composer.plain_line(c: Composer) -> bool {
+    if c.folds.len() > 0 { return false }
+    for i in 0..c.text.len() { if c.text.byte(i) < 32 { return false } }
+    true
+}
+
+/// What to send: the text as pasted, or without the space after what was typed.
+pub fn Composer.message(c: Composer) -> str { if c.pasted { c.text.clone() } else { c.text.trim_end().clone() } }
+
+/// Empties the draft and returns it.
+pub fn Composer.take(mut c: Composer) -> Composer { std.mem.replace(mut c, Composer.new()) }
+
+/// Text the word and line keys removed, with its folds counted from its start.
+pub struct Killed { text: str, folds: Vec<Fold>, pasted: bool }
+
+/// Removes `from..to` for the kill ring and leaves the cursor there.
+priv fn Composer.cut(mut c: Composer, from: u64, to: u64) -> Killed {
+    let out = Killed { text: c.text[from..to].clone(), folds: [], pasted: c.pasted }
+    if from == to { return out }
+    c.checkpoint(.Other)
+    for f in c.folds { if f.from >= from && f.to <= to { out.folds.push(Fold { from: f.from - from, to: f.to - from, ..f }) } }
+    c.drop_range(from, to)
+    c.cursor = from
+    c.settle()
+    c.last = .Other
+    out
+}
+
+/// Replaces `from..to` with killed text, as one edit. False when it does not fit.
+priv fn Composer.put_killed(mut c: Composer, from: u64, to: u64, killed: Killed) -> bool {
+    if c.text.len() - (to - from) + killed.text.len() > LIMIT { return false }
+    c.checkpoint(.Other)
+    c.drop_range(from, to)
+    c.cursor = from
+    c.put(killed.text)
+    for f in killed.folds {
+        // Its own number again, unless another fold has taken it.
+        let id = f.id
+        for g in c.folds { if g.id == f.id { id = c.last_fold + 1 } }
+        c.last_fold = std.num.max<u64>(c.last_fold, id)
+        c.add_fold(Fold { from: f.from + from, to: f.to + from, id, lines: f.lines })
+    }
+    if killed.pasted { c.pasted = true }
+    c.settle()
+    c.last = .Other
+    true
+}
+
+/// Older kills go beyond this many, or this much text. The newest always stays.
+priv const KILLS: u64 = 32
+priv const KILL_BYTES: u64 = 4 * 1024 * 1024
+
+@derive(Copy, Eq)
+priv enum After { Other, Kill, Yank }
+
+/// What Ctrl+Y puts back, oldest first.
+pub struct KillRing {
+    all: Vec<Killed>
+    /// What the last key did, and the draft it left.
+    after: After
+    revision: u64
+    cursor: u64
+    /// Where the last yank went, and which entry it was.
+    from: u64
+    index: u64
+}
+
+pub fn KillRing.new() -> KillRing { KillRing { all: [], after: .Other, revision: 0, cursor: 0, from: 0, index: 0 } }
+
+priv fn KillRing.left(mut k: KillRing, c: Composer, after: After) {
+    k.after = after
+    k.revision = c.revision
+    k.cursor = c.cursor
+}
+
+priv fn KillRing.follows(k: KillRing, c: Composer, after: After) -> bool {
+    k.after == after && k.revision == c.revision && k.cursor == c.cursor
+}
+
+/// Cuts `from..to`. Cuts in a row become one entry, in reading order.
+priv fn KillRing.kill(mut k: KillRing, mut c: Composer, from: u64, to: u64) {
+    if from == to { return }
+    let joins = k.follows(c, .Kill) && k.all.len() > 0
+    let backward = to == c.cursor
+    let cut = c.cut(from, to)
+    if joins {
+        let .Some(newest) = k.all.try_remove(k.all.len() - 1) else { return }
+        let first = if backward { cut.clone_of() } else { newest.clone_of() }
+        let second = if backward { move newest } else { move cut }
+        let by = first.text.len()
+        first.text.push(second.text)
+        for f in second.folds { first.folds.push(Fold { from: f.from + by, to: f.to + by, ..f }) }
+        first.pasted = first.pasted || second.pasted
+        k.all.push(move first)
+    } else { k.all.push(move cut) }
+    let bytes: u64 = 0
+    for one in k.all { bytes += one.text.len() }
+    while k.all.len() > KILLS || (bytes > KILL_BYTES && k.all.len() > 1) {
+        let .Some(old) = k.all.try_remove(0) else { return }
+        bytes -= old.text.len()
+    }
+    k.left(c, .Kill)
+}
+
+priv fn Killed.clone_of(k: Killed) -> Killed { Killed { text: k.text.clone(), folds: k.folds.clone(), pasted: k.pasted } }
+
+/// Puts the newest kill back. With `older`, swaps what was just put back for the kill before it.
+/// False when it does not fit.
+priv fn KillRing.yank(mut k: KillRing, mut c: Composer, older: bool) -> bool {
+    let n = k.all.len()
+    if n == 0 || (older && (n < 2 || !k.follows(c, .Yank))) { return true }
+    let at = if older { k.from } else { c.cursor }
+    let index = if older { (k.index + n - 1) % n } else { n - 1 }
+    let to = c.cursor
+    if !c.put_killed(at, to, k.all[index]) { return false }
+    k.left(c, .Yank)
+    k.from = at
+    k.index = index
+    true
+}
+
+/// What a key leaves to do. `Above`: Up on the first row. `Below`: Down on the last.
+@derive(Copy, Eq, Show)
+pub enum Edited { Done, Ignored, Refused, Above, Below, Undo, Redo }
+
+/// Applies an editing key to a draft that is `width` columns wide.
+pub fn Composer.key(mut c: Composer, mut k: KillRing, code: u32, mods: u8, width: u64) -> Edited {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let alt = (mods & terminal.MOD_ALT) != 0
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+    let command = (mods & (terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META)) != 0
+    let letter = code >= 32 && code < 0xE000 && code != terminal.KEY_BACKSPACE && code != terminal.KEY_DELETE
+    let before = c.cursor
+    if command {
+        if code == terminal.KEY_BACKSPACE { let from = c.kill_from(); k.kill(mut c, from, before) }
+        else if code == terminal.KEY_LEFT { c.cursor = c.line_start() }
+        else if code == terminal.KEY_RIGHT { c.cursor = c.line_end() }
+        else if code == 'z' || code == 'Z' { return if shift || code == 'Z' { .Redo } else { .Undo } }
+        else { return .Ignored }
+        return .Done
+    }
+    if ctrl && letter {
+        match code {
+            'j' => c.type_in("\n"),
+            'a' => c.cursor = c.line_start(),
+            'e' => c.cursor = c.line_end(),
+            'd' => c.erase(before, c.next(before)),
+            'w' => { let from = c.word_start(true); k.kill(mut c, from, before) },
+            'u' => { let from = c.kill_from(); k.kill(mut c, from, before) },
+            'k' => {
+                let end = c.line_end()
+                let to = if end == before { c.next(before) } else { end }
+                k.kill(mut c, before, to)
+            },
+            'y' => if !k.yank(mut c, false) { return .Refused },
+            'z' | 'Z' => return if shift || code == 'Z' { .Redo } else { .Ignored },
+            // Without the Kitty protocol Ctrl+/ arrives as Ctrl+_ or Ctrl+7.
+            '_' | '7' | '/' => return .Undo,
+            '-' => return if shift { .Undo } else { .Ignored },
+            _ => return .Ignored,
+        }
+        return .Done
+    }
+    if alt && letter {
+        match code {
+            'b' => c.cursor = c.word_start(false),
+            'f' => c.cursor = c.word_end(),
+            'd' => { let to = c.word_end(); k.kill(mut c, before, to) },
+            'y' => if !k.yank(mut c, true) { return .Refused },
+            '/' => return .Redo,
+            _ => return .Ignored,
+        }
+        return .Done
+    }
+    let word = ctrl || alt
+    if code == terminal.KEY_ENTER { c.type_in("\n") }
+    else if code == terminal.KEY_UP { if !c.vertical(width, false) { return .Above } }
+    else if code == terminal.KEY_DOWN { if !c.vertical(width, true) { return .Below } }
+    else if code == terminal.KEY_LEFT { c.cursor = if word { c.word_start(false) } else { c.prev(before) } }
+    else if code == terminal.KEY_RIGHT { c.cursor = if word { c.word_end() } else { c.next(before) } }
+    else if code == terminal.KEY_HOME { c.cursor = c.line_start() }
+    else if code == terminal.KEY_END { c.cursor = c.line_end() }
+    else if code == terminal.KEY_BACKSPACE {
+        if word { let from = c.word_start(false); k.kill(mut c, from, before) } else { c.erase(c.prev(before), before) }
+    }
+    else if code == terminal.KEY_DELETE {
+        if word { let to = c.word_end(); k.kill(mut c, before, to) } else { c.erase(before, c.next(before)) }
+    }
+    else if !word && typed(code) is .Some(piece) { c.type_in(piece) }
+    else { return .Ignored }
+    .Done
+}
+
+/// Ctrl+U deletes to the start of the line, or the line break before it.
+priv fn Composer.kill_from(c: Composer) -> u64 {
+    let start = c.line_start()
+    if start == c.cursor { c.prev(start) } else { start }
+}
+
+priv fn Composer.erase(mut c: Composer, from: u64, to: u64) {
+    if from == to { return }
+    c.checkpoint(.Erase)
+    c.drop_range(from, to)
+    c.cursor = from
+    c.settle()
+    c.edited(.Erase)
+}
+
+/// Moves to the row above or below, as near to the same column as it can. False past the ends.
+priv fn Composer.vertical(mut c: Composer, width: u64, down: bool) -> bool {
+    let goal = if c.goal is .Some(g) && g.cursor == c.cursor && g.len == c.text.len() { Option<u64>.Some(g.col) } else { Option<u64>.None }
+    let .Some((at, col)) = c.beyond(width, down, goal) else { return false }
+    c.cursor = at
+    c.goal = .Some(Goal { cursor: at, len: c.text.len(), col })
+    true
+}
+
+/// Adds another draft at the cursor, with its folds.
+pub fn Composer.append(mut c: Composer, other: Composer) {
+    let at = c.cursor
+    let _ = c.put_killed(at, at, Killed { text: other.text.clone(), folds: other.folds.clone(), pasted: other.pasted })
+}
+
+/// Adds another draft before this one; the cursor stays in the text it was in.
+pub fn Composer.prepend(mut c: Composer, other: Composer) {
+    let was = c.cursor
+    c.cursor = 0
+    c.append(other)
+    c.cursor += was
+}
+
+/// Places the cursor where Up, or else Down, comes into the draft.
+pub fn Composer.enter(mut c: Composer, width: u64, at_end: bool) {
+    c.cursor = c.text.len()
+    if at_end || c.rows(width).rows.len() < 2 { return }
+    // The end of the first row.
+    c.cursor = 0
+    if c.beyond(width, true, .None) is .Some((second, _)) { c.cursor = c.prev(second) }
+    if c.rows(width).row > 0 { c.cursor = c.prev(c.cursor) }
+}
+
+/// Replaces a stretch with text, as one edit.
+pub fn Composer.swap(mut c: Composer, from: u64, to: u64, text: str) { let _ = c.put_killed(from, to, Killed { text: text.clone(), folds: [], pasted: false }) }
+
+/// The fold nearest the cursor; of two as near, the one before it.
+pub fn Composer.nearest_fold(c: Composer) -> Option<Fold> {
+    let best = Option<Fold>.None
+    let least: u64 = 0
+    for f in c.folds {
+        let far = if f.to <= c.cursor { 2 * (c.cursor - f.to) } else { 2 * (f.from - c.cursor) + 1 }
+        if best.is_none() || far < least { best = .Some(f); least = far }
+    }
+    best
+}
+
+pub fn Composer.fold_text(c: Composer, id: u64) -> str {
+    for f in c.folds { if f.id == id { return c.text[f.from..f.to].clone() } }
+    ""
+}
+
+/// Gives a fold another text, under the same number. Without text it goes. False when it does not fit.
+pub fn Composer.refold(mut c: Composer, id: u64, text: str) -> bool {
+    for i in 0..c.folds.len() {
+        let f = c.folds[i]
+        if f.id != id { continue }
+        if c.text.len() - (f.to - f.from) + text.len() > LIMIT { return false }
+        let after = c.text.len() - f.to
+        let behind = c.cursor >= f.to
+        let was = c.cursor
+        let rest = c.text.len() - c.cursor
+        c.checkpoint(.Other)
+        c.drop_range(f.from, f.to)
+        c.cursor = f.from
+        if text.len() > 0 {
+            c.put(text)
+            c.add_fold(Fold { from: f.from, to: c.text.len() - after, id, lines: line_count(text) })
+        }
+        c.cursor = if behind { c.text.len() - rest } else { was }
+        c.goal = .None
+        c.settle()
+        c.last = .Other
+        return true
+    }
+    false
+}
+
+/// Takes the whole draft back from an editor, as one edit, with the cursor at its end. A fold whose
+/// text is the same stays one, and so does the one that holds the only change. Lines that would not
+/// show fold. False when it does not fit.
+pub fn Composer.replace_edited(mut c: Composer, text: str) -> bool {
+    if text.len() > LIMIT { return false }
+    if text == c.text { return true }
+    let (n, m) = (c.text.len(), text.len())
+    let short = std.num.min<u64>(n, m)
+    let before: u64 = 0
+    while before < short && c.text.byte(before) == text.byte(before) { before += 1 }
+    while !c.text.is_char_boundary(before) || !text.is_char_boundary(before) { before -= 1 }
+    let after: u64 = 0
+    while after < short && c.text.byte(n - 1 - after) == text.byte(m - 1 - after) { after += 1 }
+    while !c.text.is_char_boundary(n - after) || !text.is_char_boundary(m - after) { after -= 1 }
+    let kept: Vec<Fold> = []
+    let moved: Vec<Fold> = []
+    for f in c.folds {
+        let place = if f.to <= before { f } else if n - f.from <= after { Fold { from: m - (n - f.from), to: m - (n - f.to), ..f } } else { moved.push(f); continue }
+        if apart(kept, place) { kept.push(place) } else { moved.push(f) }
+    }
+    if moved.len() == 1 {
+        let f = moved[0]
+        let same = std.num.min<u64>(after, short - before)
+        let tail = n - f.to
+        if f.from <= before && tail <= same && (f.from < before || tail < same) {
+            let inner = text[f.from..m - tail].clone()
+            let done = c.refold(f.id, inner)
+            c.cursor = c.text.len()
+            return done
+        }
+    }
+    for f in moved {
+        let part = c.text[f.from..f.to].clone()
+        // Of equal ones, the second stays the second.
+        let .Some(at) = nth_of(text, part, count_of(c.text[0..f.from], part)) else { continue }
+        let place = Fold { from: at, to: at + part.len(), ..f }
+        if apart(kept, place) { kept.push(place) }
+    }
+    kept.sort_by_key(|f| f.from)
+    c.checkpoint(.Other)
+    c.text = text.clone()
+    c.folds = []
+    let at: u64 = 0
+    for f in kept { c.fold_hidden(at, f.from); c.folds.push(f); at = f.to }
+    c.fold_hidden(at, m)
+    if c.folds.len() > 0 { c.pasted = true }
+    c.cursor = m
+    c.revision += 1
+    c.goal = .None
+    c.last = .Other
+    true
+}
+
+priv fn apart(kept: Vec<Fold>, place: Fold) -> bool {
+    for f in kept { if f.to > place.from && place.to > f.from { return false } }
+    true
+}
+
+/// Where `part` begins in `text` for the time after `n` others.
+priv fn nth_of(text: str, part: str, n: u64) -> Option<u64> {
+    let from: u64 = 0
+    for _ in 0..n {
+        let before: Result<u64, std.NotFound> = try text.find_from(part, from)
+        let .Ok(at) = before else { return .None }
+        from = at + part.len()
+    }
+    let found: Result<u64, std.NotFound> = try text.find_from(part, from)
+    if found is .Ok(at) { .Some(at) } else { .None }
+}
+
+priv fn count_of(text: str, part: str) -> u64 {
+    let (n, from): (u64, u64) = (0, 0)
+    while part.len() > 0 {
+        let next: Result<u64, std.NotFound> = try text.find_from(part, from)
+        let .Ok(at) = next else { break }
+        n += 1
+        from = at + part.len()
+    }
+    n
+}
+
+/// Folds the runs of lines in `from..to` that would not show in full.
+priv fn Composer.fold_hidden(mut c: Composer, from: u64, to: u64) {
+    if from >= to || displayable(c.text[from..to]) { return }
+    let run = Option<(u64, u64)>.None
+    let at = from
+    while at < to {
+        let end = std.bytes.find_byte(c.text, at, to, 10)
+        let stop = if end < to && end > at && c.text.byte(end - 1) == 13 { end - 1 } else { end }
+        if stop > at && !displayable(c.text[at..stop]) {
+            run = .Some((if run is .Some((first, _)) { first } else { at }, stop))
+        } else { c.fold_run(run); run = .None }
+        at = end + 1
+    }
+    c.fold_run(run)
+}
+
+priv fn Composer.fold_run(mut c: Composer, run: Option<(u64, u64)>) {
+    let .Some((from, to)) = run else { return }
+    let id = c.last_fold + 1
+    c.last_fold = id
+    c.folds.push(Fold { from, to, id, lines: line_count(c.text[from..to]) })
+}

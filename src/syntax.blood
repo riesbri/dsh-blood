@@ -1,0 +1,104 @@
+/// A small line highlighter for fenced code: comments, strings, numbers, keywords, type names.
+namespace dshblood
+
+@derive(Copy, Eq)
+priv enum Family { Slash, Hash, Dash, Data, Plain }
+
+priv const SLASH: [str; 24] = ["rust", "rs", "js", "javascript", "jsx", "ts", "typescript", "tsx", "go", "c", "h", "cpp", "c++", "cc", "java", "kotlin", "kt", "swift", "cs", "csharp", "scala", "dart", "zig", "php"]
+priv const HASH: [str; 21] = ["python", "py", "sh", "bash", "zsh", "shell", "console", "ruby", "rb", "yaml", "yml", "toml", "ini", "dockerfile", "make", "makefile", "r", "perl", "nix", "fish", "powershell"]
+priv const DASH: [str; 5] = ["sql", "lua", "haskell", "hs", "elm"]
+priv const DATA: [str; 3] = ["json", "jsonc", "json5"]
+priv const KEYWORDS: [str; 101] = [
+    "as", "async", "await", "break", "case", "catch", "class", "const", "continue", "crate", "def", "default",
+    "defer", "del", "do", "done", "elif", "else", "enum", "esac", "except", "export", "extends", "false", "fi",
+    "finally", "fn", "for", "from", "func", "function", "go", "if", "impl", "import", "in", "interface", "is",
+    "lambda", "let", "loop", "match", "mod", "module", "move", "mut", "new", "nil", "None", "not", "null", "or",
+    "and", "package", "pass", "pub", "raise", "ref", "return", "select", "self", "Self", "static", "struct",
+    "super", "switch", "then", "this", "throw", "trait", "true", "True", "False", "try", "type", "typeof",
+    "undefined", "unsafe", "use", "var", "void", "where", "while", "with", "yield", "local", "echo", "readonly",
+    "SELECT", "FROM", "WHERE", "INSERT", "UPDATE", "DELETE", "INTO", "VALUES", "JOIN", "ON", "AND", "OR", "NOT",
+]
+
+pub fn one_of(word: str, words: [str]) -> bool {
+    for w in words { if w == word { return true } }
+    false
+}
+
+priv fn family(lang: str) -> Family {
+    let l = std.text.ascii_lower_str(lang)
+    if one_of(l, SLASH) { .Slash }
+    else if one_of(l, HASH) { .Hash }
+    else if one_of(l, DASH) { .Dash }
+    else if one_of(l, DATA) { .Data }
+    else { .Plain }
+}
+
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn wordy(b: u8) -> bool { digit(b) || upper(b) || lower(b) || b == '_' || b >= 0x80 }
+
+priv fn has_lower(word: str) -> bool {
+    for i in 0..word.len() { if lower(word.byte(i)) { return true } }
+    false
+}
+
+priv fn word_style(word: str, kin: Family) -> Option<terminal.Style> {
+    let b = word.byte(0)
+    if digit(b) { return .Some(fg(CODE)) }
+    if kin == .Data { return if word == "true" || word == "false" || word == "null" { .Some(fg(TOOL)) } else { .None } }
+    if one_of(word, KEYWORDS) { return .Some(fg(TOOL)) }
+    if upper(b) && has_lower(word) { return .Some(fg(WARN)) }
+    .None
+}
+
+/// Appends one line of `lang` code to `out`, highlighted.
+pub fn highlight(mut out: Ink, line: str, lang: str) {
+    let base = fg(TEXT)
+    let kin = family(lang)
+    if kin == .Plain { out.push(line, base); return }
+    let n = line.len()
+    let plain: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        let b = line.byte(at)
+        let comment = match kin {
+            .Slash => b == '/' && at + 1 < n && line.byte(at + 1) == '/',
+            .Hash => b == '#' && (at == 0 || line.byte(at - 1) == ' '),
+            .Dash => b == '-' && at + 1 < n && line.byte(at + 1) == '-',
+            _ => false,
+        }
+        if comment {
+            out.push(line[plain..at], base)
+            out.push(line[at..n], with(fg(MUTED), terminal.ATTR_ITALIC))
+            return
+        }
+        if b == '"' || b == '\'' || b == '`' {
+            // A Rust lifetime is not a string.
+            let lifetime = b == '\'' && kin == .Slash && at + 1 < n && wordy(line.byte(at + 1)) && !(at + 2 < n && line.byte(at + 2) == '\'')
+            if !lifetime {
+                let end = at + 1
+                while end < n && line.byte(end) != b { end += if line.byte(end) == '\\' { 2 } else { 1 } }
+                let stop = if end + 1 < n { line.floor_char_boundary(end + 1) } else { n }
+                out.push(line[plain..at], base)
+                out.push(line[at..stop], fg(GOOD))
+                at = stop
+                plain = stop
+                continue
+            }
+        }
+        if wordy(b) {
+            let end = at
+            while end < n && wordy(line.byte(end)) { end += 1 }
+            if word_style(line[at..end], kin) is .Some(style) {
+                out.push(line[plain..at], base)
+                out.push(line[at..end], style)
+                plain = end
+            }
+            at = end
+            continue
+        }
+        at += 1
+    }
+    out.push(line[plain..n], base)
+}

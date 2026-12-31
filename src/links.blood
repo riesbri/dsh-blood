@@ -1,0 +1,134 @@
+/// Web addresses in the transcript: where they are drawn and what they open.
+namespace dshblood
+
+/// A row of a line that is looked through: the part of the line's text it shows, and where.
+@derive(Copy)
+priv struct Stretch { from: u64, to: u64, y: u64, x: u64 }
+
+/// Rows read past each end of the page, for a link that goes on there.
+priv const MARGIN: u64 = 16
+
+/// Colours the links on the page and makes them clickable. A page without one costs a search for a colon.
+pub fn mark_links(log: Transcript, mut g: terminal.Grid, mut spots: Spots, top: u64, page: u64) {
+    let end = std.num.min<u64>(top + page, log.height())
+    // An address may have begun above the page.
+    if !log.may_link(less(top, MARGIN), std.num.min<u64>(end + MARGIN, log.height())) { return }
+    let row = top
+    while row > 0 && row + MARGIN > top && log.line(row - 1).join.is_some() { row -= 1 }
+    let text = ""
+    let parts: Vec<Stretch> = []
+    while row < end + MARGIN {
+        let line = if row < log.height() { log.line(row) } else { Line { text: "", lead: 0, join: .None, shown: false } }
+        if line.shown {
+            let from = text.len()
+            text.push(line.text)
+            if row >= top && row < end { parts.push(Stretch { from, to: text.len(), y: row - top, x: 1 + line.lead }) }
+            if line.join is .Some(join) { text.push(join); row += 1; continue }
+        }
+        if text.contains("://") { mark_line(mut g, mut spots, text, parts) }
+        text = ""
+        parts.clear()
+        row += 1
+        if row >= end { return }
+    }
+    if text.contains("://") { mark_line(mut g, mut spots, text, parts) }
+}
+
+priv fn mark_line(mut g: terminal.Grid, mut spots: Spots, text: str, parts: [Stretch]) {
+    for (from, to) in addresses(text) {
+        let url = text[from..to].clone()
+        let id = mark(url)
+        spots.links.push(url)
+        // A Markdown link's own words stand before its ` (address)`.
+        let label = from
+        if text[0..from].ends_with(" (") {
+            label = from - 2
+            while label > 0 {
+                let before = std.text.prev_grapheme(text, label)
+                if !linked(g, text, parts, before) { break }
+                label = before
+            }
+        }
+        for (a, b) in [(label, less(from, 2)), (from, to)] {
+            for p in parts {
+                let one = std.num.max<u64>(a, p.from)
+                let two = std.num.min<u64>(b, p.to)
+                if one >= two { continue }
+                let x = p.x + std.text.str_width(text[p.from..one])
+                let w = std.text.str_width(text[one..two])
+                paint(mut g, x, p.y, w, .Linked)
+                spots.add(x, p.y, w, .Link, id)
+            }
+        }
+    }
+}
+
+/// Whether the character at `at` is drawn as a link. One that is not drawn may be.
+priv fn linked(g: terminal.Grid, text: str, parts: [Stretch], at: u64) -> bool {
+    for p in parts {
+        if at < p.from || at >= p.to { continue }
+        let x = p.x + std.text.str_width(text[p.from..at])
+        if x >= g.cols || p.y >= g.rows { return true }
+        let style = terminal.cell_style(g, x, p.y)
+        return style.fg == LINK && terminal.attr_has(style.attr, terminal.ATTR_UNDERLINE)
+    }
+    true
+}
+
+priv fn in_address(c: std.text.Char) -> bool {
+    !(std.text.is_whitespace(c) || is_control(c) || c == '<' || c == '>' || c == '"' || c == '`' || c == '{' || c == '}' || c == '|' || c == '\\' || c == '^')
+}
+
+/// The web addresses in a line, without the punctuation around them.
+pub fn addresses(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let rest = text[at..n]
+        let scheme: u64 = if text.byte(at) != 'h' { 0 } else if rest.starts_with("https://") { 8 } else if rest.starts_with("http://") { 7 } else { 0 }
+        if scheme == 0 || (at > 0 && std.text.is_alphanumeric(std.text.decode_char(text, text.floor_char_boundary(at - 1)).c)) {
+            at += std.text.decode_char(text, at).len
+            continue
+        }
+        let end = at
+        while end < n {
+            let d = std.text.decode_char(text, end)
+            if !in_address(d.c) { break }
+            end += d.len
+        }
+        end = trimmed(text, at, end)
+        let host = at + scheme
+        if end <= host { at = host; continue }
+        let first = std.text.decode_char(text, host).c
+        if !(std.text.is_alphanumeric(first) || first == '[') { at = host; continue }
+        out.push((at, end))
+        at = end
+    }
+    out
+}
+
+priv fn count(text: str, sign: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { if text.byte(i) == sign { n += 1 } }
+    n
+}
+
+/// `end` without the sentence's punctuation, and without a closing bracket the address does not open.
+priv fn trimmed(text: str, from: u64, end: u64) -> u64 {
+    let to = end
+    while to > from {
+        let url = text[from..to]
+        if url.ends_with("…") { to -= "…".len(); continue }
+        let last = text.byte(to - 1)
+        let drop = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '_' => true,
+            ')' => count(url, ')') > count(url, '('),
+            ']' => count(url, ']') > count(url, '['),
+            _ => false,
+        }
+        if !drop { break }
+        to -= 1
+    }
+    to
+}

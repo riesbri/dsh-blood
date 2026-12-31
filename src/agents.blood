@@ -1,0 +1,590 @@
+/// The subagents of the session: the list under the composer, and the conversation of the one that was
+/// opened, which takes the place of the main agent's.
+namespace dshblood
+
+/// `Resting` waits for the model, `Waiting` for its own subagents or for a message.
+@derive(Copy, Eq, Show)
+pub enum KidState { Busy, Resting, Waiting, Done, Stopped, Failed }
+
+/// A subagent, or a workflow that starts some.
+pub struct Kid {
+    id: str
+    /// Another each time it is started.
+    run: str
+    /// What it is listed under; empty for the main agent.
+    parent: str
+    name: str
+    state: KidState
+    doing: str
+    began: u64
+    /// How long it ran, once it has ended, and when its row goes.
+    took: u64
+    until: u64
+    flow: bool
+    /// It runs outside Harness, so there is no conversation to show.
+    outside: bool
+    /// Why it cannot be stopped by itself; empty if it can.
+    why: str
+}
+
+priv fn Kid.runs(k: Kid) -> bool { k.state == .Busy || k.state == .Resting || k.state == .Waiting }
+
+/// A row of the list. The first is the main agent, which has no `id`.
+pub struct CrewRow { id: str, depth: u64, guide: str, more: u64 }
+
+pub struct Crew {
+    kids: Vec<Kid>
+    rows: Vec<CrewRow>
+    /// Runs whose rows the user removed, workflows whose agents are listed, and what is being stopped.
+    gone: Vec<str>
+    wide: Vec<str>
+    stopping: Vec<str>
+    /// The row that has the keyboard, by its id.
+    focused: bool
+    at: str
+    top: u64
+    /// A second `x` stops this one, from the first time to the second.
+    armed: Option<(str, u64, u64)>
+}
+
+pub fn Crew.new() -> Crew { Crew { kids: [], rows: [], gone: [], wide: [], stopping: [], focused: false, at: "", top: 0, armed: .None } }
+
+/// How long one that finished stays listed, and one that failed or was stopped.
+priv const DONE_NS: u64 = 5 * SECOND_NS
+priv const FAILED_NS: u64 = 30 * SECOND_NS
+
+/// The rows shown at once, and the columns a name may take.
+priv const CREW_ROWS: u64 = 6
+priv const NAME_COLS: u64 = 32
+
+/// What one conversation on screen keeps for itself.
+pub struct Page {
+    log: Transcript
+    view: Viewport
+    hold: Option<Held>
+    jump: Option<(u64, u16)>
+    seen: (u64, u64)
+    listed: u64
+    draft: Composer
+    draft_top: Option<u64>
+    browsing: Option<Browsing>
+    files: Files
+    shell: ShellQueue
+    route: Route
+    efforts: Vec<Choice>
+    turn: Turn
+    since: u64
+    act: Activity
+    sent: Vec<Sent>
+    facts: Facts
+    session: str
+    model_window: u64
+    tokens_in: u64
+    tokens_out: u64
+    find: Option<Find>
+    compacting: bool
+}
+
+/// The subagent whose conversation is open. `page` is the one that is not on screen: the main agent's
+/// while `inside`, and else the subagent's.
+pub struct KidView {
+    id: str
+    name: str
+    page: Page
+    inside: bool
+    /// The user has it in front. While messages are handled, `inside` turns to the page they are about.
+    front: bool
+    /// Why its conversation cannot be shown.
+    problem: str
+}
+
+/// What was written to a subagent and not sent, while another conversation is on screen.
+pub struct Desk { id: str, draft: Composer, sent: Vec<Sent>, with: Vec<Staged> }
+
+priv fn Page.new(name: str, look: Look) -> Page {
+    let log = Transcript.new("")
+    log.items = []
+    log.look = look
+    log.push(.Agent, name)
+    Page {
+        log, view: Viewport.new(), hold: .None, jump: .None, seen: (0, 0), listed: 0, draft: Composer.new(), draft_top: .None, browsing: .None,
+        files: Files.new(), shell: ShellQueue.new(), route: Route { model: "", effort: "" }, efforts: [], turn: .Opening, since: 0,
+        act: Activity.new(), sent: [], facts: Facts.new(), session: "", model_window: 0, tokens_in: 0, tokens_out: 0, find: .None, compacting: false,
+    }
+}
+
+/// Takes the open subagent's page in hand, or the main agent's. What the user sees is up to `face`.
+pub fn App.turn_page(mut app: App, inside: bool) {
+    let .Some(open) = std.mem.take(mut app.kid) else { return }
+    let k = move open
+    if k.inside != inside {
+        let look = app.log.look
+        std.mem.swap(mut app.log, mut k.page.log)
+        std.mem.swap(mut app.view, mut k.page.view)
+        std.mem.swap(mut app.hold, mut k.page.hold)
+        std.mem.swap(mut app.jump, mut k.page.jump)
+        std.mem.swap(mut app.seen, mut k.page.seen)
+        std.mem.swap(mut app.listed, mut k.page.listed)
+        std.mem.swap(mut app.draft, mut k.page.draft)
+        std.mem.swap(mut app.draft_top, mut k.page.draft_top)
+        std.mem.swap(mut app.history.browsing, mut k.page.browsing)
+        std.mem.swap(mut app.files, mut k.page.files)
+        std.mem.swap(mut app.shell, mut k.page.shell)
+        std.mem.swap(mut app.route, mut k.page.route)
+        std.mem.swap(mut app.efforts, mut k.page.efforts)
+        std.mem.swap(mut app.turn, mut k.page.turn)
+        std.mem.swap(mut app.since, mut k.page.since)
+        std.mem.swap(mut app.act, mut k.page.act)
+        std.mem.swap(mut app.sent, mut k.page.sent)
+        std.mem.swap(mut app.facts, mut k.page.facts)
+        std.mem.swap(mut app.session, mut k.page.session)
+        std.mem.swap(mut app.model_window, mut k.page.model_window)
+        std.mem.swap(mut app.tokens_in, mut k.page.tokens_in)
+        std.mem.swap(mut app.tokens_out, mut k.page.tokens_out)
+        std.mem.swap(mut app.find, mut k.page.find)
+        std.mem.swap(mut app.compacting, mut k.page.compacting)
+        // The clock runs on in the conversation that was not on screen.
+        app.log.tick(k.page.log.now)
+        k.inside = inside
+        // How conversations are shown is the user's choice, not a conversation's.
+        app.show(look)
+    }
+    app.kid = .Some(move k)
+}
+
+/// Why the open subagent's conversation cannot be shown.
+pub fn App.kid_problem(mut app: App, why: str) {
+    let .Some(open) = std.mem.take(mut app.kid) else { return }
+    let k = move open
+    k.problem = why.clone()
+    app.kid = .Some(move k)
+}
+
+/// Shows the subagent that was opened. What Harness asks is about the main one, until it is answered.
+pub fn App.face(mut app: App) {
+    let front = if app.kid is .Some(k) { k.front } else { return }
+    let inside = app.asks.len() + app.inquiries.len() == 0
+    if front != inside {
+        // What is selected is on the page that goes.
+        app.turn_page(front)
+        app.deselect()
+        if std.mem.take(mut app.kid) is .Some(open) { let k = move open; k.front = inside; app.kid = .Some(move k) }
+    }
+    app.turn_page(inside)
+}
+
+/// A subagent's conversation is on screen.
+pub fn App.viewing(app: App) -> bool { if app.kid is .Some(k) { k.inside } else { false } }
+
+/// The id of the subagent that is open, on screen or behind a question; else nothing.
+pub fn App.viewed(app: App) -> str { if app.kid is .Some(k) { k.id.clone() } else { "" } }
+
+/// Back to the main agent. The subagent goes on, and what was written to it stays for the next time.
+pub fn App.leave_kid(mut app: App) -> bool {
+    let front = if app.kid is .Some(k) { k.front } else { return false }
+    app.turn_page(front)
+    app.deselect()
+    app.turn_page(true)
+    app.back_to_draft()
+    app.turn_page(false)
+    let .Some(open) = std.mem.take(mut app.kid) else { return false }
+    let k = move open
+    app.desks.retain(|d| d.id != k.id)
+    if k.page.draft.text.len() + k.page.sent.len() > 0 {
+        app.desks.push(Desk { id: k.id.clone(), draft: std.mem.replace(mut k.page.draft, Composer.new()), sent: std.mem.take(mut k.page.sent), with: [] })
+    }
+    app.list.close()
+    app.panel = .None
+    app.crew.focused = false
+    true
+}
+
+/// Leaves the draft and what is attached with the session `from`, and takes out what waits in `to`.
+/// A session that cannot be opened again (`kept` is false) gives its draft along instead.
+pub fn App.swap_draft(mut app: App, from: str, to: str, kept: bool) {
+    app.back_to_draft()
+    let _ = app.give_up_attaching()
+    app.attached.send = false
+    let waits = Option<Desk>.None
+    for d in 0..app.desks.len() { if app.desks[d].id == to { waits = app.desks.try_remove(d); break } }
+    if kept {
+        if app.draft.text.len() + app.attached.staged.len() > 0 {
+            app.desks.push(Desk { id: from.clone(), draft: std.mem.replace(mut app.draft, Composer.new()), sent: [], with: std.mem.take(mut app.attached.staged) })
+        }
+        app.draft = Composer.new()
+    }
+    let .Some(found) = std.mem.take(mut waits) else { return }
+    let desk = move found
+    if app.draft.text.len() > 0 { app.stash() }
+    // The draft put aside cannot hold attachments, so they stay in sight.
+    if app.attached.staged.len() > 0 && desk.with.len() > 0 { app.say("What you attached to the unsaved session is still attached", WARN) }
+    app.draft = std.mem.replace(mut desk.draft, Composer.new())
+    for one in std.mem.take(mut desk.with) { app.attached.staged.push(one.clone()) }
+}
+
+/// A message to a subagent whose page is not open: Harness has it as `id`, or gave it back if that is empty.
+/// False if it is not there.
+pub fn App.desk_told(mut app: App, kid: str, request: u64, id: str) -> bool {
+    for d in 0..app.desks.len() {
+        if app.desks[d].id != kid { continue }
+        for i in 0..app.desks[d].sent.len() {
+            if app.desks[d].sent[i].request != request { continue }
+            if id.len() > 0 { app.desks[d].sent[i].id = id.clone(); return true }
+            let text = app.desks[d].sent[i].text.clone()
+            let _ = app.desks[d].sent.try_remove(i)
+            app.desks[d].draft.insert(if app.desks[d].draft.text.len() > 0 { "\n$text" } else { text })
+            return true
+        }
+    }
+    false
+}
+
+/// Opens what the row `id` stands for.
+priv fn App.open_row(mut app: App, id: str, mut acts: Vec<Act>) {
+    app.crew.focused = false
+    if id.len() == 0 { if app.leave_kid() { acts.push(.Watch("")) }; return }
+    if app.viewed() == id { return }
+    let .Some(i) = app.crew.index(id) else { return }
+    if app.crew.kids[i].flow {
+        app.crew.focused = true
+        if app.crew.wide.contains(id) { app.crew.wide.retain(|one| one != id) } else { app.crew.wide.push(id.clone()) }
+        return
+    }
+    if app.crew.kids[i].outside { app.say("It runs outside Harness, without a conversation · /work has its details", ACCENT); return }
+    let name = app.crew.kids[i].name.clone()
+    app.open_kid(id, name)
+    acts.push(.Watch(id.clone()))
+}
+
+/// Puts the conversation of a subagent on screen; Harness is still to be asked for it.
+pub fn App.open_kid(mut app: App, id: str, name: str) {
+    let _ = app.leave_kid()
+    app.deselect()
+    app.back_to_draft()
+    app.list.close()
+    let page = Page.new(name, app.log.look)
+    page.session = id.clone()
+    page.view.jumps = app.view.jumps
+    for d in 0..app.desks.len() {
+        if app.desks[d].id != id { continue }
+        if app.desks.try_remove(d) is .Some(kept) { let desk = move kept; page.draft = std.mem.replace(mut desk.draft, Composer.new()); page.sent = std.mem.take(mut desk.sent) }
+        break
+    }
+    app.kid = .Some(KidView { id: id.clone(), name: name.clone(), page: move page, inside: false, front: true, problem: "" })
+    app.turn_page(true)
+}
+
+priv fn Crew.index(c: Crew, id: str) -> Option<u64> {
+    for i in 0..c.kids.len() { if c.kids[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub const OTHER_AGENT: str = "another agent"
+
+/// What the main agent or a subagent is called.
+pub fn App.crew_name(app: App, main: str, id: str) -> str {
+    if id == main { return "main" }
+    if app.crew.index(id) is .Some(i) { app.crew.kids[i].name.clone() } else { OTHER_AGENT }
+}
+
+/// Takes the plugin's word on who there is.
+pub fn Crew.read(mut c: Crew, params: std.json.Cursor, now: u64) fails { std.json.Bad } {
+    let kids: Vec<Kid> = []
+    if params.get_field("rows")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(one) {
+            let said = one.str_or("state", "")?
+            let state: KidState = match said {
+                "busy" => .Busy, "resting" => .Resting, "waiting" => .Waiting, "done" => .Done, "stopped" => .Stopped, _ => .Failed,
+            }
+            let began = less(now, one.u64_or("age", 0)? * MS)
+            let took = one.u64_or("took", 0)? * MS
+            kids.push(Kid {
+                id: one.str_or("id", "")?, run: one.str_or("run", "")?, parent: one.str_or("parent", "")?,
+                name: one.str_or("name", "")?.replace("\n", " "), state, doing: one.str_or("doing", "")?.replace("\n", " "),
+                began, took, until: began + took + (if state == .Done { DONE_NS } else { FAILED_NS }),
+                flow: one.bool_or("flow", false)?, outside: one.bool_or("outside", false)?, why: one.str_or("why", "")?,
+            })
+        }
+    }
+    c.kids = move kids
+    let still: Vec<str> = []
+    for k in c.kids { if k.runs() && c.stopping.contains(k.id) { still.push(k.id.clone()) } }
+    c.stopping = move still
+}
+
+/// The children of `parent` as rows; `shown` says whether they are listed. Returns how many run without a row.
+priv fn Crew.under(c: Crew, parent: str, depth: u64, shown: bool, path: Vec<str>, now: u64, mut rows: Vec<CrewRow>) -> u64 {
+    let hidden: u64 = 0
+    for k in c.kids {
+        if k.parent != parent { continue }
+        let stays = k.runs() || path.contains(k.id) || (k.until > now && !c.gone.contains(k.run))
+        if !stays { hidden += c.under(k.id, depth, shown, path, now, mut rows); continue }
+        if !shown {
+            let below = c.under(k.id, depth, false, path, now, mut rows)
+            hidden += below + (if k.runs() { 1 } else { 0 })
+            continue
+        }
+        let at = rows.len()
+        rows.push(CrewRow { id: k.id.clone(), depth, guide: "", more: 0 })
+        let below = c.under(k.id, depth + 1, path.contains(k.id) || c.wide.contains(k.id), path, now, mut rows)
+        // A workflow says itself how many it has.
+        if !k.flow { rows[at].more = below }
+    }
+    hidden
+}
+
+/// Brings the rows up to date. `viewed` keeps its row, and so do those above it.
+pub fn Crew.sync(mut c: Crew, viewed: str, now: u64) {
+    c.rows = []
+    if c.kids.len() == 0 { c.focused = false; return }
+    let path: Vec<str> = []
+    let id = viewed.clone()
+    while id.len() > 0 && !path.contains(id) {
+        path.push(id.clone())
+        id = if c.index(id) is .Some(i) { c.kids[i].parent.clone() } else { "" }
+    }
+    let rows: Vec<CrewRow> = [CrewRow { id: "", depth: 0, guide: "", more: 0 }]
+    let _ = c.under("", 1, true, path, now, mut rows)
+    if rows.len() == 1 { c.focused = false; return }
+    // The lines of the tree, from the last row up: whether another row follows at each depth.
+    let deepest: u64 = 0
+    for r in rows { deepest = std.num.max<u64>(deepest, r.depth) }
+    let follows = Vec<bool>.filled(deepest + 1, false)
+    let i = rows.len()
+    while i > 1 {
+        i -= 1
+        let depth = rows[i].depth
+        for d in depth + 1..deepest + 1 { follows[d] = false }
+        let guide = ""
+        for d in 1..depth { guide.push(if follows[d] { "│ " } else { "  " }) }
+        guide.push(if follows[depth] { "├ " } else { "└ " })
+        rows[i].guide = guide
+        follows[depth] = true
+    }
+    // The selection stays on its row, or on its place if that is gone.
+    let kept = false
+    let before = c.at.clone()
+    for r in rows { if r.id == before { kept = true } }
+    if !kept { c.at = rows[1].id.clone() }
+    c.rows = move rows
+}
+
+/// The rows it takes of `room`: a blank one, the entries, and a count of those that do not fit.
+pub fn Crew.height(c: Crew, room: u64) -> u64 {
+    let n = c.rows.len()
+    if n == 0 { return 0 }
+    std.num.min<u64>(1 + std.num.min<u64>(n, CREW_ROWS) + (if n > CREW_ROWS { 1 } else { 0 }), room)
+}
+
+priv fn Crew.cursor(c: Crew) -> u64 {
+    for i in 0..c.rows.len() { if c.rows[i].id == c.at { return i } }
+    0
+}
+
+/// Gives the list the keyboard. False if there is none.
+pub fn App.enter_crew(mut app: App) -> bool {
+    if app.crew.rows.len() < 2 { return false }
+    app.crew.focused = true
+    let viewed = app.viewed()
+    app.crew.at = if viewed.len() > 0 { viewed } else { app.crew.rows[1].id.clone() }
+    true
+}
+
+/// A key while the list has the keyboard. False if it is for the composer, which then has it back.
+pub fn App.crew_key(mut app: App, code: u32, mods: u8, now: u64, mut acts: Vec<Act>) -> bool {
+    let ctrl = mods == terminal.MOD_CTRL
+    if mods != 0 && !(ctrl && (code == 'n' || code == 'p')) { app.crew.focused = false; return false }
+    let i = app.crew.cursor()
+    if code == terminal.KEY_DOWN || (ctrl && code == 'n') { if i + 1 < app.crew.rows.len() { app.crew.at = app.crew.rows[i + 1].id.clone() } }
+    else if code == terminal.KEY_UP || (ctrl && code == 'p') { if i == 0 { app.crew.focused = false } else { app.crew.at = app.crew.rows[i - 1].id.clone() } }
+    else if code == terminal.KEY_ENTER { let id = app.crew.at.clone(); app.open_row(id, mut acts) }
+    else if code == terminal.KEY_ESCAPE { app.crew.focused = false; if app.leave_kid() { acts.push(.Watch("")) } }
+    else if code == 'x' { app.stop_row(now, mut acts) }
+    else { app.crew.focused = false; return false }
+    true
+}
+
+/// A held key must not pass for a second press. Where the terminal does not tell when a key is let go,
+/// only a pause does, longer than the one before a held key repeats.
+pub const AGAIN_NS: u64 = SECOND_NS
+
+/// `x`: removes the row of one that ended, or stops one that runs at the second press.
+priv fn App.stop_row(mut app: App, now: u64, mut acts: Vec<Act>) {
+    let id = app.crew.at.clone()
+    let .Some(i) = app.crew.index(id) else { app.say("Only subagents are stopped from this list", ACCENT); return }
+    let name = app.crew.kids[i].name.clone()
+    if !app.crew.kids[i].runs() {
+        let run = app.crew.kids[i].run.clone()
+        app.crew.gone.push(run)
+        if app.viewed() == id && app.leave_kid() { acts.push(.Watch("")) }
+        return
+    }
+    if app.crew.kids[i].why.len() > 0 { let why = app.crew.kids[i].why.clone(); app.say(why, ACCENT); return }
+    if app.crew.armed is .Some((which, from, last)) && which == id && now < from + TOAST_NS {
+        // Each repeat of a held key pushes the moment on.
+        if now < last + AGAIN_NS { app.crew.armed = .Some((id, from, now)); app.say("Release x, then press it again to stop", WARN); return }
+        app.crew.armed = .None
+        app.crew.stopping.push(id.clone())
+        app.say("Stop requested · Harness tells the agent that started it", ACCENT)
+        acts.push(.Halt(id))
+        return
+    }
+    app.crew.armed = .Some((id, now, now))
+    app.say("Press x again to stop $name", WARN)
+}
+
+/// When a row changes by itself: a second passes, a dot pulses, or one that ended goes.
+pub fn App.crew_tick(app: App, now: u64) -> u64 {
+    let due: u64 = 0
+    for r in app.crew.rows {
+        let .Some(i) = app.crew.index(r.id) else { continue }
+        let k = app.crew.kids[i]
+        if !k.runs() { if k.until > now { due = earlier(due, k.until) }; continue }
+        due = earlier(due, next_step(k.began, now, SECOND_NS))
+        if k.state == .Busy { due = earlier(due, next_step(1, now, PULSE_NS)) }
+    }
+    due
+}
+
+/// A dot, the name, what it does, and at the right for how long.
+pub fn App.draw_crew(mut app: App, mut g: terminal.Grid, mut spots: Spots, y: u64, height: u64, now: u64) {
+    let n = app.crew.rows.len()
+    if height == 0 || n == 0 { app.crew.focused = false; return }
+    // Short of the rows it asked for, it goes without what is not an entry.
+    let roomy = height == app.crew.height(std.u64.MAX)
+    let page = if roomy { std.num.min<u64>(n, CREW_ROWS) } else { std.num.min<u64>(n, height) }
+    let at = app.crew.cursor()
+    if app.crew.focused { app.crew.top = std.num.max<u64>(std.num.min<u64>(app.crew.top, at), less(at + 1, page)) }
+    app.crew.top = std.num.min<u64>(app.crew.top, n - page)
+    let width = g.cols - 2
+    let viewed = app.viewed()
+    // The turn of the main agent, wherever its page is.
+    let main_turn = if app.kid is .Some(k) && k.inside { k.page.turn } else { app.turn }
+    let main_busy = main_turn != .Idle && main_turn != .Opening
+    let lit = bright(1, now)
+    let names: u64 = 0
+    let times: u64 = 0
+    for r in app.crew.rows {
+        let (_, title, _, time) = app.crew_cells(r, now, main_busy)
+        names = std.num.max<u64>(names, std.text.str_width(r.guide) + std.text.str_width(title) + (if r.id.len() > 0 { 2 } else { 0 }))
+        times = std.num.max<u64>(times, std.text.str_width(time))
+    }
+    names = std.num.min<u64>(std.num.min<u64>(names, NAME_COLS), width / 2)
+    if 4 + names + times > width { times = 0 }
+    let first = if roomy { y + 1 } else { y }
+    for line in 0..page {
+        let row = app.crew.rows[app.crew.top + line]
+        let (state, title, doing, time) = app.crew_cells(row, now, main_busy)
+        let here = app.crew.focused && app.crew.top + line == at
+        let shown = row.id == viewed
+        let back = if here { on(plain(), BAND) } else { plain() }
+        let ink = pointer(here)
+        ink.push(row.guide, terminal.Style { fg: CHROME, ..back })
+        if state is .Some((sign, color)) { ink.push("$sign ", terminal.Style { fg: if color == ACCENT && !lit { MUTED } else { color }, ..back }) }
+        let quiet = if state is .Some((sign, _)) { sign == "○" || sign == "◇" } else { true }
+        let name = terminal.Style { fg: if shown { ACCENT } else if quiet { SUBDUED } else { TEXT }, ..back }
+        ink.push(truncate(title, less(names + 2, ink.width())), if shown || here { bold(name) } else { name })
+        ink.push(spaces(less(names + 2, ink.width())), back)
+        let color = if state is .Some((sign, color)) { if sign == "✕" { BAD } else if color == ACCENT { SUBDUED } else { MUTED } } else { MUTED }
+        ink.push(truncate("  $doing", less(width, ink.width() + (if times > 0 { times + 2 } else { 0 }))), terminal.Style { fg: color, ..back })
+        ink.push(spaces(less(width, ink.width() + std.text.str_width(time))), back)
+        if times > 0 { ink.push(time, terminal.Style { fg: MUTED, ..back }) }
+        draw_ink(mut g, 0, first + line, width, ink)
+        spots.add(0, first + line, g.cols, .Kid(app.crew.top + line), mark(row.id))
+    }
+    if !roomy || n <= page { return }
+    let (above, below) = (app.crew.top, n - app.crew.top - page)
+    let more = "${if above > 0 { "↑ $above  " } else { "" }}${if below > 0 { "↓ $below" } else { "" }}"
+    let _ = terminal.put_str_clipped(mut g, 4, first + page, less(g.cols, 6), "${more.trim()} more", fg(MUTED))
+}
+
+/// A row's sign and its colour, its name, what it does and for how long.
+priv fn App.crew_cells(app: App, r: CrewRow, now: u64, main_busy: bool) -> (Option<(str, terminal.Color)>, str, str, str) {
+    let .Some(i) = app.crew.index(r.id) else { return (.None, "main", if main_busy { "Working" } else { "" }, "") }
+    let k = app.crew.kids[i]
+    let halting = app.crew.stopping.contains(k.id)
+    let (sign, color) = match k.state {
+        .Busy => (if k.flow { "◆" } else { "●" }, if halting { MUTED } else { ACCENT }),
+        .Resting => (if k.flow { "◆" } else { "●" }, MUTED),
+        .Waiting => (if k.flow { "◇" } else { "○" }, MUTED),
+        .Done => ("✓", GOOD),
+        .Stopped => ("⊘", WARN),
+        .Failed => ("✕", BAD),
+    }
+    let title = if r.more > 0 { "${k.name} (+${r.more})" } else { k.name.clone() }
+    let time = duration((if k.runs() { less(now, k.began) } else { k.took }) / SECOND_NS)
+    (.Some((sign.clone(), color)), title, if halting { "Stopping" } else { k.doing.clone() }, time)
+}
+
+/// The names from the main agent to the subagent on screen, or only the last if there is less room.
+pub fn App.kid_label(app: App, room: u64) -> str {
+    let .Some(k) = app.kid else { return "" }
+    let all = k.name.clone()
+    let i = app.crew.index(k.id)
+    let steps: u64 = 0
+    while i is .Some(at) && steps < 16 {
+        steps += 1
+        i = app.crew.index(app.crew.kids[at].parent)
+        if i is .Some(up) { all = "${app.crew.kids[up].name} › $all" }
+    }
+    if std.text.str_width(all) <= room { return all }
+    truncate(if steps > 1 { "… › ${k.name}" } else { k.name }, room)
+}
+
+/// What the activity row says about the subagent on screen: a text, whether it works, and for how long.
+pub fn App.kid_doing(app: App, now: u64) -> (str, bool, str) {
+    let .Some(k) = app.kid else { return ("", false, "") }
+    if k.problem.len() > 0 { return ("Could not show the conversation: ${k.problem}", false, "") }
+    if app.turn == .Opening { return ("Reading the conversation…", false, "") }
+    if !app.busy() { return ("Finished", false, "") }
+    let .Some(i) = app.crew.index(k.id) else { return ("Working", true, "") }
+    let one = app.crew.kids[i]
+    (if one.doing.len() > 0 && one.runs() { one.doing.clone() } else { "Working" }, true, duration(less(now, one.began) / SECOND_NS))
+}
+
+/// How many run, for the footer; empty if none does.
+pub fn Crew.running(c: Crew) -> u64 {
+    let n: u64 = 0
+    for k in c.kids { if k.runs() { n += 1 } }
+    n
+}
+
+pub fn Crew.count(c: Crew) -> str {
+    let n: u64 = 0
+    let flows: u64 = 0
+    for k in c.kids { if k.runs() { if k.flow { flows += 1 } else { n += 1 } } }
+    let out: Vec<str> = []
+    if n > 0 { out.push("$n ${if n == 1 { "subagent" } else { "subagents" }}") }
+    if flows > 0 { out.push("$flows ${if flows == 1 { "workflow" } else { "workflows" }}") }
+    std.text.join(out, ", ")
+}
+
+/// What `x` does to the selected row; empty if nothing.
+pub fn Crew.x_hint(c: Crew) -> str {
+    let .Some(i) = c.index(c.at) else { return "" }
+    if !c.kids[i].runs() { return " remove" }
+    if c.kids[i].why.len() > 0 { "" } else { " stop" }
+}
+
+/// A click on a row of the list.
+pub fn App.click_kid(mut app: App, row: u64, id: u64, mut acts: Vec<Act>) {
+    if row >= app.crew.rows.len() { return }
+    let name = app.crew.rows[row].id.clone()
+    if mark(name) == id { app.open_row(name, mut acts) }
+}
+
+/// Commands that work with a subagent on screen; the others are about the main agent.
+priv const BESIDE: [str; 22] = [
+    "/help", "/history", "/find", "/view", "/diffs", "/steps", "/thinking", "/enter", "/theme", "/settings", "/model", "/models", "/reasoning", "/skills",
+    "/session", "/usage", "/context", "/cache", "/todos", "/work", "/quit", "/exit",
+]
+
+/// Why what was written cannot go to the subagent on screen; empty if it can.
+pub fn App.refusal(app: App, text: str) -> str {
+    if !app.viewing() { return "" }
+    if text.starts_with("!") { return "Shell commands go to the main agent · esc returns" }
+    let .Some(name) = app.command_name(text) else { return "" }
+    for one in BESIDE { if one == name { return "" } }
+    "$name applies to the main agent · esc returns"
+}

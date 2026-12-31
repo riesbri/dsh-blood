@@ -1,0 +1,72 @@
+name: CI
+
+# On GitHub's own runners, so pull requests from forks are safe to test: no secrets, and a read-only token.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  HARNESS: 0.3.0-rc.5 # the version in DeepSeek Harness Desktop
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux arm64, os: ubuntu-24.04-arm }
+          - { name: macOS arm64, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24 # Harness needs 24.22.3 or later
+          check-latest: true
+          package-manager-cache: false
+      - name: Install tools
+        run: |
+          # Harness takes minutes to install, so the steps before the live tests do not wait for it.
+          mkdir -p "$RUNNER_TEMP/harness"
+          rm -f "$RUNNER_TEMP/harness/done"
+          nohup sh -c 'get() { npm install --prefix "$0" --no-audit --no-fund "@deepseek-ai/dsh@$HARNESS"; }; get || get; echo $? > "$0/done"' \
+            "$RUNNER_TEMP/harness" > "$RUNNER_TEMP/harness/log" 2>&1 &
+          scripts/install-toolchain.sh & toolchain=$!
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -q
+            sudo apt-get install -yq --no-install-recommends clang lld procps python3-venv
+          fi
+          python3 -m venv "$RUNNER_TEMP/python"
+          "$RUNNER_TEMP/python/bin/pip" install -q -r tests/requirements.txt
+          wait $toolchain
+      - run: node scripts/embed.mjs --check
+      - run: node --test tests/embed.test.mjs tests/test_plugin.mjs tests/catalog_plugin.test.mjs
+      - run: ./blood check
+      - run: ./blood lint
+      - run: ./blood test
+      - run: scripts/build.sh
+      - name: Catalog fixtures
+        run: python3 tests/test_catalog.py build/dshblood
+      - name: Screens
+        run: '"$RUNNER_TEMP/python/bin/python" tests/test_screens.py build/dshblood'
+      - name: Wait for Harness
+        timeout-minutes: 8
+        run: |
+          trap 'cat "$RUNNER_TEMP/harness/log"' EXIT
+          for _ in $(seq 225); do [ -f "$RUNNER_TEMP/harness/done" ] && break; sleep 2; done
+          [ "$(cat "$RUNNER_TEMP/harness/done")" = 0 ]
+      - name: Real Harness, fake model
+        run: '"$RUNNER_TEMP/python/bin/python" tests/test_live.py build/dshblood "$RUNNER_TEMP/harness/node_modules/.bin/dsh"'

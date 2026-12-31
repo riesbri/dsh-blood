@@ -1,0 +1,240 @@
+/// The `/` menu, in dshrs's order.
+namespace dshblood
+
+/// Commands of Harness's are shown only if it has them.
+priv const MENU: [(str, str); 41] = [
+    ("/model", "Choose the model (/model provider/model [effort])"),
+    ("/sessions", "Reopen past sessions or search them (/sessions <query>)"),
+    ("/new", "Start a new Harness session"),
+    ("/clear", "Clear the screen; Harness keeps the session"),
+    ("/compact", "Harness · compact the conversation context"),
+    ("/plan", "Harness · enter plan mode (/plan off leaves)"),
+    ("/permissions", "Choose a permission preset (/permissions [preset])"),
+    ("/reasoning", "Set reasoning effort for the next steps"),
+    ("/help", "Keyboard shortcuts"),
+    ("/resume", "Reopen a session: pick one, or /resume <id>"),
+    ("/session", "This session: title, model, directory, usage"),
+    ("/status", "Show model, directory and session"),
+    ("/cd", "Change the session directory: /cd <path>"),
+    ("/usage", "Tokens this session has consumed"),
+    ("/context", "Toggle the footer context meter or inspect occupancy"),
+    ("/cache", "Toggle the footer cache rate or inspect cached usage"),
+    ("/todos", "Show Harness's current todo list"),
+    ("/history", "Recall recent prompts, also of earlier sessions here"),
+    ("/find", "Find text in the recent transcript (/find [query])"),
+    ("/older", "Browse saved transcript pages; the live session stays"),
+    ("/turns", "Inspect turn previews, changed files and diffs"),
+    ("/work", "Inspect subagents, workflows, jobs and schedules"),
+    ("/goal", "Harness · work toward a goal: /goal <objective>"),
+    ("/skills", "Browse skills you can invoke with /name"),
+    ("/queue", "Send a prompt after the running turn: /queue <text>"),
+    ("/image", "Attach an image: /image <path>"),
+    ("/attach", "Attach any file verbatim: /attach <path>"),
+    ("/detach", "Remove what is attached"),
+    ("/voice", "Voice dictation: /voice on|off|status|tap"),
+    ("/view", "Transcript view: focus, normal or detailed"),
+    ("/thinking", "Show reasoning collapsed, in full, or not at all"),
+    ("/diffs", "Show applied edit diffs inline (/diffs on|off)"),
+    ("/steps", "Show what commands are for (/steps on|off)"),
+    ("/theme", "Choose a palette, with live preview"),
+    ("/enter", "While a turn runs, Enter queues or steers"),
+    ("/models", "Browse models from every active provider"),
+    ("/providers", "Add, sign in to or remove model providers"),
+    ("/settings", "Search and edit reviewed Harness settings"),
+    ("/update-catalog", "Update Pi AI for the next launch (check or roll back)"),
+    ("/quit", "Exit dshblood"),
+    ("/exit", "Exit dshblood"),
+]
+/// Harness commands that are not listed, as in dshrs. All but the first need Harness's own interface.
+priv const HIDDEN: [str; 3] = ["/permission", "/feedback", "/export"]
+/// Commands that take nothing after their name.
+priv const ALONE: [str; 18] = [
+    "/help", "/history", "/clear", "/new", "/status", "/detach", "/settings", "/session", "/turns", "/older", "/work", "/usage", "/todos", "/skills",
+    "/compact", "/models", "/quit", "/exit",
+]
+
+/// Commands that do nothing useful alone, so choosing one leaves room to write.
+priv fn needs_text(name: str) -> bool { name == "/queue" || name == "/goal" || name == "/cd" || name == "/image" || name == "/attach" }
+
+pub fn Choice.command(name: str, what: str) -> Choice {
+    Choice { value: name.clone(), label: name.clone(), mark: "", detail: what.clone() }
+}
+
+pub fn menu(native: Vec<Choice>) -> Vec<Choice> {
+    let all: Vec<Choice> = []
+    let names: Vec<str> = []
+    for c in native { names.push(c.value.clone()) }
+    for (name, what) in MENU {
+        if !what.starts_with("Harness") || names.contains(name) { all.push(Choice.command(name, what)) }
+        names.retain(|n| n != name)
+    }
+    for c in native { if names.contains(c.value) && !one_of(c.value, HIDDEN) { all.push(c.clone()) } }
+    all
+}
+
+/// The command that `text` runs, as it is spelled in the menu; nothing if it is a prompt.
+pub fn App.command_name(app: App, text: str) -> Option<str> {
+    let typed = text.trim_start()
+    if !typed.starts_with("/") { return .None }
+    let name = typed[0..name_end(typed)].lower()
+    for c in app.commands { if c.value == name { return .Some(move name) } }
+    if one_of(name, HIDDEN) { .Some(move name) } else { .None }
+}
+
+pub fn App.is_command(app: App, text: str) -> bool { app.command_name(text).is_some() }
+
+/// `text` begins with the name of a skill.
+pub fn App.is_skill(app: App, text: str) -> bool {
+    let typed = text.trim_start()
+    let name = typed[0..name_end(typed)].clone()
+    for one in app.skills { if one.value == name { return true } }
+    // It cannot be told, so Harness decides.
+    app.skills_are != .Known
+}
+
+/// A command as Harness reads it, which knows only its own spelling and an ordinary space after the name.
+pub fn App.command_line(app: App, text: str) -> str {
+    let .Some(name) = app.command_name(text) else { return text.clone() }
+    let typed = text.trim_start()
+    let end = name_end(typed)
+    if end == typed.len() { return name }
+    "$name ${typed[end + (if typed.byte(end) == NBSP { 2 } else { 1 })..typed.len()]}"
+}
+
+/// Option+Space types a space that does not break, which begins with this byte.
+priv const NBSP: u8 = 0xC2
+
+/// Where the name that `text` begins with ends.
+fn name_end(text: str) -> u64 {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b <= 32 || (b == NBSP && i + 1 < text.len() && text.byte(i + 1) == 0xA0) { break }
+        i += 1
+    }
+    i
+}
+
+/// A plugin of Harness's offers it. Harness runs it by itself, and the model is not asked.
+pub fn App.of_plugin(app: App, name: str) -> bool {
+    for (own, _) in MENU { if own == name { return false } }
+    !one_of(name, HIDDEN) && app.is_command(name)
+}
+
+/// Why a command cannot run as it was typed; empty if it can.
+pub fn App.misuse(app: App, text: str) -> str {
+    let .Some(name) = app.command_name(text) else { return "" }
+    if name == "/feedback" || name == "/export" { return "$name needs Harness's own interface · draft kept" }
+    if one_of(name, ALONE) && app.command_line(text).trim() != name { return "Usage: $name" }
+    ""
+}
+
+/// What is known of Harness's skills.
+@derive(Copy, Eq, Show)
+pub enum Skills { Unread, Known, Failed }
+
+/// Whether to ask Harness for its skills: once, when a draft begins with `/`.
+pub fn App.want_skills(mut app: App) -> bool {
+    if app.skills_asked || app.phase != .Ready || !app.draft.text.trim_start().starts_with("/") { return false }
+    app.skills_asked = true
+    true
+}
+
+/// Another folder has other skills. They are asked for again when they are needed.
+pub fn App.forget_skills(mut app: App) {
+    app.skills = []
+    app.skills_asked = false
+    app.skills_are = .Unread
+    if app.list.kind == .Menu { app.list.close(); app.sync_menu() }
+}
+
+/// The skills came. One named like a command cannot be reached by its name.
+pub fn App.found_skills(mut app: App, move found: Vec<Choice>) {
+    app.skills = []
+    app.skills_are = .Known
+    for one in found { if !app.is_command(one.value) { app.skills.push(one.clone()) } }
+    if app.list.kind == .Skills { app.list.open(.Skills, found, "No skills you can invoke") }
+    // As many as before may still be others.
+    if app.list.kind == .Menu { app.list.close() }
+    app.sync_menu()
+}
+
+/// Opens, filters or closes the menu to suit the draft: one word that begins with `/`.
+pub fn App.sync_menu(mut app: App) {
+    if app.list.kind != .Closed && !app.list.kind.completes() { return }
+    let text = app.draft.text
+    let word = text.starts_with("/") && !text.contains(" ") && !text.contains("\n") && !app.recalled()
+    if word {
+        // These two are refused, so they complete to nothing either.
+        let name = text.lower()
+        word = !(name == "/feedback" || name == "/export")
+    }
+    if !word || app.commands.len() == 0 {
+        if app.list.kind == .Menu { app.list.close() }
+        app.sync_files()
+        return
+    }
+    let n: u64 = 0
+    for c in app.commands { if app.refusal(c.value).len() == 0 { n += 1 } }
+    if app.list.kind != .Menu || app.list.total != n + app.skills.len() {
+        let all: Vec<Choice> = []
+        for c in app.commands { if app.refusal(c.value).len() == 0 { all.push(c.clone()) } }
+        for s in app.skills { all.push(s.clone()) }
+        app.list.open(.Menu, move all, "")
+    }
+    app.list.search(app.draft.text)
+    if app.list.shown.len() == 0 { app.list.close() }
+}
+
+/// From the sessions to the subagents of the selected one, and back.
+pub fn App.flip_sessions(mut app: App) {
+    let under = app.list.about.clone()
+    if under.len() > 0 { app.listing = ""; app.post.push(("sessions", ",\"select\":${quoted(under)}")); return }
+    let .Some(id) = app.list.chosen() else { return }
+    let name = id.clone()
+    for one in app.list.items { if one.value == id { name = one.label.clone() } }
+    app.listing = id.clone()
+    app.post.push(("sessions", ",\"under\":${quoted(id)},\"name\":${quoted(name)}"))
+}
+
+/// A key while a list is open. Nothing means the key is not the list's.
+pub fn App.list_key(mut app: App, code: u32) -> Option<Act> {
+    let kind = app.list.kind
+    let menu = kind == .Menu
+    if code == terminal.KEY_UP { app.list.step(false, 1) }
+    else if code == terminal.KEY_DOWN { app.list.step(true, 1) }
+    else if code == terminal.KEY_PAGE_UP { app.list.step(false, 8) }
+    else if code == terminal.KEY_PAGE_DOWN { app.list.step(true, 8) }
+    else if code == terminal.KEY_ESCAPE {
+        if menu { app.close_command() }
+        if kind == .Sessions && app.list.about.len() > 0 { app.flip_sessions(); return .Some(.Nothing) }
+        if kind == .Files { app.dismiss_files() }
+        app.list.close()
+    }
+    else if code == terminal.KEY_F1 + 4 && kind == .Providers { return .Some(.Send(if app.list.about.len() > 0 { "/providers ${app.list.about}" } else { "/providers" })) }
+    else if kind == .Sessions && code == (if app.list.about.len() > 0 { terminal.KEY_LEFT } else { terminal.KEY_RIGHT }) { app.flip_sessions() }
+    else if code == terminal.KEY_ENTER || ((menu || kind == .History || kind == .Files) && code == terminal.KEY_TAB) {
+        let .Some(value) = app.list.chosen() else { return .Some(.Nothing) }
+        if kind == .Models && value.len() == 0 { return .Some(.Nothing) }
+        let under = app.list.about.clone()
+        app.list.close()
+        // A subagent is read in the session it belongs to.
+        if kind == .Sessions { return .Some(.Open(if under.len() > 0 { under } else { value })) }
+        if kind == .Results || kind == .Runs { app.open_listed(value, kind == .Runs); return .Some(.Nothing) }
+        if kind == .Files { app.insert_file(value); return .Some(.Nothing) }
+        if kind == .Skills { app.clear_draft(); app.draft.replace("$value "); return .Some(.Nothing) }
+        if kind == .History { app.show_entry(std.num.parse_u64(value) ?? 0, true); return .Some(.Nothing) }
+        if !menu { return .Some(.Send(value)) }
+        if code == terminal.KEY_ENTER && !needs_text(value) { app.send_command(value); return .Some(.Send(value)) }
+        app.draft.replace("$value ")
+    }
+    else if kind.completes() { return .None }
+    else if code == terminal.KEY_BACKSPACE {
+        let q = app.list.query.clone()
+        let end = if q.len() > 0 { q.floor_char_boundary(q.len() - 1) } else { 0 }
+        let shorter = q[0..end].clone()
+        app.list.search(shorter)
+    }
+    else if typed(code) is .Some(piece) { app.list.search("${app.list.query}$piece") }
+    .Some(.Nothing)
+}

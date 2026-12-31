@@ -1,0 +1,46 @@
+/// Plays recorded Harness events, at once or as if they were arriving.
+namespace dshblood
+
+pub struct Replay {
+    prompt: str
+    events: Vec<str>
+    at: u64
+    /// The reply being streamed, and how much of it is shown.
+    text: str
+    said: u64
+}
+
+pub fn Replay.parse(text: str) -> Replay fails { std.json.Bad } {
+    let r = Replay { prompt: "", events: [], at: 0, text: "", said: 0 }
+    for line in text.lines() {
+        if line.trim().len() == 0 { continue }
+        let c = std.json.Cursor.new(line)
+        if c.opt_str("prompt")? is .Some(prompt) { r.prompt = prompt } else { r.events.push(line.clone()) }
+    }
+    r
+}
+
+pub fn Replay.done(r: Replay) -> bool { r.at >= r.events.len() }
+
+/// Applies the next event. With `chunk` > 0 a reply arrives that many bytes at a time.
+pub fn Replay.step(mut r: Replay, mut app: App, chunk: u64) fails { std.json.Bad } {
+    if r.done() { return }
+    let event = std.json.Cursor.new(r.events[r.at])
+    let kind = event.str_or("type", "")?
+    let data = event.field("data")?
+    if chunk > 0 && kind == "assistant/message" {
+        if r.said == 0 {
+            r.text = if data.get_field("message")? is .Some(m) { content_text(m)? } else { "" }
+        }
+        if r.said + chunk < r.text.len() {
+            let to = r.text.floor_char_boundary(r.said + chunk)
+            app.act.output = .Text
+            app.log.stream(0, r.text[r.said..to].clone())
+            r.said = to
+            return
+        }
+    }
+    app.event(kind, data)?
+    r.said = 0
+    r.at += 1
+}

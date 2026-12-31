@@ -1,0 +1,303 @@
+/// The model's reasoning. Collapsed, a thought is one row: what is being written while it streams,
+/// then its first line.
+namespace dshblood
+
+@derive(Copy, Eq, Show)
+pub enum Thinking { Collapsed, Full, Hidden }
+
+/// What a layout depends on besides the text. `elapsed` is how long the streaming thought has taken.
+@derive(Copy)
+pub struct Lay { width: u64, live: bool, look: Look, bright: bool, now: u64, elapsed: u64 }
+
+/// The same for a thought that the user opened, or not.
+pub fn Lay.opened(lay: Lay, open: bool) -> Lay {
+    if !open || lay.look.thinking == .Hidden { return lay }
+    Lay { look: Look { thinking: .Full, ..lay.look }, ..lay }
+}
+
+/// Below this many columns a thought's text needs them all, and its time is left out.
+priv const TIME_ROOM: u64 = 45
+/// Columns kept for `Thinking 59m 59s · `, so the row breaks at the same words while the time grows.
+priv const TIME_COLS: u64 = 19
+
+priv fn time_of(verb: str, ns: u64, room: u64) -> str {
+    if room < TIME_ROOM || ns < SECOND_NS { "" } else { "$verb ${duration(ns / SECOND_NS)} · " }
+}
+
+/// Where a row of `width` columns that starts `text` ends, or its length if all of it fits.
+priv fn row_end(text: str, width: u64) -> u64 {
+    let at: u64 = 0
+    let used: u64 = 0
+    let word: u64 = 0
+    while at < text.len() {
+        let end = std.text.next_grapheme(text, at)
+        let space = text.byte(at) == 32 || text.byte(at) == 9
+        used += std.text.str_width(text[at..end])
+        if used > width {
+            // The space after a word that fills the row ends that word too.
+            if space && at > 0 { return at }
+            return if word > 0 { word } else if at > 0 { at } else { end }
+        }
+        if space { word = end }
+        at = end
+    }
+    text.len()
+}
+
+/// The last row of `text` wrapped to `width`: what the model is writing now.
+pub fn last_row(text: str, width: u64) -> str {
+    let end = text.trim_end().len()
+    let start = end
+    while start > 0 && text.byte(start - 1) != 10 { start -= 1 }
+    loop {
+        while start < end && (text.byte(start) == 32 || text.byte(start) == 9) { start += 1 }
+        let next = row_end(text[start..end], std.num.max<u64>(width, 1))
+        if start + next >= end { return text[start..end].clone() }
+        start += next
+    }
+}
+
+/// Where a streaming collapsed thought's last row was, so appending text need not wrap it all again.
+pub struct ThoughtWrap {
+    cols: u64
+    raw_len: u64
+    trim_len: u64
+    row_start: u64
+    row: str
+    valid: bool
+    full: Block
+    full_valid: bool
+    full_width: u64
+    full_indent: u64
+    full_raw_len: u64
+    full_body_len: u64
+    full_line: u64
+    full_off: u64
+    full_first: Ink
+    full_rest: Ink
+    full_hit: u16
+    full_keep: Place
+    full_wraps: u64
+}
+
+pub fn ThoughtWrap.new() -> ThoughtWrap {
+    ThoughtWrap {
+        cols: 0, raw_len: 0, trim_len: 0, row_start: 0, row: "", valid: false,
+        full: Block.new(), full_valid: false, full_width: 0, full_indent: 0, full_raw_len: 0, full_body_len: 0,
+        full_line: 0, full_off: 0, full_first: Ink.new(), full_rest: Ink.new(), full_hit: 0,
+        full_keep: Place { text: 0, segs: 0, rows: 0 }, full_wraps: 0,
+    }
+}
+
+pub fn ThoughtWrap.reset(mut w: ThoughtWrap) {
+    w.valid = false
+    w.raw_len = 0
+    w.trim_len = 0
+    w.row_start = 0
+    w.row = ""
+    w.reset_full()
+}
+
+priv fn ThoughtWrap.reset_full(mut w: ThoughtWrap) {
+    w.full = Block.new()
+    w.full_valid = false
+    w.full_width = 0
+    w.full_indent = 0
+    w.full_raw_len = 0
+    w.full_body_len = 0
+    w.full_line = 0
+    w.full_off = 0
+    w.full_first = Ink.new()
+    w.full_rest = Ink.new()
+    w.full_hit = 0
+    w.full_keep = Place { text: 0, segs: 0, rows: 0 }
+    w.full_wraps = 0
+}
+
+/// `last_row` for text that has only grown since the last call. Falls back to the whole line when
+/// the text, width or line changed in a way a checkpoint cannot follow.
+pub fn last_row_cached(mut w: ThoughtWrap, text: str, width: u64) -> str {
+    let cols = std.num.max<u64>(1, width)
+    let end = text.trim_end().len()
+    if w.valid && (w.cols != cols || text.len() < w.raw_len) { w.reset() }
+    if !w.valid {
+        let row = last_row(text, cols)
+        w.cols = cols
+        w.raw_len = text.len()
+        w.trim_len = end
+        w.row_start = end - row.len()
+        w.row = row
+        w.valid = true
+        return w.row.clone()
+    }
+    if text.len() == w.raw_len {
+        if end != w.trim_len { w.reset(); return last_row_cached(mut w, text, width) }
+        return w.row.clone()
+    }
+    if end < w.trim_len { w.reset(); return last_row_cached(mut w, text, width) }
+    if end == w.trim_len { w.raw_len = text.len(); return w.row.clone() }
+    let i = w.trim_len
+    while i < end {
+        if text.byte(i) == 10 { w.row_start = i + 1 }
+        i += 1
+    }
+    let at = w.row_start
+    while at < end && (text.byte(at) == 32 || text.byte(at) == 9) { at += 1 }
+    loop {
+        let next = row_end(text[at..end], cols)
+        if at + next >= end {
+            w.raw_len = text.len()
+            w.trim_len = end
+            w.row_start = at
+            w.row = text[at..end].clone()
+            return w.row.clone()
+        }
+        at += next
+        while at < end && (text.byte(at) == 32 || text.byte(at) == 9) { at += 1 }
+    }
+}
+
+/// `Thinking 12s · ` and the row being written, for `room` columns.
+pub fn streaming_row(text: str, elapsed: u64, room: u64) -> (str, str) {
+    (time_of("Thinking", elapsed, room), last_row(text, if room < TIME_ROOM { room } else { room - TIME_COLS }))
+}
+
+pub fn streaming_row_cached(text: str, elapsed: u64, room: u64, mut w: ThoughtWrap) -> (str, str) {
+    (time_of("Thinking", elapsed, room), last_row_cached(mut w, text, if room < TIME_ROOM { room } else { room - TIME_COLS }))
+}
+
+/// `Thought for 12s · ` and the first line of a finished thought, for `room` columns.
+pub fn finished_row(text: str, took: u64, room: u64) -> (str, str) {
+    let body = text.trim()
+    let end = std.bytes.find_byte(body, 0, body.len(), 10)
+    let time = time_of("Thought for", took, room)
+    let line = "${body[0..end].trim_end()}${if end < body.len() { " …" } else { "" }}"
+    let left = less(room, std.text.str_width(time))
+    (time, truncate(line, left))
+}
+
+priv fn lay_full_cached(mut out: Block, mut w: ThoughtWrap, text: str, lay: Lay, indent: u64, lead: Ink, rest: Ink, body: terminal.Style) {
+    let trimmed = text.trim()
+    let lines = trimmed.split("\n")
+    let key = w.full_valid && w.full_width == lay.width && w.full_indent == indent
+        && w.full_first.same(lead) && w.full_rest.same(rest) && w.full_hit == out.hit
+    let resumed = false
+    if key && text.len() >= w.full_raw_len && trimmed.len() >= w.full_body_len {
+        if trimmed.len() == w.full_body_len {
+            w.full_raw_len = text.len()
+            out.append(w.full)
+            return
+        }
+        if w.full_line < lines.len() {
+            let expanded = lines[w.full_line].replace("\t", "    ")
+            if w.full_off <= expanded.len() && expanded.is_char_boundary(w.full_off) {
+                w.full.rewind(w.full_keep)
+                let (_, start) = if w.full_line == 0 && w.full_keep.rows == 0 {
+                    wrap_tail(mut w.full, Ink.of(expanded[w.full_off..], body), lay.width, lead, rest)
+                } else {
+                    wrap_tail(mut w.full, Ink.of(expanded[w.full_off..], body), lay.width, rest, rest)
+                }
+                w.full_wraps += 1
+                let last = w.full_line
+                let last_line = last
+                let last_off = w.full_off + start
+                for i in 1..lines.len() - last {
+                    let line = lines[last + i].replace("\t", "    ")
+                    let (_, from) = wrap_tail(mut w.full, Ink.of(line, body), lay.width, rest, rest)
+                    w.full_wraps += 1
+                    last_line = last + i
+                    last_off = from
+                }
+                w.full_line = last_line
+                w.full_off = last_off
+                resumed = true
+            }
+        }
+    }
+    if !resumed {
+        w.reset_full()
+        w.full = Block.new()
+        w.full.hit = out.hit
+        for i in 0..lines.len() {
+            let line = lines[i].replace("\t", "    ")
+            let (_, from) = wrap_tail(mut w.full, Ink.of(line, body), lay.width, if i == 0 { lead } else { rest }, rest)
+            w.full_wraps += 1
+            w.full_line = i
+            w.full_off = from
+        }
+    }
+    w.full_valid = true
+    w.full_width = lay.width
+    w.full_indent = indent
+    w.full_first = lead.clone()
+    w.full_rest = rest.clone()
+    w.full_hit = out.hit
+    w.full_raw_len = text.len()
+    w.full_body_len = trimmed.len()
+    w.full_keep = Block.before_last(w.full)
+    out.append(w.full)
+}
+
+/// One thought, `indent` columns in. `took` counts only once it is finished.
+pub fn lay_thought(mut out: Block, mut w: ThoughtWrap, text: str, took: u64, lay: Lay, indent: u64, streaming: bool) {
+    if lay.look.thinking == .Hidden || text.trim().len() == 0 { w.reset_full(); return }
+    let body = with(fg(SUBDUED), terminal.ATTR_ITALIC)
+    let room = less(lay.width, indent + 2)
+    let lead = Ink.of(spaces(indent), plain())
+    lead.push("✻ ", fg(SUBDUED))
+    if lay.look.thinking == .Collapsed {
+        let (time, row) = if streaming { streaming_row_cached(text, lay.elapsed, room, mut w) } else { finished_row(text, took, room) }
+        lead.push(time, fg(MUTED))
+        // One that is all there does not open.
+        if !streaming && row == text.trim() { out.hit = 0 }
+        lead.push(row, body)
+        out.put_ink(lead)
+        out.end_row_at(indent + 2)
+        return
+    }
+    let rest = Ink.of(spaces(indent + 2), plain())
+    if streaming {
+        lay_full_cached(mut out, mut w, text, lay, indent, lead, rest, body)
+        out.hit = 0
+        return
+    }
+    lead.push(time_of("Thought for", took, room), fg(MUTED))
+    let first = true
+    for line in text.trim().split("\n") {
+        let _ = wrap(mut out, Ink.of(line.replace("\t", "    "), body), lay.width, if first { lead } else { rest }, rest)
+        first = false
+    }
+    out.hit = 0
+}
+
+pub const THINKING_MODES: [(str, str); 3] = [
+    ("collapsed", "First line of each thought"),
+    ("full", "Every thought in full"),
+    ("hidden", "No reasoning in the transcript"),
+]
+
+pub fn Thinking.id(m: Thinking) -> str {
+    match m { .Collapsed => "collapsed", .Full => "full", .Hidden => "hidden" }
+}
+
+/// Changes how thoughts are shown, or says what the choices are.
+pub fn App.set_thinking(mut app: App, name: str) {
+    let mode: Thinking = if name == "collapsed" { .Collapsed } else if name == "full" { .Full } else if name == "hidden" { .Hidden }
+        else { app.say("Usage: /thinking [collapsed|full|hidden]", WARN); return }
+    app.show(Look { thinking: mode, ..app.log.look })
+    app.prefer("thinking", name)
+    app.say("Thinking: $name", ACCENT)
+}
+
+pub fn App.open_thinking(mut app: App) {
+    let items: Vec<Choice> = []
+    let at: u64 = 0
+    for i in 0..3 {
+        let (id, what) = THINKING_MODES[i]
+        let now = id == app.log.look.thinking.id()
+        if now { at = i }
+        items.push(Choice { value: "/thinking $id", label: id.clone(), mark: if now { "✓ current" } else { "" }, detail: what.clone() })
+    }
+    app.list.open(.Thinking, move items, "")
+    app.list.at = at
+}

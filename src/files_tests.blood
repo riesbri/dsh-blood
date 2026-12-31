@@ -1,0 +1,162 @@
+/// Mentions, the list of files, edits that come back from an editor, and the paste panel.
+namespace dshblood
+
+/// The mention at the end of `text`, as `from:query`, with `"` when it is quoted.
+priv fn mention_in(text: str) -> str {
+    let c = Composer.new()
+    c.insert(text)
+    let .Some(m) = c.mention() else { return "-" }
+    "${m.from}:${if m.quoted { "\"" } else { "" }}${m.query}"
+}
+
+test "a mention starts a word and ends at the cursor" {
+    assert mention_in("@") == "0:"
+    assert mention_in("see @src/a") == "4:src/a"
+    assert mention_in("one\n@b") == "4:b"
+    assert mention_in("mail me@example.com") == "-"
+    assert mention_in("@src done") == "-"
+    assert mention_in("see @\"my fi") == "4:\"my fi"
+    assert mention_in("see @\"my file\"") == "-"
+    assert mention_in("see @\"my file\" and @x") == "19:x"
+    assert mention_in("日本 @日") == "7:日"
+    // Any white space counts, as it does for Harness.
+    assert mention_in("a\u{a0}@b") == "3:b" && mention_in("@a\u{3000}b") == "-"
+    assert mention_in("@${repeat("a", 2000)}") == "-"
+}
+
+priv fn file(path: str, folder: bool) -> FileMatch { FileMatch { path: path.clone(), folder } }
+
+test "paths are quoted when they must be, and folders stay open" {
+    assert file("a.txt", false).written(false) == .Some("@a.txt")
+    assert file("a b.txt", false).written(false) == .Some("@\"a b.txt\"")
+    assert file("a.txt", false).written(true) == .Some("@\"a.txt\"")
+    assert file("src", true).written(false) == .Some("@src/")
+    assert file("my src", true).written(false) == .Some("@\"my src/")
+    assert file("a\u{a0}b", false).written(false) == .Some("@\"a\u{a0}b\"")
+    assert file("a\"b", false).written(false).is_none()
+    assert file("a\u{1b}[2Jb", false).written(false).is_none()
+}
+
+priv fn asking(text: str) -> App {
+    let app = App.new("~")
+    app.phase = .Ready
+    app.draft.insert(text)
+    app.sync_menu()
+    app
+}
+
+test "one question at a time, and the list follows the draft" {
+    let app = asking("see @s")
+    assert app.want_files() == .Some("s")
+    app.draft.insert("r")
+    app.sync_menu()
+    assert app.want_files().is_none()
+    app.found_files([FileMatch { path: "src", folder: true }, FileMatch { path: "test", folder: false }], "")
+    // Only what still matches stays until the new answer.
+    assert app.list.kind == .Files && app.list.items.len() == 1
+    assert app.want_files() == .Some("sr")
+    app.found_files([FileMatch { path: "src", folder: true }, FileMatch { path: "sr c.txt", folder: false }], "")
+    assert app.list.items.len() == 2
+    // Into the folder, then a file from it.
+    assert on_key(mut app, terminal.KEY_TAB, 0, 1).is_none() || app.draft.text == "see @src/"
+    app.sync_menu()
+    assert app.draft.text == "see @src/" && app.want_files() == .Some("src/")
+    app.found_files([FileMatch { path: "src/ui.blood", folder: false }], "")
+    let _ = on_key(mut app, terminal.KEY_ENTER, 0, 1)
+    assert app.draft.text == "see @src/ui.blood " && app.list.kind == .Closed
+}
+
+test "Esc closes the list for that mention only, and a problem is told once" {
+    let app = asking("@a")
+    let _ = app.want_files()
+    app.found_files([FileMatch { path: "abc", folder: false }], "")
+    assert app.list.kind == .Files
+    let _ = on_key(mut app, terminal.KEY_ESCAPE, 0, 1)
+    app.sync_menu()
+    assert app.list.kind == .Closed && app.draft.text == "@a" && app.want_files().is_none()
+    app.draft.insert(" @b")
+    app.sync_menu()
+    assert app.want_files() == .Some("b")
+    app.found_files([], "gone")
+    assert app.files.warned && app.list.kind == .Closed
+}
+
+test "an edit from outside keeps the folds it did not touch" {
+    let c = Composer.new()
+    c.insert("top ")
+    assert c.paste("1\n2\n3\n4")
+    c.insert(" mid ")
+    assert c.paste("a\nb\nc\nd\ne")
+    let both = c.text.clone()
+    assert c.replace_edited("new top 1\n2\n3\n4 mid a\nb\nc\nd\ne")
+    assert c.folds.len() == 2 && c.text[c.folds[0].from..c.folds[0].to] == "1\n2\n3\n4"
+    assert c.undo_edit() && c.text == both && c.folds.len() == 2
+    // A change inside one fold stays in it.
+    assert c.replace_edited("top 1\n2\nX\n3\n4 mid a\nb\nc\nd\ne")
+    assert c.folds.len() == 2 && c.fold_text(1) == "1\n2\nX\n3\n4" && c.folds[0].lines == 5
+    // A fold that moved is still found.
+    assert c.replace_edited("a\nb\nc\nd\ne, then other text")
+    assert c.folds.len() == 1 && c.folds[0].from == 0 && c.fold_text(2) == "a\nb\nc\nd\ne"
+    // What cannot be shown folds.
+    assert c.replace_edited("fine\nbad \u{1b}[2J\nfine")
+    assert c.folds.len() == 1 && c.text[c.folds[0].from..c.folds[0].to] == "bad \u{1b}[2J"
+    assert without_end("a\n", "a") == "a" && without_end("a\n", "b\n") == "a\n" && without_end("a\r\n", "a") == "a"
+}
+
+test "the paste panel saves, discards after asking, and is one undo" {
+    let app = App.new("~")
+    app.phase = .Ready
+    assert !app.open_paste()
+    app.draft.insert("x ")
+    assert app.draft.paste("1\n2\n3\n4")
+    app.draft.insert(" y")
+    assert app.open_paste() && app.surface() == .Paste
+    let _ = app.pastes[0].key(mut app.kills, 'a', 0)
+    let _ = app.pastes[0].key(mut app.kills, terminal.KEY_ENTER, 0)
+    assert app.pastes[0].key(mut app.kills, 'c', terminal.MOD_CTRL) == .Stay
+    assert app.pastes[0].key(mut app.kills, terminal.KEY_ESCAPE, 0) == .Save
+    app.close_paste(true)
+    assert app.pastes.len() == 0 && app.draft.text == "x a\n1\n2\n3\n4 y" && app.draft.folds[0].lines == 5
+    assert app.draft.undo_edit() && app.draft.text == "x 1\n2\n3\n4 y"
+    assert app.open_paste()
+    let _ = app.pastes[0].key(mut app.kills, 'b', 0)
+    assert app.pastes[0].key(mut app.kills, 'c', terminal.MOD_CTRL) == .Stay
+    assert app.pastes[0].key(mut app.kills, 'c', terminal.MOD_CTRL) == .Discard
+    app.close_paste(false)
+    assert app.draft.text == "x 1\n2\n3\n4 y"
+    // The prompt went away behind the panel.
+    assert app.open_paste()
+    let _ = app.pastes[0].key(mut app.kills, 'b', 0)
+    app.draft = Composer.new()
+    app.close_paste(true)
+    assert app.draft.text == "" && app.history.all[app.history.all.len() - 1].text == "b1\n2\n3\n4"
+}
+
+test "text that cannot be shown is only read" {
+    let b = PasteBox.new(1, "one\u{1b}[2J\n\ttwo")
+    let k = KillRing.new()
+    assert b.locked.len() > 0 && b.drawn == "one\u{fffd}[2J\n    two"
+    assert b.key(mut k, 'a', 0) == .Stay && !b.changed() && b.notice.len() > 0
+    b.edited("plain")
+    assert b.locked.len() == 0 && b.changed() && b.draft.text == "plain"
+}
+
+test "equal pastes stay folded when the text around them changes" {
+    let c = Composer.new()
+    let paste = "1\n2\n3\n4"
+    c.insert("a ")
+    assert c.paste(paste)
+    c.insert(" b ")
+    assert c.paste(paste)
+    c.insert(" c")
+    assert c.folds.len() == 2 && c.replace_edited("new a $paste changed $paste c new")
+    assert c.folds.len() == 2 && c.fold_text(1) == paste && c.fold_text(2) == paste && c.folds[0].from == 6
+    // A copy made in the editor leaves the first as it was.
+    assert c.replace_edited("x $paste $paste $paste y") && c.folds.len() == 2
+}
+
+test "a very large paste shows only its start" {
+    let b = PasteBox.new(1, repeat("x\n", 400 * 1024))
+    assert b.locked.len() > 0 && b.drawn.len() < 520 * 1024 && b.drawn.ends_with("…")
+    assert b.draft.text.len() == 800 * 1024
+}

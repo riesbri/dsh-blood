@@ -1,0 +1,148 @@
+/// Where the transcript is scrolled to: what was asked for, and what is drawn on the way there.
+namespace dshblood
+
+/// How long a page-sized move takes.
+priv const GLIDE_NS: u64 = 120_000_000
+priv const WHEEL_STEP_NS: u64 = 8_000_000
+
+@derive(Copy)
+priv enum Motion { Still, Glide { from: f64, started: u64 }, Wheel { next: u64 } }
+
+pub struct Viewport {
+    /// The user asked for no gliding.
+    jumps: bool
+    /// The row to keep at the top; `None` follows the tail.
+    row: Option<u64>
+    /// A match of find put it there, so it stays, also on the last page.
+    owned: bool
+    /// `row` is one of the layout about to be drawn, so a new width does not move it.
+    placed: bool
+    shown: f64
+    motion: Motion
+    width: u64
+    page: u64
+    total: u64
+}
+
+pub fn Viewport.new() -> Viewport { Viewport { jumps: false, row: .None, owned: false, placed: false, shown: 0.0, motion: .Still, width: 0, page: 0, total: 0 } }
+
+pub fn Viewport.bottom(v: Viewport) -> u64 { if v.total > v.page { v.total - v.page } else { 0 } }
+
+priv fn Viewport.target(v: Viewport) -> u64 {
+    let bottom = v.bottom()
+    match v.row { .Some(row) if row < bottom => row, _ => bottom }
+}
+
+/// The top row drawn last frame.
+pub fn Viewport.top(v: Viewport) -> u64 { std.num.min<u64>(std.f64.round(v.shown).to_u64(), v.bottom()) }
+
+pub fn Viewport.below(v: Viewport) -> u64 { v.bottom() - v.top() }
+
+pub fn Viewport.moving(v: Viewport) -> bool {
+    match v.motion { .Still => false, .Glide { .. } => true, .Wheel { .. } => v.top() != v.target() }
+}
+
+priv fn Viewport.go(mut v: Viewport, row: u64) {
+    v.row = if row >= v.bottom() { .None } else { .Some(row) }
+    v.owned = false
+}
+
+priv fn Viewport.glide(mut v: Viewport, row: u64, now: u64) {
+    let before = v.target()
+    v.go(row)
+    let to = v.target()
+    if to == before { return }
+    if v.jumps { v.motion = .Still; return }
+    // Far jumps start two pages from their target, so the motion stays legible.
+    let cap = v.page.to_f64() * 2.0
+    let at = to.to_f64()
+    let from = if v.shown < at - cap { at - cap } else if v.shown > at + cap { at + cap } else { v.shown }
+    v.motion = .Glide { from, started: now }
+}
+
+pub fn Viewport.page_by(mut v: Viewport, down: bool, now: u64) {
+    let step = if v.page > 2 { v.page - 1 } else { 1 }
+    let at = v.target()
+    v.glide(if down { at + step } else if at > step { at - step } else { 0 }, now)
+}
+
+/// One row, at once.
+pub fn Viewport.line_by(mut v: Viewport, down: bool) {
+    let at = v.target()
+    v.go(if down { at + 1 } else { less(at, 1) })
+    v.motion = .Still
+}
+
+pub fn Viewport.to_top(mut v: Viewport, now: u64) { v.glide(0, now) }
+pub fn Viewport.to_end(mut v: Viewport, now: u64) { v.glide(v.bottom(), now) }
+
+/// Shows `row` at the top at once, and stays there.
+pub fn Viewport.pin(mut v: Viewport, row: u64) { v.row = .Some(row); v.owned = false; v.motion = .Still }
+
+/// The same for a row of a layout that has not been drawn yet.
+pub fn Viewport.place(mut v: Viewport, row: u64) { v.pin(row); v.placed = true }
+
+/// The same for a match, which the user has not chosen the row of.
+pub fn Viewport.own(mut v: Viewport, row: u64) { v.pin(row); v.owned = true }
+
+/// Whether what arrives at the end is shown.
+pub fn Viewport.follows(v: Viewport) -> bool { v.row.is_none() }
+
+/// Back to the tail at once.
+pub fn Viewport.follow(mut v: Viewport) {
+    v.row = .None
+    v.owned = false
+    v.motion = .Still
+}
+
+/// One wheel report moves `rows`; a burst is shown over consecutive frames.
+pub fn Viewport.wheel(mut v: Viewport, down: bool, rows: u64, now: u64) {
+    let next = if v.motion is .Wheel { next } { next } else { now }
+    if v.motion is .Glide { .. } { v.go(v.top()) }
+    let at = v.target()
+    v.go(if down { at + rows } else { less(at, rows) })
+    v.motion = .Wheel { next }
+}
+
+/// Takes the geometry of the frame about to be drawn and returns its top row.
+pub fn Viewport.frame(mut v: Viewport, width: u64, page: u64, total: u64, now: u64) -> u64 {
+    if v.width != width {
+        // Rows reflowed: keep roughly the same place in the text.
+        if v.row is .Some(row) && v.total > 0 && !v.owned && !v.placed { v.row = .Some(row * total / v.total) }
+        v.motion = .Still
+    } else if v.page != page || total < v.total || (v.row.is_none() && total != v.total) {
+        v.motion = .Still
+    }
+    v.placed = false
+    v.width = width
+    v.page = page
+    v.total = total
+    if v.row is .Some(row) && row >= v.bottom() && !v.owned { v.row = .None }
+    let target = v.target().to_f64()
+    match v.motion {
+        .Still => { v.shown = target },
+        .Glide { from, started } => {
+            let t = (now - started).to_f64() / GLIDE_NS.to_f64()
+            if t >= 1.0 {
+                v.shown = target
+                v.motion = .Still
+            } else {
+                let left = 1.0 - t
+                v.shown = from + (target - from) * (1.0 - left * left * left)
+            }
+        },
+        .Wheel { next } => {
+            let at = std.f64.round(v.shown)
+            let due = next
+            while due <= now && at != target {
+                // A third of what is left, at least one row.
+                let step = std.f64.ceil(std.f64.abs(target - at) / 3.0)
+                at = if target > at { at + step } else { at - step }
+                due += WHEEL_STEP_NS
+            }
+            v.shown = at
+            v.motion = if at == target && due <= now { .Still } else { .Wheel { next: if due > now { due } else { now } } }
+        },
+    }
+    v.top()
+}

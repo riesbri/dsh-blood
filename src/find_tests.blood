@@ -1,0 +1,341 @@
+/// Find: matching, stepping, what opens for a match, and the way back.
+namespace dshblood
+
+priv struct Seeker { app: App, grid: terminal.Grid, at: u64 }
+
+priv fn Seeker.new(move app: App, cols: u64, rows: u64) -> Seeker {
+    let s = Seeker { app: move app, grid: terminal.new_grid(cols, rows), at: SECOND_NS }
+    s.look()
+    s
+}
+
+priv fn Seeker.look(mut s: Seeker) { s.at += SECOND_NS; s.app.draw(mut s.grid, s.at) }
+
+priv fn Seeker.key(mut s: Seeker, code: u32, mods: u8) {
+    let acts: Vec<Act> = []
+    s.app.key(code, mods, s.at, mut acts)
+    s.look()
+}
+
+priv fn Seeker.typed(mut s: Seeker, text: str) { for c in text.chars() { s.key(c, 0) } }
+
+priv fn Seeker.shows(s: Seeker, text: str) -> bool {
+    for y in 0..s.grid.rows {
+        let row = ""
+        for x in 0..s.grid.cols { row.push(terminal.cell_text(s.grid, x, y)) }
+        if row.contains(text) { return true }
+    }
+    false
+}
+
+/// The text shown as the match, row by row.
+priv fn Seeker.lit(s: Seeker) -> str {
+    let out = ""
+    for y in 0..s.grid.rows {
+        for x in 0..s.grid.cols {
+            if terminal.attr_has(terminal.cell_style(s.grid, x, y).attr, terminal.ATTR_REVERSE) { out.push(terminal.cell_text(s.grid, x, y)) }
+        }
+    }
+    out
+}
+
+priv fn told(text: str) -> App {
+    let app = App.new("~")
+    app.log.user("Go")
+    app.log.settle(wrote("", text))
+    app
+}
+
+priv fn lines(count: u64, at: u64, what: str) -> str {
+    let out = ""
+    for i in 0..count { out.push(if i == at { "$what\n" } else { "line $i\n" }) }
+    out
+}
+
+priv fn bullets(count: u64, at: u64, what: str) -> str { "- ${lines(count, at, what)}".replace("\nline", "\n- line").replace("\nhere", "\n- here") }
+
+test "a match ignores case, also outside ASCII, and may run over a broken row" {
+    let s = Seeker.new(told("Straße ÉTÉ and été, then **one** two three four five six seven"), 40, 20)
+    s.key('f', terminal.MOD_CTRL)
+    s.typed("Été")
+    assert s.shows("1/2") && s.lit() == "ÉTÉ"
+    s.key(terminal.KEY_ENTER, 0)
+    assert s.shows("2/2") && s.lit() == "été"
+    s.key(terminal.KEY_ENTER, 0)
+    assert s.app.find is .Some(f) && f.wrapped && f.current == .Some(0)
+    s.key('u', terminal.MOD_CTRL)
+    s.typed("one two three four")
+    assert s.lit() == "one twothree four"
+    s.typed("x")
+    assert s.shows("no hits") && s.lit() == ""
+}
+
+test "a Unicode query skips ASCII bytes that cannot begin a match" {
+    assert next_match("abc 日 xyz", "日", 0) == .Some((4, 7))
+    assert next_match("éé日éé", "日", 0) == .Some((4, 7))
+    assert next_match("AÉ aé xaé", "aé", 0) == .Some((0, 3))
+    assert next_match("AÉ aé xaé", "aé", 3) == .Some((4, 7))
+    assert next_match("AÉ aé xaé", "aé", 7) == .Some((9, 12))
+    assert next_match("İ日 x", "i日", 0) == .Some((0, 5))
+    assert next_match("ẞ", "ß", 0) == .Some((0, 3))
+    assert next_match("Sẞ", "sß", 0) == .Some((0, 4))
+    assert next_match("SSẞ", "ssß", 0) == .Some((0, 5))
+    assert next_match("SS", "ß", 0) is .None && next_match("ß", "ss", 0) is .None
+    assert next_match("日日日", "日", 3) == .Some((3, 6))
+    assert next_match("éé needle", "needle", 0) == .Some((5, 11))
+    let s = Seeker.new(told("Words 日 café ẞ"), 70, 20)
+    s.key('f', terminal.MOD_CTRL)
+    s.typed("日")
+    assert s.shows("1/1") && s.lit() == "日"
+    s.key('u', terminal.MOD_CTRL)
+    s.typed("café")
+    assert s.shows("1/1") && s.lit() == "café"
+    s.key('u', terminal.MOD_CTRL)
+    s.typed("ß")
+    assert s.shows("1/1") && s.lit() == "ẞ"
+    s.key('u', terminal.MOD_CTRL)
+    s.typed("本")
+    assert s.shows("no hits") && s.lit() == ""
+}
+
+test "matches are counted and selected without building a list of them" {
+    let t = Transcript.new("")
+    t.user("needle here and needle")
+    let all = walk_matches(t, 1, "needle", .All)
+    assert all.count == 2
+    let second = walk_matches(t, 1, "needle", .Nth(1))
+    assert second.count == 1 && second.found is .Some(f) && f.from == 16 && f.to == 22
+    let old = Found { item: 1, call: 0, field: .Text, from: 0, to: 6 }
+    let same = walk_matches(t, 1, "needle", .After(old))
+    assert same.same && same.count == 0 && same.found is .Some(old)
+    let between = Found { item: 1, call: 0, field: .Text, from: 1, to: 2 }
+    let next = walk_matches(t, 1, "needle", .After(between))
+    assert !next.same && next.count == 1 && next.found is .Some(one) && one.from == 16 && one.to == 22
+    // A call's name wins over its label; the label is used only when the name has no match.
+    let run = Transcript.new("")
+    run.call("1", "read_file", "{\"path\":\"a\"}")
+    let at = run.items.len() - 1
+    assert run.items[at].calls.len() == 1 && run.items[at].calls[0].name == "read_file" && run.items[at].calls[0].label == "Read File"
+    let named = walk_matches(run, at, "read", .All)
+    assert named.count == 1
+    let firstNamed = walk_matches(run, at, "read", .Nth(0))
+    match firstNamed.found {
+        .Some(one) => assert one.field == .Name && one.from == 0 && one.to == 4,
+        .None => assert false,
+    }
+    let labelled = walk_matches(run, at, "read file", .All)
+    assert labelled.count == 1
+    let firstLabelled = walk_matches(run, at, "read file", .Nth(0))
+    match firstLabelled.found {
+        .Some(one) => assert one.field == .Name && one.from == 0 && one.to == 9,
+        .None => assert false,
+    }
+    // Only completed output is searched, and matches do not overlap.
+    let result = Transcript.new("")
+    result.call("1", "bash", "{\"command\":\"make\"}")
+    result.result("1", "needle\nneedle  \n", false, .None)
+    let at = result.items.len() - 1
+    let found = walk_matches(result, at, "needle", .All)
+    assert found.count == 2
+    let second = walk_matches(result, at, "needle", .Nth(1))
+    match second.found {
+        .Some(one) => assert one.field == .Result && one.from == 7 && one.to == 13,
+        .None => assert false,
+    }
+    let next = walk_matches(result, at, "needle", .After(Found { item: at, call: 0, field: .Result, from: 1, to: 2 }))
+    match next.found {
+        .Some(one) => assert !next.same && next.count == 1 && one.from == 7,
+        .None => assert false,
+    }
+    let repeated = Transcript.new("")
+    repeated.user(repeat("a", 65536))
+    assert walk_matches(repeated, 1, "a", .All).count == 65_536
+    assert walk_matches(repeated, 1, "aa", .All).count == 32_768
+}
+
+test "stepping goes round both ways" {
+    let s = Seeker.new(told("ab ab ab"), 80, 20)
+    s.key('f', terminal.MOD_CTRL)
+    s.typed("ab")
+    s.key(terminal.KEY_ENTER, terminal.MOD_SHIFT)
+    assert s.shows("3/3 · wrapped")
+    s.key('p', terminal.MOD_CTRL)
+    assert s.shows("2/3") && !s.shows("wrapped")
+}
+
+test "a match in a call opens its run, and closing puts everything back" {
+    let app = App.new("~")
+    app.log.user("go")
+    app.log.call("1", "read_file", "{\"path\": \"src/a.rs\"}")
+    app.log.result("1", lines(1000, 700, "a needle\there"), false, .None)
+    app.log.call("2", "bash", "{\"command\": \"make\", \"description\": \"Builds the needle\"}")
+    app.log.result("2", "ok", false, .None)
+    app.log.settle(wrote("", bullets(60, 99, "")))
+    app.draft.insert("my draft")
+    let s = Seeker.new(move app, 80, 30)
+    assert s.app.view.follows()
+    s.key('f', terminal.MOD_CTRL)
+    s.typed("needle")
+    assert s.shows("1/2")
+    assert s.lit() == "needle"
+    assert s.shows("matched excerpt")
+    s.key(terminal.KEY_ENTER, 0)
+    assert s.lit() == "needle" && s.shows("Builds the needle") && !s.shows("matched excerpt")
+    s.key('u', terminal.MOD_CTRL)
+    s.typed("read_file")
+    assert s.lit() == "Read File"
+    s.key('u', terminal.MOD_CTRL)
+    s.typed("read fi")
+    assert s.lit().starts_with("Read Fi")
+    s.key(terminal.KEY_ESCAPE, 0)
+    assert s.app.find.is_none() && s.app.view.follows() && s.lit() == "" && s.app.draft.text == "my draft"
+    assert !s.app.log.is_open(1)
+}
+
+test "what arrives neither moves the match nor pulls the page" {
+    let s = Seeker.new(told(bullets(80, 10, "here it is")), 60, 24)
+    s.app.view.pin(30)
+    s.look()
+    s.key('f', terminal.MOD_CTRL)
+    s.typed("here")
+    let top = s.app.view.top()
+    assert s.lit() == "here" && top < 30
+    s.app.log.settle(wrote("", bullets(40, 3, "here again")))
+    s.look()
+    assert s.app.view.top() == top && s.shows("1/2") && s.lit() == "here"
+    // Scrolling away is left alone.
+    s.key(terminal.KEY_PAGE_DOWN, 0)
+    let there = s.app.view.top()
+    s.look()
+    assert there > top && s.app.view.top() == there
+    s.key(terminal.KEY_ESCAPE, 0)
+    assert s.app.view.top() == 30
+}
+
+test "the match stays marked when the width changes" {
+    let s = Seeker.new(told("| a | b |\n|---|---|\n| ünï cödé wörds that wrap | sécond cöl |\n\nlast wörds here"), 60, 24)
+    s.key('f', terminal.MOD_CTRL)
+    s.typed("wörds")
+    for cols in [24u64, 40, 17, 90] {
+        s.grid = terminal.new_grid(cols, 24)
+        s.look()
+        assert s.lit() == "wörds"
+    }
+}
+
+test "a match in a reply that Focus folds is marked where it is drawn" {
+    for cols in 24..60 {
+        let app = App.new("~")
+        app.log.user("go")
+        app.log.begin_turn()
+        app.log.call("1", "bash", "{\"command\": \"make\"}")
+        app.log.result("1", "ok", false, .None)
+        app.log.settle(wrote("", "| first column | second column |\n|---|---|\n| some words here | the needle is here |\n| more | and a needle |\n"))
+        app.log.call("2", "bash", "{\"command\": \"test\"}")
+        app.log.result("2", "ok", false, .None)
+        app.set_display("focus")
+        let s = Seeker.new(move app, cols, 30)
+        assert !s.shows("needle")
+        s.app.open_find("needle")
+        s.look()
+        assert s.lit() == "needle" && s.app.find is .Some(f) && f.current == .Some(0)
+        s.key(terminal.KEY_ENTER, 0)
+        assert s.lit() == "needle" && s.app.find is .Some(g) && g.current == .Some(1)
+    }
+}
+
+test "a match in a result is shown although the diff has more rows than there are" {
+    let app = App.new("~")
+    app.log.call("1", "edit", "{\"path\": \"b\"}")
+    let diff = Applied.new()
+    diff.add("b", "", lines(900, 0, "x"))
+    app.log.result("1", lines(600, 500, "a needle here"), false, .Some(diff))
+    let s = Seeker.new(move app, 80, 30)
+    s.key('f', terminal.MOD_CTRL)
+    s.typed("needle")
+    assert s.lit() == "needle" && s.shows("matched excerpt")
+    assert s.app.find is .Some(f) && !f.jump
+}
+
+test "without a match the page is the user's again" {
+    let s = Seeker.new(told(bullets(80, 10, "here it is")), 60, 24)
+    s.key('f', terminal.MOD_CTRL)
+    s.typed("here")
+    s.typed("after")
+    assert s.shows("no hits") && !s.app.view.owned
+    let top = s.app.view.top()
+    s.app.log.settle(wrote("", bullets(60, 50, "hereafter")))
+    s.look()
+    assert s.shows("1/1") && s.app.view.top() == top
+}
+
+test "a new item in the place of another is counted" {
+    let s = Seeker.new(told("needle"), 60, 24)
+    s.key('f', terminal.MOD_CTRL)
+    s.typed("needle")
+    s.app.log.prepare("Preparing Bash…")
+    s.look()
+    s.app.log.steer("another needle")
+    s.look()
+    assert s.shows("1/2")
+}
+
+test "a call that was open is open again after find" {
+    let app = App.new("~")
+    app.log.call("1", "bash", "{\"command\": \"make\"}")
+    app.log.result("1", "its own output\nmore", false, .None)
+    app.log.settle(wrote("", "a needle"))
+    app.log.toggle(1, 1)
+    let s = Seeker.new(move app, 80, 30)
+    assert s.shows("▴ collapse")
+    s.key('f', terminal.MOD_CTRL)
+    s.typed("needle")
+    assert s.lit() == "needle" && !s.shows("▴ collapse")
+    s.key(terminal.KEY_ESCAPE, 0)
+    assert s.shows("▴ collapse")
+}
+
+test "a match runs over the rows of a wrapped cell, but not into the cell beside it" {
+    let table = "| Stage | What it does |\n|:--|--:|\n| read it all and again | Splits the raw text into `readings` and 漢字 more |\n| b | needle |"
+    let s = Seeker.new(told(table), 40, 20)
+    s.key('f', terminal.MOD_CTRL)
+    s.typed("raw text into readings and 漢字")
+    assert s.shows("1/1") && s.lit().replace(" ", "") == "rawtextintoreadingsand漢字"
+    s.key('u', terminal.MOD_CTRL)
+    s.typed("it all and again")
+    assert s.shows("1/1") && s.lit().replace(" ", "") == "itallandagain"
+    // What stands side by side, and what ends one cell and begins the next.
+    for apart in ["again splits", "again │ splits"] {
+        s.key('u', terminal.MOD_CTRL)
+        s.typed(apart)
+        assert s.shows("no hits") && s.lit() == ""
+    }
+    // The rows after it still light in the right place.
+    s.key('u', terminal.MOD_CTRL)
+    s.typed("needle")
+    assert s.shows("1/1") && s.lit() == "needle"
+}
+
+test "a block put after another still knows its wrapped cells" {
+    let src = "| a | b |\n|---|---|\n| one two three four five | six seven eight nine ten |"
+    let one = Block.new()
+    markdown(mut one, src, 24, Ink.new(), Ink.new())
+    assert one.talls.len() == 1 && one.flat().contains("one two three four five\nsix seven eight nine ten\n")
+    let two = Block.new()
+    markdown(mut two, src, 24, Ink.new(), Ink.new())
+    let end = two.mark()
+    two.append(one)
+    assert two.flat() == "${one.flat()}${one.flat()}"
+    two.rewind(end)
+    assert two.flat() == one.flat() && two.talls.len() == 1 && two.pieces.len() == one.pieces.len()
+}
+
+test "find opens in a window that was too small from the start" {
+    let s = Seeker.new(App.new("~"), 60, 3)
+    s.key('f', terminal.MOD_CTRL)
+    assert s.app.find.is_some()
+    s.typed("a")
+    s.key(terminal.KEY_ENTER, 0)
+    s.key(terminal.KEY_ESCAPE, 0)
+    assert s.app.find.is_none()
+}

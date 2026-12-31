@@ -1,0 +1,648 @@
+/// Selected text: what of the rows on screen it is, and how it is copied.
+namespace dshblood
+
+/// A row of text as it is copied. It begins at column `lead`. With `join`, the next row goes on with
+/// the same line, after that white space. What is not `shown` as text is skipped.
+pub struct Line { text: str, lead: u64, join: Option<str>, shown: bool }
+
+/// The byte of `text[from..to]` at column `col`: where the character there begins, or with `past` the
+/// first place at or after the column.
+pub fn byte_at(text: str, from: u64, to: u64, col: u64, past: bool) -> u64 {
+    let at = from
+    let used: u64 = 0
+    while at < to {
+        let one = std.text.cluster_in(text, at, to)
+        if if past { used >= col } else { used + one.width > col } { return at }
+        used += one.width
+        at = one.end
+    }
+    to
+}
+
+/// A row and a column.
+@derive(Copy, Eq)
+pub struct Cell { row: u64, col: u64 }
+
+/// The text from `a` to before `b`; `lines` begins with the row of `a`, and `b.row` counts from there.
+/// Nothing if there is only white space.
+pub fn extract(lines: [Line], a: Cell, b: Cell) -> str {
+    let out = ""
+    let started = false
+    let join = Option<str>.None
+    let gap = false
+    for i in 0..std.num.min<u64>(lines.len(), b.row + 1) {
+        let line = lines[i]
+        if !line.shown { gap = true; continue }
+        let n = line.text.len()
+        let from = if i == 0 { byte_at(line.text, 0, n, less(a.col, line.lead), false) } else { 0 }
+        let to = if i == b.row { byte_at(line.text, 0, n, less(b.col, line.lead), true) } else { n }
+        let part = if from < to { line.text[from..to].clone() } else { "" }
+        if started {
+            if !gap && join is .Some(blanks) { if part.len() > 0 { out.push(blanks) } } else { out.push("\n") }
+        }
+        if part.len() > 0 { started = true }
+        out.push(part)
+        join = line.join.clone()
+        gap = false
+    }
+    if out.trim().len() == 0 { return "" }
+    let clean = ""
+    // What the screen did not show is not copied, except what holds an emoji together.
+    for c in out.chars() {
+        let n: u32 = c
+        let joins = n == 0x200d || (n >= 0xfe00 && n <= 0xfe0f)
+        if c == '\n' || joins || !(is_control(c) || std.text.is_term_hazard(c) || is_invisible(c)) { std.text.push_char(mut clean, c) }
+    }
+    clean
+}
+
+pub fn is_control(c: std.text.Char) -> bool {
+    let n: u32 = c
+    n < 32 || (n >= 127 && n < 160)
+}
+
+/// Characters that take part in the text but leave nothing to see.
+pub fn is_invisible(c: std.text.Char) -> bool {
+    let n: u32 = c
+    n == 0xad || n == 0x34f || n == 0x115f || n == 0x1160 || n == 0x17b4 || n == 0x17b5 || (n >= 0x180b && n <= 0x180f)
+        || (n >= 0x200b && n <= 0x200f) || (n >= 0x2060 && n <= 0x206f) || n == 0x3164 || (n >= 0xfe00 && n <= 0xfe0f)
+        || n == 0xfeff || n == 0xffa0 || (n >= 0xe0000 && n <= 0xe0fff)
+}
+
+priv fn letter(piece: str) -> bool {
+    let c = std.text.decode_char(piece, 0).c
+    c == '_' || std.text.is_alphanumeric(c)
+}
+
+/// How many bytes of letters `text` begins with, or with `back` ends with.
+priv fn letters(text: str, back: bool) -> u64 {
+    let n = text.len()
+    let at: u64 = if back { n } else { 0 }
+    while if back { at > 0 } else { at < n } {
+        let next = if back { std.text.prev_grapheme(text, at) } else { std.text.next_grapheme(text, at) }
+        if !letter(if back { text[next..at] } else { text[at..next] }) { break }
+        at = next
+    }
+    if back { n - at } else { at }
+}
+
+/// The word at a place: letters, digits and `_`, or a single sign. It goes on over a row that broke
+/// inside it.
+pub fn word_in(lines: [Line], at: Cell) -> Option<(Cell, Cell)> {
+    if at.row >= lines.len() || !lines[at.row].shown || at.col < lines[at.row].lead { return .None }
+    let line = lines[at.row]
+    let n = line.text.len()
+    let from = byte_at(line.text, 0, n, at.col - line.lead, false)
+    if from >= n { return .None }
+    let to = std.text.next_grapheme(line.text, from)
+    let one = line.text[from..to]
+    if std.text.is_whitespace(std.text.decode_char(one, 0).c) { return .None }
+    let (first, last) = (at.row, at.row)
+    if letter(one) {
+        from -= letters(line.text[0..from], true)
+        to += letters(line.text[to..n], false)
+        while from == 0 && first > 0 && lines[first - 1].shown && lines[first - 1].join == .Some("") {
+            let more = letters(lines[first - 1].text, true)
+            if more == 0 { break }
+            first -= 1
+            from = lines[first].text.len() - more
+        }
+        while to == lines[last].text.len() && lines[last].join == .Some("") && last + 1 < lines.len() && lines[last + 1].shown {
+            let more = letters(lines[last + 1].text, false)
+            if more == 0 { break }
+            last += 1
+            to = more
+        }
+    }
+    .Some((Cell { row: first, col: lines[first].lead + std.text.str_width(lines[first].text[0..from]) },
+        Cell { row: last, col: lines[last].lead + std.text.str_width(lines[last].text[0..to]) }))
+}
+
+/// A part of the screen that shows rows from `top` on of `total`.
+@derive(Copy, Eq)
+pub struct Window { x: u64, y: u64, cols: u64, page: u64, top: u64, total: u64 }
+
+pub fn Window.none() -> Window { Window { x: 0, y: 0, cols: 0, page: 0, top: 0, total: 0 } }
+
+pub fn Window.at(w: Window, x: u64, y: u64) -> Option<Cell> {
+    if x < w.x || x >= w.x + w.cols || y < w.y || y >= w.y + w.page || w.top + y - w.y >= w.total { return .None }
+    .Some(Cell { row: w.top + y - w.y, col: x - w.x })
+}
+
+/// The nearest place in the window.
+priv fn Window.near(w: Window, x: u64, y: u64) -> Cell {
+    let row = w.top + std.num.min<u64>(less(y, w.y), less(w.page, 1))
+    Cell { row: std.num.min<u64>(row, less(w.total, 1)), col: std.num.min<u64>(less(x, w.x), w.cols) }
+}
+
+/// Whether a pointer on row `y` asks for more rows, and which way.
+priv fn Window.edge(w: Window, y: u64) -> Option<bool> {
+    let last = w.y + less(w.page, 1)
+    // The two ends of a single row are the same.
+    let one = w.page == 1
+    if w.top > 0 && (y < w.y || (y == w.y && !one)) { return .Some(false) }
+    if w.top + w.page < w.total && (y > last || (y == last && !one)) { return .Some(true) }
+    .None
+}
+
+/// Which text is selected. `Screen` is text as it stands on the screen: a dialog, the title, the footer.
+@derive(Copy, Eq, Show)
+pub enum Zone { Nowhere, Log, Draft, Paste, Screen }
+
+/// A held pointer at an edge scrolls: which way, when next, and since when.
+@derive(Copy)
+priv struct Edge { down: bool, next: u64, since: u64 }
+
+priv const EDGE_NS: u64 = 60_000_000
+/// A release that never comes must not scroll for ever.
+priv const EDGE_MOST_NS: u64 = 15 * SECOND_NS
+
+/// An end of the selection. In the transcript the row counts from its item, whatever comes before.
+@derive(Copy)
+priv struct End { at: Held, col: u64 }
+
+pub struct Selection {
+    zone: Zone
+    /// The part of the screen, for `Screen`.
+    win: Window
+    from: End
+    to: End
+    dragging: bool
+    /// Where the button went down, until the pointer moves away.
+    still: Option<Press>
+    edge: Option<Edge>
+    /// The transcript's first row on screen, which stays, and whether it followed the tail before.
+    top: Held
+    tail: bool
+    /// What was copied from the screen; it is selected only while it stands there.
+    kept: str
+}
+
+pub fn Selection.new() -> Selection {
+    let zero = Held.plain(0, 0)
+    Selection {
+        zone: .Nowhere, win: Window.none(), from: End { at: zero, col: 0 }, to: End { at: zero, col: 0 }, dragging: false,
+        still: .None, edge: .None, top: zero, tail: false, kept: "",
+    }
+}
+
+/// A first click on a word, for the second to copy it.
+priv struct Clicked { press: Press, zone: Zone, a: Cell, b: Cell, text: str }
+
+/// What the pointer has done and is doing.
+pub struct Mouse {
+    spots: Spots
+    sel: Selection
+    word: Option<Clicked>
+    /// The button went down on something that can be clicked.
+    aim: Option<(Press, Spot)>
+    /// The last click that did something.
+    acted: Option<Press>
+    /// Where the pointer rests, until a key is pressed.
+    pointer: Option<(u64, u64)>
+    /// What the panel in front asks, and since when it has shown that.
+    asked: u64
+    asked_at: u64
+    /// Ctrl+C copied, so holding it must not go on to stop or clear.
+    copied: bool
+}
+
+pub fn Mouse.new() -> Mouse {
+    Mouse { spots: Spots.new(), sel: Selection.new(), word: .None, aim: .None, acted: .None, pointer: .None, asked: 0, asked_at: 0, copied: false }
+}
+
+/// A click counts on a panel only after it has shown the same for this long.
+priv const ASKED_NS: u64 = 200_000_000
+
+priv fn App.end_of(app: App, at: Cell) -> End {
+    End { at: if app.mouse.sel.zone == .Log { app.log.held(at.row) } else { Held.plain(0, at.row) }, col: at.col }
+}
+
+/// A place in a table row that wrapped: its item, the row it begins on, and the cell.
+@derive(Copy, Eq)
+priv struct InTable { item: u64, top: u64, tall: Tall, cell: u64 }
+
+priv fn Transcript.table_at(t: Transcript, at: Cell) -> Option<InTable> {
+    if at.row >= t.height() { return .None }
+    let item = t.item_at(at.row)
+    let above = t.tops[item].top
+    let .Some(tall) = t.items[item].rows.tall_at(at.row - above) else { return .None }
+    .Some(InTable { item, top: above + tall.top, tall, cell: t.items[item].rows.cell_at(tall, at.col) })
+}
+
+/// The wrapped cell that both ends are in.
+priv fn Transcript.one_cell(t: Transcript, a: Cell, b: Cell) -> Option<InTable> {
+    let .Some(p) = t.table_at(a) else { return .None }
+    if t.table_at(b) == .Some(p) { .Some(p) } else { .None }
+}
+
+/// The ends moved apart until they take wrapped table rows whole. Within one cell they stay.
+priv fn Transcript.whole_rows(t: Transcript, a: Cell, b: Cell) -> (Cell, Cell) {
+    if t.one_cell(a, b).is_some() { return (a, b) }
+    let (from, to) = (a, b)
+    if t.table_at(a) is .Some(p) { from = Cell { row: p.top, col: 0 } }
+    if t.table_at(b) is .Some(p) {
+        let row = p.top + p.tall.high - 1
+        let line = t.line(row)
+        to = Cell { row, col: line.lead + std.text.str_width(line.text) }
+    }
+    (from, to)
+}
+
+/// The text between two places, with a wrapped table row in one line.
+priv fn Transcript.copied(t: Transcript, a: Cell, b: Cell) -> str {
+    if t.one_cell(a, b) is .Some(p) {
+        let rows = t.items[p.item].rows.cell_lines(p.tall, p.cell)
+        return extract(rows[a.row - p.top..rows.len()], a, Cell { row: b.row - a.row, col: b.col })
+    }
+    let lines: Vec<Line> = []
+    let row = a.row
+    let col = b.col
+    while row <= b.row && row < t.height() {
+        if t.table_at(Cell { row, col: 0 }) is .Some(p) {
+            lines.push(Line { text: t.items[p.item].rows.tall_text(p.tall, " │ "), lead: 0, join: .None, shown: true })
+            row = p.top + p.tall.high
+            // One that ends the selection is taken whole.
+            if row > b.row { col = std.u64.MAX }
+            continue
+        }
+        lines.push(t.line(row))
+        row += 1
+    }
+    if b.row >= t.height() { col = std.u64.MAX }
+    extract(lines, a, Cell { row: less(lines.len(), 1), col })
+}
+
+/// Both ends, first the one before.
+priv fn App.selected(app: App) -> (Cell, Cell) {
+    let s = app.mouse.sel
+    let (a, b) = (s.from, s.to)
+    let log = s.zone == .Log
+    let from = Cell { row: if log { app.log.row_of(a.at) } else { a.at.row }, col: a.col }
+    let to = Cell { row: if log { app.log.row_of(b.at) } else { b.at.row }, col: b.col }
+    if to.row < from.row || (from.row == to.row && to.col < from.col) { std.mem.swap(mut from, mut to) }
+    if log && from != to { app.log.whole_rows(from, to) } else { (from, to) }
+}
+
+/// The transcript has a selection.
+pub fn App.reading(app: App) -> bool { app.mouse.sel.zone == .Log }
+
+priv fn App.window(app: App) -> Window {
+    match app.mouse.sel.zone {
+        .Log => {
+            // Several moves may scroll before the next frame, and each goes on from the one before.
+            let top = if app.mouse.sel.dragging { std.num.min<u64>(app.log.row_of(app.mouse.sel.top), app.view.bottom()) } else { app.view.top() }
+            Window { x: 1, y: 0, cols: app.view.width, page: app.view.page, top, total: app.log.height() }
+        },
+        .Draft => app.draft_win,
+        .Paste => if app.pastes.len() > 0 { app.pastes[0].win } else { Window.none() },
+        .Screen | .Nowhere => app.mouse.sel.win,
+    }
+}
+
+/// Ends the selection. The transcript goes on as it was before.
+pub fn App.deselect(mut app: App) {
+    if app.mouse.sel.zone == .Nowhere { return }
+    let tail = app.reading() && app.mouse.sel.tail
+    app.mouse.sel = Selection.new()
+    if tail { app.view.follow() }
+}
+
+/// Forgets the pointer: another button, a modifier or a key took over.
+pub fn App.rest(mut app: App) {
+    app.mouse.aim = .None
+    app.mouse.word = .None
+    app.mouse.pointer = .None
+}
+
+/// The left button goes down.
+pub fn App.press(mut app: App, p: Press) {
+    app.mouse.pointer = .Some((p.x, p.y))
+    app.mouse.aim = .None
+    app.deselect()
+    // The second press of a double click must not reach what the first one opened.
+    if app.mouse.acted is .Some(before) && p.repeats(before) { return }
+    let surface = app.surface()
+    let early = (surface == .Approval || surface == .Question) && p.at < app.mouse.asked_at + ASKED_NS
+    if !early && app.mouse.spots.find(p.x, p.y) is .Some(spot) { app.mouse.aim = .Some((p, spot)) }
+    let zones: Vec<Zone> = if surface == .Paste { [.Paste] } else if surface != .Composer { [] } else if app.find.is_some() { [.Log] } else { [.Draft, .Log] }
+    let screen = app.mouse.spots.text_at(p.x, p.y)
+    if screen is .Some(win) { app.mouse.sel.win = win; zones = [.Screen] }
+    for zone in zones {
+        app.mouse.sel.zone = zone
+        let .Some(at) = app.window().at(p.x, p.y) else { continue }
+        let end = app.end_of(at)
+        app.mouse.sel.from = end
+        app.mouse.sel.to = end
+        app.mouse.sel.dragging = true
+        app.mouse.sel.still = .Some(p)
+        if zone == .Log {
+            app.mouse.sel.tail = app.view.follows()
+            app.mouse.sel.top = app.log.held(app.view.top())
+            app.view.pin(app.view.top())
+        }
+        return
+    }
+    app.mouse.sel = Selection.new()
+}
+
+/// The pointer moves with the button down. At an edge of the transcript every move scrolls a row, as in
+/// dshrs, so that moving there goes faster than holding still.
+pub fn App.drag(mut app: App, x: u64, y: u64, now: u64) {
+    app.reach(x, y, now)
+    if !app.reading() { return }
+    let .Some(e) = app.mouse.sel.edge else { return }
+    app.mouse.sel.edge = .Some(Edge { down: e.down, next: now, since: now })
+    app.scroll_on(now)
+}
+
+/// Extends the selection to the pointer.
+priv fn App.reach(mut app: App, x: u64, y: u64, now: u64) {
+    app.mouse.pointer = .Some((x, y))
+    if app.mouse.aim is .Some((from, _)) {
+        // A hand rarely holds one exact cell.
+        if from.y == y && near(from.x, x, 1) { return }
+        app.mouse.aim = .None
+    }
+    if !app.mouse.sel.dragging { return }
+    if app.mouse.sel.still is .Some(p) && p.x == x && p.y == y { return }
+    app.mouse.sel.still = .None
+    app.mouse.word = .None
+    let win = app.window()
+    app.mouse.sel.to = app.end_of(win.near(x, y))
+    let .Some(down) = win.edge(y) else { app.mouse.sel.edge = .None; return }
+    if app.mouse.sel.edge is .Some(e) && e.down == down { return }
+    app.mouse.sel.edge = .Some(Edge { down, next: now + EDGE_NS, since: now })
+}
+
+/// When a held pointer scrolls next; 0 for never.
+pub fn App.next_scroll(app: App) -> u64 { if app.mouse.sel.edge is .Some(e) { e.next } else { 0 } }
+
+/// Scrolls a row if the pointer is held at an edge and it is time.
+pub fn App.scroll_on(mut app: App, now: u64) {
+    let .Some(e) = app.mouse.sel.edge else { return }
+    if now < e.next { return }
+    let win = app.window()
+    let more = if e.down { win.top + win.page < win.total } else { win.top > 0 }
+    if !more || now >= e.since + EDGE_MOST_NS { app.mouse.sel.edge = .None; return }
+    let top = if e.down { win.top + 1 } else { win.top - 1 }
+    match app.mouse.sel.zone {
+        .Log => { app.view.pin(top); app.mouse.sel.top = app.log.held(top) },
+        .Draft => { app.draft_top = .Some(top); app.draft_win.top = top },
+        .Paste => app.pastes[0].hold_at(top),
+        .Screen | .Nowhere => (),
+    }
+    let row = if e.down { top + win.page - 1 } else { top }
+    app.mouse.sel.to = End { at: app.end_of(Cell { row, col: 0 }).at, col: app.mouse.sel.to.col }
+    app.mouse.sel.edge = .Some(Edge { next: now + EDGE_NS, ..e })
+}
+
+/// The left button goes up. `g` is what the screen shows.
+pub fn App.release(mut app: App, g: terminal.Grid, p: Press, mut acts: Vec<Act>) {
+    // Letting go is no move, so it does not scroll.
+    app.reach(p.x, p.y, p.at)
+    if std.mem.take(mut app.mouse.aim) is .Some((_, spot)) && app.mouse.spots.find(p.x, p.y) is .Some(now) && now.target == spot.target && now.id == spot.id {
+        app.mouse.acted = .Some(p)
+        app.deselect()
+        app.activate(spot, p.at, mut acts)
+        return
+    }
+    if !app.mouse.sel.dragging { return }
+    app.mouse.sel.dragging = false
+    app.mouse.sel.edge = .None
+    if app.mouse.sel.still is .Some(at) { if !app.click(g, at) { return } }
+    let text = app.selected_text(g)
+    if text.len() == 0 { app.deselect(); return }
+    app.mouse.sel.kept = text.clone()
+    app.say_copied("Copy sent", text)
+    acts.push(.Copy(text))
+}
+
+priv fn App.say_copied(mut app: App, what: str, text: str) {
+    let n: u64 = 0
+    for i in 0..text.len() { if (text.byte(i) & 0xc0) != 0x80 { n += 1 } }
+    app.say("$what · $n characters", ACCENT)
+}
+
+/// A press and release on one place. Returns whether it selected a word.
+priv fn App.click(mut app: App, g: terminal.Grid, p: Press) -> bool {
+    let zone = app.mouse.sel.zone
+    let win = app.window()
+    let .Some(at) = win.at(p.x, p.y) else { app.deselect(); return false }
+    if zone == .Log && app.log.hit(at.row, at.col) is .Some((item, hit)) {
+        app.mouse.acted = .Some(p)
+        app.deselect()
+        app.keep_place()
+        app.log.toggle(item, hit)
+        return false
+    }
+    let (first, lines) = app.lines_around(g, zone, at)
+    if word_in(lines, Cell { row: at.row - first, col: at.col }) is .Some((a, b)) {
+        let text = extract(lines[a.row..lines.len()], a, Cell { row: b.row - a.row, col: b.col })
+        let from = Cell { row: first + a.row, col: a.col }
+        let to = Cell { row: first + b.row, col: b.col }
+        if std.mem.take(mut app.mouse.word) is .Some(w) && p.repeats(w.press) && w.zone == zone && w.a == from && w.b == to && w.text == text {
+            app.mouse.sel.from = app.end_of(from)
+            app.mouse.sel.to = app.end_of(to)
+            return true
+        }
+        app.mouse.word = .Some(Clicked { press: p, zone, a: from, b: to, text })
+    } else { app.mouse.word = .None }
+    app.deselect()
+    if zone == .Draft {
+        app.draft.cursor = app.draft.at_cell(app.draft_cols, at)
+        // The text stays where it is, for a second click.
+        if win.total > win.page { app.draft_top = .Some(win.top) }
+        app.sync_menu()
+    }
+    if zone == .Paste { app.pastes[0].place(at) }
+    false
+}
+
+/// The row of `at` with those that belong to the same line, and the number of the first one.
+priv fn App.lines_around(app: App, g: terminal.Grid, zone: Zone, at: Cell) -> (u64, Vec<Line>) {
+    if zone == .Screen { return (0, app.screen_lines(g)) }
+    if zone != .Log {
+        let d = if zone == .Draft { app.draft.rows(app.draft_cols) } else { app.pastes[0].sheet() }
+        return (0, d.lines())
+    }
+    if app.log.table_at(at) is .Some(p) { return (p.top, app.log.items[p.item].rows.cell_lines(p.tall, p.cell)) }
+    let row = at.row
+    let first = row
+    while first > 0 && app.log.line(first - 1).join.is_some() { first -= 1 }
+    let out: Vec<Line> = []
+    let end = app.log.height()
+    let next = first
+    while next < end {
+        let line = app.log.line(next)
+        let more = line.join.is_some()
+        out.push(move line)
+        next += 1
+        if next > row && !more { break }
+    }
+    (first, out)
+}
+
+/// The rows of the selected part of the screen as they stand there.
+priv fn App.screen_lines(app: App, g: terminal.Grid) -> Vec<Line> {
+    let w = app.mouse.sel.win
+    let out: Vec<Line> = []
+    let lead: u64 = 0
+    for y in w.y..std.num.min<u64>(w.y + w.page, g.rows) {
+        let text = ""
+        for x in w.x + lead..std.num.min<u64>(w.x + w.cols, g.cols) { text.push(terminal.cell_text(g, x, y)) }
+        let line = Line { text: text.trim_end().clone(), lead, join: .None, shown: true }
+        lead = 0
+        for s in app.mouse.spots.soft { if s.y == y { line.join = .Some(s.join.clone()); lead = s.lead } }
+        out.push(move line)
+    }
+    out
+}
+
+/// The selected text; empty if it is gone.
+priv fn App.selected_text(app: App, g: terminal.Grid) -> str {
+    let (a, b) = app.selected()
+    if a == b { return "" }
+    match app.mouse.sel.zone {
+        .Nowhere => "",
+        .Log => app.log.copied(a, b),
+        .Screen => {
+            let lines = app.screen_lines(g)
+            if b.row >= lines.len() { return "" }
+            extract(lines[a.row..lines.len()], a, Cell { row: b.row - a.row, col: b.col })
+        },
+        .Draft => {
+            let .Some(s) = app.draft.span(app.draft_cols, a, b) else { return "" }
+            app.draft.text[s.real..s.real_to].clone()
+        },
+        .Paste => app.pastes[0].copied(a, b),
+    }
+}
+
+/// Draws the selection over what is there, and what the pointer rests on.
+pub fn App.draw_mouse(mut app: App, mut g: terminal.Grid) {
+    let zone = app.mouse.sel.zone
+    let (a, b) = app.selected()
+    let win = app.window()
+    if zone == .Screen && !app.mouse.sel.dragging && app.selected_text(g) != app.mouse.sel.kept { app.deselect(); return }
+    if zone != .Nowhere && a != b {
+        let shown = std.num.min<u64>(win.page, less(win.total, win.top))
+        let sheet = if zone == .Draft { app.draft.rows(app.draft_cols) } else if zone == .Paste { app.pastes[0].sheet() } else { DraftRows.empty() }
+        let bytes = if zone == .Draft { app.draft.span(app.draft_cols, a, b) } else if zone == .Paste { app.pastes[0].span(a, b) } else { Option<Span>.None }
+        let screen = if zone == .Screen { app.screen_lines(g) } else { [] }
+        let table = if zone == .Log { app.log.one_cell(a, b) } else { Option<InTable>.None }
+        let cell = if table is .Some(p) { app.log.items[p.item].rows.cell_lines(p.tall, p.cell) } else { [] }
+        for i in 0..shown {
+            let row = win.top + i
+            if row < a.row || row > b.row { continue }
+            let from = if row == a.row { a.col } else { 0 }
+            let to = if row == b.row { b.col } else { win.cols }
+            if zone == .Draft || zone == .Paste {
+                let .Some(s) = bytes else { break }
+                let (start, end) = sheet.rows[row]
+                let one = std.num.max<u64>(start, s.from)
+                let two = std.num.min<u64>(end, s.to)
+                if one >= two { continue }
+                from = std.text.str_width(sheet.text[start..one])
+                to = from + std.text.str_width(sheet.text[one..two])
+            } else {
+                let line = if table is .Some(p) { cell[row - p.top].clone() } else if zone == .Log { app.log.line(row) } else { Line { text: screen[row].text.clone(), lead: screen[row].lead, join: .None, shown: true } }
+                // Beside a cell's last row are the other cells.
+                if !line.shown || (table.is_some() && line.text.len() == 0) { continue }
+                from = std.num.max<u64>(from, line.lead)
+                // An empty row that is selected shows it too.
+                if line.text.len() > 0 { to = std.num.min<u64>(to, line.lead + std.text.str_width(line.text)) }
+            }
+            paint(mut g, win.x + from, win.y + i, less(to, from), .Selected)
+        }
+    }
+    if app.mouse.sel.dragging && app.mouse.sel.still.is_none() { return }
+    if app.mouse.pointer is .Some((x, y)) && app.mouse.spots.find(x, y) is .Some(s) {
+        paint(mut g, s.x, s.y, s.w, if s.target is .Row(_) | .Link { .Rested } else { .Underlined })
+    }
+}
+
+/// The pointer moved without a button. Returns whether what it rests on changed.
+pub fn App.hover(mut app: App, x: u64, y: u64) -> bool {
+    let before = if app.mouse.pointer is .Some((px, py)) { app.mouse.spots.find(px, py) } else { Option<Spot>.None }
+    app.mouse.pointer = .Some((x, y))
+    before != app.mouse.spots.find(x, y)
+}
+
+/// Notes what the panel in front asks. A click aimed at what was there before does not count.
+pub fn Mouse.ask(mut m: Mouse, what: u64, now: u64) {
+    if m.asked == what { return }
+    m.asked = what
+    m.asked_at = now
+    m.aim = .None
+}
+
+/// A key while text is selected. Returns whether that is all it does.
+pub fn App.selection_key(mut app: App, g: terminal.Grid, code: u32, mods: u8, again: bool, mut acts: Vec<Act>) -> bool {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let copy = ctrl && code == 'c'
+    app.rest()
+    app.draft_top = .None
+    if copy && again && app.mouse.copied { return true }
+    app.mouse.copied = false
+    let zone = app.mouse.sel.zone
+    if zone == .Nowhere { return false }
+    if copy {
+        app.mouse.copied = true
+        let text = app.selected_text(g)
+        app.deselect()
+        if text.len() == 0 { app.say("The selected text is gone · nothing copied", WARN); return true }
+        app.say_copied("Copy sent", text)
+        acts.push(.Copy(text))
+        return true
+    }
+    let dragging = app.mouse.sel.dragging
+    if !dragging && app.type_over(code, mods, mut acts) { return true }
+    app.deselect()
+    if code != terminal.KEY_ESCAPE { return false }
+    if zone == .Log && !dragging { app.view.follow() }
+    true
+}
+
+/// What replaces selected text when this key is pressed.
+priv fn over(code: u32, mods: u8) -> Option<str> {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE || (ctrl && (code == 'd' || code == 'x' || code == 'y')) { return .Some("") }
+    if (code == terminal.KEY_ENTER && (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT | terminal.MOD_CTRL)) != 0) || (ctrl && code == 'j') { return .Some("\n") }
+    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return .None }
+    typed(code)
+}
+
+/// The selected bytes, if they can be edited.
+priv fn App.editable_span(app: App) -> Option<Span> {
+    let (a, b) = app.selected()
+    match app.mouse.sel.zone {
+        .Draft => app.draft.span(app.draft_cols, a, b),
+        .Paste => if app.pastes[0].locked.len() == 0 { app.pastes[0].span(a, b) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Takes selected text of the draft or the open paste out, for what comes in its place.
+pub fn App.drop_selected(mut app: App) {
+    if app.mouse.sel.dragging { app.deselect(); return }
+    let .Some(s) = app.editable_span() else { app.deselect(); return }
+    if app.mouse.sel.zone == .Paste { app.pastes[0].draft.swap(s.real, s.real_to, "") } else { app.draft.swap(s.real, s.real_to, "") }
+    app.deselect()
+}
+
+/// A key that edits the selected text. False if it does not.
+priv fn App.type_over(mut app: App, code: u32, mods: u8, mut acts: Vec<Act>) -> bool {
+    let .Some(s) = app.editable_span() else { return false }
+    let .Some(piece) = over(code, mods) else { return false }
+    let paste = app.mouse.sel.zone == .Paste
+    let cut = if paste { app.pastes[0].draft.text[s.real..s.real_to].clone() } else { app.draft.text[s.real..s.real_to].clone() }
+    app.deselect()
+    if paste { app.pastes[0].draft.swap(s.real, s.real_to, piece) } else { app.draft.swap(s.real, s.real_to, piece) }
+    if (mods & terminal.MOD_CTRL) == 0 { return true }
+    if code == 'x' { app.say_copied("Cut · copy sent", cut); acts.push(.Copy(cut)) }
+    if code == 'y' {
+        if paste { let _ = app.pastes[0].key(mut app.kills, code, mods) } else { let _ = app.draft.key(mut app.kills, code, mods, app.draft_cols) }
+    }
+    true
+}

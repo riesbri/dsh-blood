@@ -1,0 +1,376 @@
+/// The screen and the keyboard: one turn draws what changed, then sleeps until something happens.
+namespace dshblood
+
+/// The time between frames while something moves.
+priv const FRAME_NS: u64 = 8_000_000
+
+pub struct Ui { screen: terminal.Screen, changed: bool, frame: u64, drawn_at: u64, tick: u64, input: [u8; 4096] }
+
+pub fn Ui.new(host: terminal.Host) -> Ui needs { std.sys.Env, terminal.HostSys, std.os.Libc } {
+    let size = host.size()
+    Ui {
+        screen: terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row),
+        changed: true, frame: 0, drawn_at: 0, tick: 0, input: [0u8; 4096],
+    }
+}
+
+/// What the user asks for beyond the screen itself.
+pub enum Act { Nothing, Quit, Send(str), Shell(str), Open(str), Stop, Recall, Edit, Suspend, Files(str), Watch(str), Halt(str), Copy(str), Browse(str), Answer { id: str, result: str } }
+
+/// The character a key types, if any.
+pub fn typed(code: u32) -> Option<str> {
+    if code < 32 || (code >= 0xE000 && code < 0xF900) { return .None }
+    let .Some(c) = std.text.Char.check(code) else { return .None }
+    let out = ""
+    std.text.push_char(mut out, c)
+    .Some(out)
+}
+
+pub fn on_key(mut app: App, code: u32, mods: u8, now: u64) -> Option<Act> {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let soft = (mods & (terminal.MOD_ALT | terminal.MOD_SHIFT)) != 0
+    if app.help { app.help_key(code, app.help_rows); return .None }
+    if app.panel.is_some() { app.panel_key(code, ctrl); return .None }
+    // Completion owns the keyboard, so nothing cycles behind it.
+    if app.list.kind.completes() && code == terminal.KEY_TAB && mods == terminal.MOD_SHIFT { return .None }
+    if ctrl && code == 't' && (app.list.kind == .Results || app.list.kind == .Runs) { app.list_calls(app.list.kind == .Results); return .None }
+    if app.list.kind != .Closed && (mods == 0 || (mods == terminal.MOD_SHIFT && code < 0xE000)) {
+        if app.list_key(code) is .Some(act) { return .Some(act) }
+    }
+    if ctrl && code == 's' && app.list.kind == .Sessions { app.flip_sessions(); return .None }
+    if ctrl && code == 'c' && app.list.kind != .Closed && !app.list.kind.completes() { app.list.close(); return .None }
+    // Not every terminal sends Option as Alt.
+    let chord = mods == terminal.MOD_ALT || mods == (terminal.MOD_CTRL | terminal.MOD_SHIFT)
+    let modes = chord && (code == 'g' || code == 'G' || code == 'p' || code == 'P')
+    if modes && app.list.kind != .Closed && !app.list.kind.completes() { return .None }
+    if modes && app.viewing() { app.say("That applies to the main agent · esc returns", ACCENT); return .None }
+    if modes && (app.phase != .Ready || app.turn == .Opening) { app.say("Wait for Harness to be ready.", WARN); return .None }
+    if modes && (code == 'g' || code == 'G') {
+        // Its word on the first press is still to come.
+        for one in app.sent { if one.how == .Command && one.text.starts_with("/plan") { app.say("Changing plan mode…", ACCENT); return .None } }
+        app.say(if app.facts.plan { "Leaving plan mode…" } else { "Entering plan mode…" }, ACCENT)
+        return .Some(.Send(if app.facts.plan { "/plan off" } else { "/plan" }))
+    }
+    if modes { app.next_permission = true; return .Some(.Send("/permissions")) }
+    if ctrl && code == 'c' && !app.viewing() && ((app.busy() && app.turn != .Stopping) || (app.shell.running.is_some() && !app.shell.stopping)) { return .Some(.Stop) }
+    if code == terminal.KEY_TAB && mods == 0 && app.shell_draft() { app.complete_shell(); return .None }
+    if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 {
+        let .Some(command) = app.next_effort() else { return .None }
+        app.cycling = true
+        return .Some(.Send(command))
+    }
+    if app.viewing() {
+        let cancel = ctrl && code == 'c' && app.draft.text.len() == 0
+        if code == terminal.KEY_ESCAPE && app.view.below() > 0 { app.view.follow(); return .None }
+        if code == terminal.KEY_ESCAPE && app.give_up_attaching() { return .None }
+        if (cancel || (code == terminal.KEY_ESCAPE && app.draft.text != "!")) && app.leave_kid() { return .Some(.Watch("")) }
+        let why = app.refusal(app.draft.text)
+        if code == terminal.KEY_ENTER && !soft && !ctrl && why.len() > 0 { app.say("$why · draft kept", WARN); return .None }
+    }
+    let clearing = app.clear_until > now
+    app.clear_until = 0
+    let quitting = app.quit_until > now
+    app.quit_until = 0
+    if ctrl && ((code == 'c' && !app.compacting) || code == 'd') && app.draft.text.len() == 0 {
+        if quitting || (code == 'd' && app.phase == .Lost) { return .Some(.Quit) }
+        app.quit_until = now + TOAST_NS
+        let running = if app.turn == .Stopping { "Still stopping · press" } else if app.busy() { "A turn is running · press" } else if app.shell.running.is_some() { "${app.shell.what()} is running · press" } else { "Press" }
+        app.say("$running ctrl+${if code == 'c' { "c" } else { "d" }} again to quit", WARN)
+        return .None
+    }
+    if ctrl && code == 'c' { if app.draft.text.len() == 0 { return .Some(.Stop) }; app.clear_draft(); return .None }
+    if ctrl && code == 'o' { app.flip_detailed(); return .None }
+    if ctrl && code == 't' { app.list_calls(false); return .None }
+    if ctrl && code == 'f' { app.open_find(""); return .None }
+    if ctrl && code == 'r' { app.open_history(); return .None }
+    if ctrl && code == 's' { app.stash(); return .None }
+    if ctrl && code == terminal.KEY_HOME { app.view.to_top(now); return .None }
+    if ctrl && code == terminal.KEY_END { app.view.to_end(now); return .None }
+    if ctrl && code == 'v' { app.attach("paste", "", ""); return .None }
+    if ctrl && code == 'g' { return .Some(.Edit) }
+    if ctrl && code == 'p' && !app.recalled() && app.open_paste() { return .None }
+    if ctrl && (code == 'p' || code == 'n') { return app.edit_draft(if code == 'p' { terminal.KEY_UP } else { terminal.KEY_DOWN }, 0) }
+    if code == terminal.KEY_ENTER && !soft && !ctrl {
+        if app.shell_draft() { return app.submit_shell() }
+        if !app.is_command(app.draft.text) {
+            if app.attached.reading.len() > 0 { app.send_later(); return .None }
+            if app.too_many_images() && !app.viewing() { app.say(TOO_MANY, WARN); return .None }
+        }
+        // Without Harness the draft stays, so nothing typed is lost.
+        let bare = app.draft.text.trim().len() == 0
+        if bare && app.attached.staged.len() > 0 && !app.viewing() && app.phase == .Ready && app.turn != .Opening { app.view.follow(); return .Some(.Send("")) }
+        if bare || app.phase == .Lost || app.turn == .Opening { return .None }
+        if app.is_command(app.draft.text) {
+            // What cannot be read must not run.
+            if !app.draft.plain_line() || !displayable(app.draft.text) { app.say("Slash commands must be visible, single-line text · draft kept", WARN); return .None }
+            let why = app.misuse(app.draft.text)
+            if why.len() > 0 { app.say(why, WARN); return .None }
+            let text = app.command_line(app.draft.message())
+            app.send_command(text)
+            return .Some(.Send(text))
+        }
+        // It may be the command of a plugin's, which a turn is no substitute for.
+        if !app.commands_known && app.draft.text.trim_start().starts_with("/") { app.say("Still connecting to Harness · draft kept", WARN); return .None }
+        if app.gone.len() > 0 && !app.viewing() { app.say("${app.gone} is gone · choose another with /model · draft kept", WARN); return .None }
+        if app.doubts() { return .None }
+        app.view.follow()
+        return .Some(.Send(app.send_draft()))
+    }
+    else if code == terminal.KEY_PAGE_UP { app.view.page_by(false, now) }
+    else if code == terminal.KEY_PAGE_DOWN { app.view.page_by(true, now) }
+    else if mods == terminal.MOD_SHIFT && (code == terminal.KEY_UP || code == terminal.KEY_DOWN) { app.view.line_by(code == terminal.KEY_DOWN) }
+    else if code == terminal.KEY_BACKSPACE && app.draft.text.len() == 0 && app.detach_last() { return .None }
+    else if code == terminal.KEY_ESCAPE {
+        if app.give_up_attaching() { return .None }
+        if app.view.below() == 0 && app.draft.text == "!" { app.close_command(); return .None }
+        if app.view.below() == 0 && app.working() { return .Some(.Stop) }
+        if app.view.below() > 0 { app.view.follow() }
+        else if app.draft.text.len() == 0 { return .None }
+        else if clearing { app.clear_draft() }
+        else { app.clear_until = now + TOAST_NS; app.say("Press esc again to clear the prompt", ACCENT) }
+    }
+    else if code == '?' && app.draft.text.len() == 0 { app.help = true }
+    else { return app.edit_draft(code, mods) }
+    .None
+}
+
+/// An editing key. Past the draft's first and last rows are the prompts that wait, then history.
+priv fn App.edit_draft(mut app: App, code: u32, mods: u8) -> Option<Act> {
+    match app.draft.key(mut app.kills, code, mods, app.draft_cols) {
+        .Done | .Ignored => (),
+        .Refused => app.say("Not pasted: the prompt is at its limit", WARN),
+        .Above => {
+            if app.viewing() { app.step_history(true); return .None }
+            if app.history.browsing.is_none() && app.recall_shell() { return .None }
+            if app.history.browsing.is_none() && app.waiting() > 0 && app.phase == .Ready { return .Some(.Recall) }
+            app.step_history(true)
+        },
+        .Below => if app.history.browsing.is_some() || mods != 0 || !app.enter_crew() { app.step_history(false) },
+        .Undo => app.undo(),
+        .Redo => app.redo(),
+    }
+    .None
+}
+
+/// A key while Harness asks something. PgUp and PgDn still read the transcript.
+priv fn inquiry_key(mut app: App, code: u32, mods: u8, now: u64) -> Option<Act> {
+    if code == terminal.KEY_PAGE_UP { app.view.page_by(false, now); return .None }
+    if code == terminal.KEY_PAGE_DOWN { app.view.page_by(true, now); return .None }
+    let cancel = code == 'c' && (mods & terminal.MOD_CTRL) != 0
+    let said = app.inquiries[0].key(if cancel { terminal.KEY_ESCAPE } else { code }, if cancel { 0 } else { mods }, now)
+    if said == .Wait { return .None }
+    let .Some(q) = app.inquiries.try_remove(0) else { return .None }
+    app.log.note(if said == .Done { q.summary() } else { "Dismissed the question" })
+    .Some(.Answer { id: q.id.clone(), result: if said == .Done { q.answers() } else { DISMISSED } })
+}
+
+/// Whether this key, held, counts as one press: it decides, stops, or is confirmed by a second press.
+pub fn App.once(app: App, code: u32, mods: u8) -> bool {
+    let surface = app.surface()
+    if surface == .Approval || code == terminal.KEY_ESCAPE { return true }
+    if mods == 0 {
+        return (code == terminal.KEY_ENTER && surface != .Paste) || (code == 'x' && (surface == .Work || (surface == .Composer && app.crew.focused)))
+    }
+    (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 'z' || (code == 'd' && surface == .Composer && app.draft.text.len() == 0))
+}
+
+/// `x` was let go, so the next one is a second press however soon it comes.
+pub fn App.let_go(mut app: App) {
+    if app.crew.armed is .Some((id, from, _)) { app.crew.armed = .Some((id.clone(), from, 0)) }
+    if app.board.armed is .Some((mark, from, _)) { app.board.armed = .Some((mark.clone(), from, 0)) }
+}
+
+/// A key press, for whatever is in front.
+pub fn App.key(mut app: App, code: u32, mods: u8, now: u64, mut acts: Vec<Act>) {
+    if code == 'z' && mods == terminal.MOD_CTRL { acts.push(.Suspend); return }
+    match app.surface() {
+        .Question => {
+            if inquiry_key(mut app, code, mods, now) is .Some(act) { acts.push(act) }
+        },
+        .Approval => {
+            let cancel = code == 'c' && (mods & terminal.MOD_CTRL) != 0
+            if mods != 0 && !cancel { return }
+            let outcome = match app.asks[0].key(if cancel { terminal.KEY_ESCAPE } else { code }, now) {
+                .Allow => "allowed-once",
+                .Reject => "rejected",
+                .Cancel => "cancelled",
+                .Wait => "",
+            }
+            // Gone at once, so the next key cannot answer it again or another one unseen.
+            if outcome.len() > 0 && app.asks.try_remove(0) is .Some(ask) {
+                acts.push(.Answer { id: ask.of.id, result: "{\"outcome\":\"$outcome\"}" })
+            }
+        },
+        .Paste => match app.pastes[0].key(mut app.kills, code, mods) {
+            .Stay => (),
+            .Save => app.close_paste(true),
+            .Discard => app.close_paste(false),
+            .Edit => acts.push(.Edit),
+        },
+        .Work => app.board_key(code, mods, now, mut acts),
+        .Setup => app.setup_key(code, mods),
+        .Review => app.review_key(code, mods, mut acts),
+        .Ask => app.asked_key(code, mods, mut acts),
+        _ => {
+            if app.find.is_some() && app.surface() == .Composer { app.find_key(code, mods, now); return }
+            if app.crew.focused && app.surface() == .Composer && app.crew_key(code, mods, now, mut acts) { return }
+            if on_key(mut app, code, mods, now) is .Some(act) { acts.push(act) }
+            app.after_edit(mut acts)
+        },
+    }
+}
+
+/// Brings the menu and the file list up to date with the draft.
+pub fn App.after_edit(mut app: App, mut acts: Vec<Act>) {
+    // What the last turn did gives way to the next prompt.
+    if app.draft.text.len() > 0 { app.act.done = "" }
+    if app.doubted != app.draft.text { app.doubted = "" }
+    app.unhold_edited()
+    // The draft waits while find has the keys.
+    if app.find.is_some() { return }
+    app.sync_menu()
+    if app.want_files() is .Some(query) { acts.push(.Files(query)) }
+}
+
+/// One turn of the wheel, for what is under the pointer.
+priv fn App.wheel(mut app: App, down: bool, x: u64, y: u64, now: u64) {
+    match app.surface() {
+        .Approval => app.asks[0].scroll(down, 4),
+        .Question => app.view.wheel(down, app.wheel_rows, now),
+        .Help => if app.help_rows < 24 { app.help_key(if down { terminal.KEY_DOWN } else { terminal.KEY_UP }, app.help_rows) },
+        .Paste => app.pastes[0].scroll(down, 3),
+        .Panel => app.scroll_panel(down, 3),
+        .Work => app.wheel_board(down, x),
+        .Setup => app.setup_step(down, 1),
+        .Review => app.step_review(down, 1),
+        .Ask => app.wheel_asked(down),
+        .List => app.list.step(down, 1),
+        .Composer => {
+            let win = app.draft_win
+            app.deselect()
+            // A draft too long for its box scrolls in it.
+            if win.total > win.page && win.at(x, y).is_some() {
+                app.draft_top = .Some(if down { std.num.min<u64>(win.top + app.wheel_rows, win.total - win.page) } else { less(win.top, app.wheel_rows) })
+                app.draft_win.top = app.draft_top ?? 0
+            } else { app.view.wheel(down, app.wheel_rows, now) }
+        },
+    }
+}
+
+/// A report about the pointer. Returns whether anything on the screen can change.
+priv fn App.point(mut app: App, g: terminal.Grid, kind: u8, button: u8, mods: u8, p: Press, mut acts: Vec<Act>) -> bool {
+    let wheels = kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN
+    if app.pointer == .Off || (app.pointer == .Scroll && !wheels) { return false }
+    if kind == terminal.MOUSE_MOVE { return app.hover(p.x, p.y) }
+    // With Shift, the terminal selects text itself.
+    if (mods & terminal.MOD_SHIFT) != 0 { app.deselect(); return true }
+    if wheels { app.wheel(kind == terminal.MOUSE_SCROLL_DOWN, p.x, p.y, p.at); return true }
+    let plain = button == 0 && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0
+    if kind == terminal.MOUSE_PRESS { app.crew.focused = false }
+    if kind == terminal.MOUSE_PRESS && plain { app.press(p); return true }
+    if kind == terminal.MOUSE_DRAG && plain { app.drag(p.x, p.y, p.at); return true }
+    if kind == terminal.MOUSE_RELEASE && plain { app.release(g, p, mut acts); return true }
+    if kind == terminal.MOUSE_PRESS || (kind == terminal.MOUSE_RELEASE && button == 0) { app.deselect(); app.rest(); return true }
+    false
+}
+
+/// Draws if needed, then waits for the terminal, `fd` or the time `due` (0 for none), and returns
+/// what the user asked for.
+pub fn Ui.turn(mut ui: Ui, mut app: App, mut host: terminal.Host, wake: terminal.WakeChannel, fd: i32, due: u64) -> Vec<Act>
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock }
+{
+    app.face()
+    // Before a key points at anything else.
+    app.follow_items()
+    app.log.set_live(app.busy())
+    let now = std.perf.now_ns()
+    let working = app.working() || app.connecting()
+    if !working { app.since = 0 } else if app.since == 0 { app.since = now }
+    if app.voice_on(now) { ui.changed = true }
+    if app.track(now) { app.act.at = time_of_day(); ui.changed = true }
+    if app.toast is .Some(t) && t.until <= now { app.toast = .None; ui.changed = true }
+    let moved = ui.tick != 0 && now >= ui.tick
+    let bytes: u64 = 0
+    // Whatever arrives within one frame shares it.
+    let due_now = (ui.changed || app.view.moving()) && now >= ui.drawn_at + FRAME_NS
+    if due_now || moved {
+        app.scroll_on(now)
+        app.draw(mut ui.screen.grid, now)
+        recolor(mut ui.screen.grid, app.shown_theme())
+        ui.frame += 1
+        bytes = ui.screen.present(ui.frame)
+        // A step of an animation does not make what arrives next wait.
+        if ui.changed || app.view.moving() { ui.drawn_at = now }
+        ui.changed = false
+        ui.tick = earlier(app.next_tick(now), app.log.next_second(now))
+    }
+    if !host.show(mut ui.screen, bytes) { return [.Quit] }
+    let next = if ui.changed || app.view.moving() { ui.drawn_at + FRAME_NS } else { 0 }
+    let until = ui.screen.wait_deadline(earlier(ui.tick, earlier(next, due)))
+    host.sync_input_deadline(ui.screen.wait_deadline(0))
+    let at = std.perf.now_ns()
+    let left: i64 = if until == 0 { -1 } else if until <= at { 0 } else { (until - at).to_i64() }
+    let ready = wake.wait_host(mut host, fd, left)
+    if ready < 0 { return [.Quit] }
+    let got: u64 = 0
+    if (ready & terminal.WAIT_INPUT) != 0 {
+        let n = host.read(std.perf.now_ns(), mut ui.input)
+        if n < 0 { return [.Quit] }
+        got = n.to_u64()
+    } else if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
+        // The wait took the signal, so the size goes in the way a terminal reports it.
+        let size = host.size()
+        let report = "\x1b[48;${size.ws_row};${size.ws_col};0;0t"
+        got = report.len()
+        for i in 0..got { ui.input[i] = report.byte(i) }
+    }
+    ui.screen.keys_from_host(host)
+    ui.events(mut app, got)
+}
+
+priv fn clean_paste(all: [u8], from: u64, len: u64) -> str {
+    let text = std.text.from_utf8_slice(all[from..from + len]) ?? ""
+    // Some terminals send line breaks as if typed.
+    if text.contains("\r") { text.replace("\r\n", "\n").replace("\r", "\n") } else { text.clone() }
+}
+
+priv fn Ui.events(mut ui: Ui, mut app: App, got: u64) -> Vec<Act> {
+    let acts: Vec<Act> = []
+    let fresh = got
+    loop {
+        let at = std.perf.now_ns()
+        let ev = ui.screen.read_event_at(ui.input[0..fresh], at)
+        fresh = 0
+        match ev {
+            .None => return acts,
+            .Key { code, mods, kind, .. } => {
+                if app.voice_key(code, mods, kind, at, mut acts) { app.after_edit(mut acts); ui.changed = true; continue }
+                if kind == terminal.KEY_RELEASE { if code == 'x' { app.let_go() }; continue }
+                let again = kind != terminal.KEY_PRESS
+                if app.selection_key(ui.screen.grid, code, mods, again, mut acts) { app.after_edit(mut acts) }
+                else if !(again && app.once(code, mods)) { app.key(code, mods, at, mut acts) }
+            },
+            .Mouse { kind, button, col, row, mods, .. } => {
+                if !app.point(ui.screen.grid, kind, button, mods, Press { x: col.to_u64(), y: row.to_u64(), at }, mut acts) { continue }
+            },
+            .Paste { span } => {
+                let surface = app.surface()
+                if surface == .Approval || surface == .Help || surface == .Panel || surface == .Work || surface == .Setup { continue }
+                if surface == .Review { app.review_paste(clean_paste(ui.screen.rx.view_of(), span.off.to_u64(), span.len.to_u64())); ui.changed = true; continue }
+                if surface == .List && !app.list.kind.completes() { continue }
+                let clean = clean_paste(ui.screen.rx.view_of(), span.off.to_u64(), span.len.to_u64())
+                if surface == .Composer && app.find.is_some() { app.find_paste(clean); ui.changed = true; continue }
+                app.drop_selected()
+                app.draft_top = .None
+                if surface == .Question { app.inquiries[0].paste(clean); ui.changed = true; continue }
+                if surface == .Ask { app.asked_paste(clean); ui.changed = true; continue }
+                if surface == .Paste { app.pastes[0].paste(clean); ui.changed = true; continue }
+                if !app.draft.paste(clean) { app.say("Paste exceeds the composer limit · draft unchanged", WARN) }
+                app.after_edit(mut acts)
+            },
+            .Resize { .. } => (),
+            _ => continue,
+        }
+        ui.changed = true
+    }
+}

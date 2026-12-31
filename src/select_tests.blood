@@ -1,0 +1,452 @@
+/// Selecting and copying, links, and what can be clicked.
+namespace dshblood
+
+priv struct Hand { app: App, grid: terminal.Grid, acts: Vec<Act>, at: u64 }
+
+priv fn Hand.new(move app: App, cols: u64, rows: u64) -> Hand {
+    let h = Hand { app: move app, grid: terminal.new_grid(cols, rows), acts: [], at: SECOND_NS }
+    h.look()
+    h
+}
+
+priv fn Hand.look(mut h: Hand) { h.at += SECOND_NS; h.app.draw(mut h.grid, h.at) }
+
+priv fn Hand.row(h: Hand, y: u64) -> str {
+    let out = ""
+    for x in 0..h.grid.cols { out.push(terminal.cell_text(h.grid, x, y)) }
+    out
+}
+
+/// The row and the column where `text` is.
+priv fn Hand.find(h: Hand, text: str) -> (u64, u64) {
+    for y in 0..h.grid.rows {
+        let row = h.row(y)
+        if row.contains(text) { let at = row.find(text) ?? 0; return (std.text.str_width(row[0..at]), y) }
+    }
+    (0, 999)
+}
+
+priv fn Hand.press(h: Hand, x: u64, y: u64) -> Press { Press { x, y, at: h.at } }
+
+priv fn Hand.drag(mut h: Hand, from: (u64, u64), to: (u64, u64)) {
+    let (a, b) = (h.press(from.0, from.1), h.press(to.0, to.1))
+    h.app.press(a)
+    h.app.drag(to.0, to.1, h.at)
+    h.app.release(h.grid, b, mut h.acts)
+    h.look()
+}
+
+priv fn Hand.click(mut h: Hand, at: (u64, u64)) {
+    let p = h.press(at.0, at.1)
+    h.app.press(p)
+    h.app.release(h.grid, p, mut h.acts)
+}
+
+/// What was copied last, and forgets it.
+priv fn Hand.copied(mut h: Hand) -> str {
+    let out = "nothing"
+    for act in h.acts { if act is .Copy(text) { out = text.clone() } }
+    h.acts = []
+    out
+}
+
+priv fn Hand.lit(h: Hand, x: u64, y: u64) -> bool { terminal.cell_style(h.grid, x, y).bg == BAND }
+
+priv fn reply(text: str) -> App {
+    let app = App.new("~")
+    app.log.user("go")
+    app.log.settle(wrote("", text))
+    app
+}
+
+test "a drag copies the text without its marks, and joins what only the width broke" {
+    let h = Hand.new(reply("one two three four five six seven eight nine ten\n\n- first\n- second"), 34, 24)
+    let (x, y) = h.find("two")
+    let (_, last) = h.find("second")
+    h.drag((x, y), (30, last))
+    assert h.copied() == "two three four five six seven eight nine ten\n\nfirst\nsecond"
+    assert h.lit(x, y) && !h.lit(x - 1, y)
+    // The other way round it is the same.
+    h.drag((30, last), (x, y))
+    assert h.copied() == "two three four five six seven eight nine ten\n\nfirst\nsecond"
+    // The prompt's band is not text.
+    let (px, py) = h.find("go")
+    h.drag((px, py), (25, py))
+    assert h.copied() == "go"
+}
+
+test "code that the width broke is copied without its bar and in one line" {
+    let code = "if ready:\n    total = first_value + second_value"
+    let h = Hand.new(reply("```\n$code\n```"), 34, 24)
+    let (x, y) = h.find("if ready")
+    let (_, last) = h.find("second_value")
+    assert last == y + 2 && h.row(last).contains("│     second_value")
+    h.drag((x, y), (33, last))
+    assert h.copied() == code
+    assert h.lit(x + 4, last) && !h.lit(x - 2, last)
+}
+
+test "an address in a table opens whole" {
+    let url = "https://example.com/a/page"
+    let h = Hand.new(reply("| a | b | c |\n|---|---|---|\n| some words that wrap | $url | and more words |"), 60, 24)
+    h.click(h.find("https"))
+    assert h.acts.len() == 1 && h.acts[0] is .Browse(got) && got == url
+}
+
+test "a second click on a word copies it, also where the width broke it" {
+    let h = Hand.new(reply("see abcdefghijklmnopqrstuvwxyz0123456789_end, ok"), 24, 24)
+    let at = h.find("cdefg")
+    h.click(at)
+    assert h.copied() == "nothing"
+    h.at += 1
+    h.click(at)
+    assert h.copied() == "abcdefghijklmnopqrstuvwxyz0123456789_end"
+    h.look()
+    assert h.lit(at.0, at.1)
+    // One that comes too late begins again.
+    h.click(at)
+    h.at += SECOND_NS
+    h.click(at)
+    assert h.copied() == "nothing"
+}
+
+test "a selection stays in place while more arrives, and a key ends it" {
+    let text = ""
+    for i in 0..40 { text.push("line $i\n\n") }
+    let h = Hand.new(reply(text), 60, 24)
+    let at = h.find("line 35")
+    h.drag(at, (at.0 + 7, at.1))
+    assert h.copied() == "line 35"
+    h.app.log.user("more")
+    h.app.log.settle(wrote("", "newest"))
+    h.look()
+    assert h.find("line 35") == at && h.lit(at.0, at.1)
+    assert h.find("Selection · Esc to latest").1 < 999
+    assert h.app.selection_key(h.grid, terminal.KEY_ESCAPE, 0, false, mut h.acts)
+    h.look()
+    assert h.find("newest").1 < 999 && !h.app.reading()
+}
+
+test "a pointer held at the edge goes on through the transcript" {
+    let text = ""
+    for i in 0..60 { text.push("line $i\n\n") }
+    let h = Hand.new(reply(text), 60, 24)
+    let (x, y) = h.find("line 59")
+    h.app.press(h.press(x + 7, y))
+    h.app.drag(x, 0, h.at)
+    h.look()
+    let top = h.app.view.top()
+    for _ in 0..5 { let due = h.app.next_scroll(); assert due > 0; h.app.scroll_on(due); h.app.draw(mut h.grid, due) }
+    assert h.app.view.top() == top - 5
+    h.app.release(h.grid, h.press(x, 0), mut h.acts)
+    let copied = h.copied()
+    assert copied.ends_with("line 59") && copied.starts_with("line ")
+    assert h.app.next_scroll() == 0
+}
+
+test "every move at the edge scrolls a row, also several in one frame, and letting go does not" {
+    let text = ""
+    for i in 0..60 { text.push("line $i\n\n") }
+    let h = Hand.new(reply(text), 60, 24)
+    let (x, y) = h.find("line 59")
+    let top = h.app.view.top()
+    h.app.press(h.press(x + 7, y))
+    for i in 0..7 { h.app.drag(x + i % 2, 0, h.at) }
+    // The time to the next row by itself begins again.
+    assert h.app.next_scroll() > h.at
+    h.app.release(h.grid, h.press(x, 0), mut h.acts)
+    h.look()
+    assert h.app.view.top() == top - 7
+    // What is copied begins with the row that came last.
+    let copied = h.copied()
+    let first = copied.split("\n")[0]
+    assert first.starts_with("line ") && h.find("$first ").1 == 0 && copied.ends_with("line 59")
+    // Down again, to the end and no further.
+    h.app.press(h.press(x, 5))
+    let last = h.app.view.page - 1
+    for i in 0..9 { h.app.drag(x + i % 2, last, h.at) }
+    h.look()
+    assert h.app.view.below() == 0 && h.app.next_scroll() == 0
+}
+
+test "Ctrl+C copies what is selected and does nothing else, also while it is held" {
+    let h = Hand.new(reply("some words"), 60, 24)
+    h.app.draft.insert("draft")
+    let at = h.find("words")
+    h.drag(at, (at.0 + 5, at.1))
+    let _ = h.copied()
+    assert h.app.selection_key(h.grid, 'c', terminal.MOD_CTRL, false, mut h.acts)
+    assert h.copied() == "words"
+    assert h.app.selection_key(h.grid, 'c', terminal.MOD_CTRL, true, mut h.acts)
+    assert !h.app.selection_key(h.grid, 'c', terminal.MOD_CTRL, false, mut h.acts)
+    assert h.app.draft.text == "draft"
+}
+
+test "in the draft a click puts the cursor, and typing replaces what is selected" {
+    let h = Hand.new(App.new("~"), 60, 24)
+    h.app.draft.insert("alpha beta gamma")
+    h.look()
+    let at = h.find("beta")
+    h.click(at)
+    assert h.app.draft.cursor == 6
+    h.drag(at, (at.0 + 4, at.1))
+    assert h.copied() == "beta" && h.lit(at.0, at.1)
+    assert h.app.selection_key(h.grid, 'x', 0, false, mut h.acts)
+    assert h.app.draft.text == "alpha x gamma" && h.app.draft.cursor == 7
+    h.look()
+    let end = h.find("gamma")
+    h.drag((end.0 + 5, end.1), end)
+    let _ = h.copied()
+    assert h.app.selection_key(h.grid, 'x', terminal.MOD_CTRL, false, mut h.acts)
+    assert h.copied() == "gamma" && h.app.draft.text == "alpha x "
+}
+
+test "a collapsed paste is selected whole, and copied as what it stands for" {
+    let h = Hand.new(App.new("~"), 80, 24)
+    let long = "a\nb\nc\nd\ne\nf"
+    assert h.app.draft.paste(long)
+    h.look()
+    let at = h.find("Pasted")
+    h.drag(at, (at.0 + 3, at.1))
+    assert h.copied() == long
+    assert h.lit(at.0 - 1, at.1) && h.app.selection_key(h.grid, terminal.KEY_BACKSPACE, 0, false, mut h.acts)
+    assert h.app.draft.text == ""
+}
+
+test "addresses are found without the punctuation around them" {
+    let text = "See https://a.b/c_(d), (http://x.y/z). nothttp://no xhttps:// https://q.r/?a=1&b=2…"
+    let out: Vec<str> = []
+    for (from, to) in addresses(text) { out.push(text[from..to].clone()) }
+    assert out == ["https://a.b/c_(d)", "http://x.y/z", "https://q.r/?a=1&b=2"]
+}
+
+test "a click opens a link, by its words or its address, also over two rows" {
+    let h = Hand.new(reply("Read [the guide](https://example.com/a/long/path/that/wraps/over) now"), 40, 24)
+    let words = h.find("the guide")
+    assert terminal.cell_style(h.grid, words.0, words.1).fg == LINK
+    let rest = h.find("over")
+    for at in [words, h.find("https"), rest] {
+        h.at += SECOND_NS
+        h.click(at)
+        let .Some(act) = h.acts.try_remove(0) else { assert false; return }
+        assert act is .Browse(url) && url == "https://example.com/a/long/path/that/wraps/over"
+    }
+    h.at += SECOND_NS
+    h.click(h.find("Read"))
+    assert h.acts.len() == 0
+}
+
+test "the title and the footer open their screens, and entries of a list are chosen" {
+    let h = Hand.new(App.new("~"), 100, 30)
+    h.app.route = Route { model: "mock/big", effort: "high" }
+    h.app.draft.insert("kept")
+    h.look()
+    h.click(h.find("mock/big"))
+    assert h.acts.len() == 1 && h.acts[0] is .Send(text) && text == "/model" && h.app.draft.text == "kept"
+    h.acts = []
+    h.at += SECOND_NS
+    h.click(h.find("shortcuts"))
+    assert h.app.help
+    h.app.help = false
+    h.app.set_display("")
+    h.look()
+    h.click(h.find("detailed"))
+    // A list's entry runs as with Enter.
+    assert h.acts.len() > 0 && h.acts[0] is .Send(view) && view == "/view detailed"
+    h.app.set_display("")
+    h.look()
+    h.click(h.find("esc close"))
+    assert h.app.list.kind == .Closed
+}
+
+test "a click answers an approval only once it has been seen" {
+    let h = Hand.new(App.new("~"), 80, 24)
+    h.app.asks.push(Ask.new(Request { id: "1", call: "c", tool: "bash", reason: "", session: "s" }, .Some("{\"command\": \"ls\"}"), false))
+    h.look()
+    let yes = h.find("Yes")
+    h.click(yes)
+    assert h.acts.len() == 0 && h.app.asks.len() == 1
+    h.at += SECOND_NS
+    h.click(yes)
+    assert h.app.asks.len() == 0 && h.acts.len() == 1
+}
+
+test "what arrives while reading back is counted" {
+    let text = ""
+    for i in 0..60 { text.push("line $i\n\n") }
+    let h = Hand.new(reply(text), 80, 24)
+    h.app.view.to_top(h.at)
+    h.look()
+    h.app.log.user("one")
+    h.app.log.settle(wrote("", "two"))
+    h.look()
+    assert h.find(" 2 new messages · ↓").1 < 999
+    h.click(h.find("2 new"))
+    h.look()
+    h.look()
+    assert h.app.view.below() == 0 && h.find("new message").1 == 999
+}
+
+test "in the paste panel a click puts the cursor, and the selection is of the paste" {
+    let h = Hand.new(App.new("~"), 40, 24)
+    let long = repeat("word ", 12)
+    assert h.app.draft.paste("alpha\nbeta\tgamma\n$long\nend") && h.app.open_paste()
+    h.look()
+    h.click(h.find("beta"))
+    assert h.app.pastes[0].draft.cursor == 6
+    h.at += SECOND_NS
+    let at = h.find("alpha")
+    h.drag(at, (at.0 + 5, at.1))
+    assert h.copied() == "alpha" && h.lit(at.0, at.1)
+    assert h.app.selection_key(h.grid, 'z', 0, false, mut h.acts)
+    assert h.app.pastes[0].draft.text.starts_with("z\nbeta")
+    h.look()
+    // The tab and the line that the width broke are copied as they are.
+    let beta = h.find("beta")
+    let end = h.find("end")
+    h.drag(beta, (end.0 + 3, end.1))
+    assert h.copied() == "beta\tgamma\n$long\nend"
+    assert h.app.selection_key(h.grid, 'x', terminal.MOD_CTRL, false, mut h.acts)
+    assert h.app.pastes[0].draft.text == "z\n"
+}
+
+test "links are found in a paragraph longer than the page, and when they began above it" {
+    let text = "https://example.com/first "
+    for i in 0..400 { text.push("word$i ") }
+    let h = Hand.new(reply("$text https://example.com/${repeat("abcdefghi/", 60)}"), 40, 24)
+    // The page shows only the end of the last address.
+    let (x, y) = h.find("abcdefghi")
+    assert y < 999 && terminal.cell_style(h.grid, x, y).fg == LINK
+    h.click((x, y))
+    assert h.acts.len() == 1 && h.acts[0] is .Browse(url) && url.starts_with("https://example.com/abc")
+    h.app.view.to_top(h.at)
+    h.look()
+    h.look()
+    let first = h.find("https://example.com/first")
+    assert first.1 < 999 && terminal.cell_style(h.grid, first.0, first.1).fg == LINK
+}
+
+test "the way back to the latest works while text is selected" {
+    let text = ""
+    for i in 0..40 { text.push("line $i\n\n") }
+    let h = Hand.new(reply(text), 60, 24)
+    h.app.view.page_by(false, h.at)
+    h.look()
+    h.look()
+    let at = h.find("line ")
+    h.drag(at, (at.0 + 4, at.1))
+    let cue = h.find("latest")
+    let (down, up) = (h.press(cue.0, cue.1), h.press(cue.0, cue.1))
+    h.app.press(down)
+    // The row above the prompt changes between the press and the release.
+    h.look()
+    h.app.release(h.grid, up, mut h.acts)
+    h.look()
+    h.look()
+    assert !h.app.reading() && h.app.view.below() == 0
+}
+
+priv fn questioned(many: bool) -> Hand fails { std.json.Bad } {
+    let app = App.new("~")
+    let ask = "{\"questions\":[{\"id\":\"a\",\"question\":\"Go?\",\"multiSelect\":$many,\"options\":[{\"label\":\"Left\"},{\"label\":\"Right\"}]}]}"
+    if Inquiry.read("q", std.json.Cursor.new(std.bytes.of_str(ask)))? is .Some(q) { app.inquiries.push(q) }
+    let h = Hand.new(move app, 60, 24)
+    h.at += SECOND_NS
+    // Down to the user's own words, and a few of them.
+    for code in [terminal.KEY_UP, terminal.KEY_ENTER, 'm', 'e'] { h.app.key(code, 0, h.at, mut h.acts) }
+    h.look()
+    h
+}
+
+test "a click on a choice counts also while an answer is typed" {
+    let one = questioned(false)?
+    assert one.app.inquiries[0].typing
+    one.click(one.find("Right"))
+    assert one.app.inquiries.len() == 0 && one.acts[0] is .Answer { result, .. } && result.contains("\"selected\":[\"Right\"]") && !result.contains("custom")
+    let many = questioned(true)?
+    many.click(many.find("Right"))
+    assert many.app.inquiries.len() == 1 && !many.app.inquiries[0].typing
+    assert many.app.inquiries[0].answers().contains("\"selected\":[\"Right\"],\"custom\":\"me\"")
+}
+
+priv const TABLE: str = "Before\n\n| Stage | What it does |\n|:--|:--|\n| read | Splits the raw text into `readings` and more |\n| b | c |\n\nAfter"
+
+test "a drag inside a wrapped cell copies that cell's text, and lights nothing beside it" {
+    let h = Hand.new(reply(TABLE), 40, 24)
+    let (x, y) = h.find("into")
+    let more = h.find("readings")
+    assert more.1 == y + 1
+    h.drag((x, y), (more.0 + 8, more.1))
+    assert h.copied() == "into readings"
+    assert h.lit(x, y) && h.lit(more.0, more.1) && !h.lit(more.0 - 2, more.1) && !h.lit(h.find("read ").0, y)
+    // The other way round, and in a cell with nothing on its later rows.
+    h.drag((more.0 + 8, more.1), (x, y))
+    assert h.copied() == "into readings"
+    let name = h.find("read ")
+    h.drag(name, (name.0 + 1, name.1 + 1))
+    assert h.copied() == "read"
+    assert h.lit(name.0, name.1) && !h.lit(name.0, name.1 + 1) && !h.lit(more.0, more.1)
+}
+
+test "a drag that leaves a wrapped cell takes its table row whole, in one line" {
+    let h = Hand.new(reply(TABLE), 40, 24)
+    let whole = "read │ Splits the raw text into readings and more"
+    let (x, y) = h.find("read ")
+    let more = h.find("and more")
+    h.drag((x, y), (more.0 + 8, more.1))
+    assert h.copied() == whole
+    // Also from the middle of it, and on one of its rows.
+    h.drag((x + 2, y), (h.find("raw").0, y))
+    assert h.copied() == whole && h.lit(x, y) && h.lit(more.0, more.1)
+    h.drag((h.find("raw").0, y), (h.find("After").0 + 5, h.find("After").1))
+    assert h.copied() == "$whole\nb     │ c\n\nAfter"
+    h.drag(h.find("Before"), (h.find("After").0 + 5, h.find("After").1))
+    assert h.copied() == "Before\n\nStage │ What it does\n──────┼────────────────────────────\n$whole\nb     │ c\n\nAfter"
+}
+
+test "a table that fits is copied as it stands" {
+    let h = Hand.new(reply(TABLE), 90, 24)
+    let (x, y) = h.find("read ")
+    h.drag((x + 1, y), (h.find("raw").0, y))
+    assert h.copied() == "ead  │ Splits the "
+}
+
+test "a second click takes all of a word that a cell broke" {
+    let long = "abcdefghijklmnopqrstuvwxyz0123456789_end"
+    let h = Hand.new(reply("| a | b |\n|---|---|\n| some words here | $long, ok |"), 30, 24)
+    for at in [h.find("abcd"), h.find("_end")] {
+        h.at += SECOND_NS
+        h.click(at)
+        h.at += 1
+        h.click(at)
+        assert h.copied() == long
+        h.look()
+    }
+}
+
+test "wrapped cells that are centred, right-aligned or wide are copied without their padding" {
+    let h = Hand.new(reply("| a | b | c |\n|:-:|--:|---|\n| one two three four | five six seven eight | 漢字漢字漢字漢字漢字漢字 |"), 40, 24)
+    let whole = "one two three four │ five six seven eight │ 漢字漢字漢字漢字漢字漢字"
+    let one = h.find("one")
+    h.drag(one, h.find("five"))
+    assert h.copied() == whole
+    let four = h.find("four")
+    assert four.1 > one.1
+    h.drag(one, (four.0 + 4, four.1))
+    assert h.copied() == "one two three four"
+    let five = h.find("five")
+    let eight = h.find("eight")
+    assert eight.1 > five.1
+    h.drag(five, (eight.0 + 5, eight.1))
+    assert h.copied() == "five six seven eight"
+    let wide = h.find("漢")
+    h.drag((wide.0 + 4, wide.1), (wide.0 + 4, wide.1 + 1))
+    assert h.copied() == "漢字漢字"
+}
+
+test "what the screen does not show is not copied, but emoji stay whole" {
+    let h = Hand.new(reply("start ab\u{200b}cd\u{202e}ef 👩\u{200d}💻 stop"), 60, 12)
+    let stop = h.find("stop")
+    h.drag(h.find("start"), (stop.0 + 4, stop.1))
+    assert h.copied() == "start abcdef 👩\u{200d}💻 stop"
+}

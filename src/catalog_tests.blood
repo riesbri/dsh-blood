@@ -1,0 +1,159 @@
+/// `/update-catalog`: release selection, launch rows and the command.
+namespace dshblood
+
+priv fn cat_registry(versions: str) -> str {
+    "{\"versions\":{$versions}}"
+}
+
+priv fn cat_release(version: str, integrity: str, tarball: str) -> str {
+    "\"$version\":{\"dist\":{\"tarball\":\"$tarball\",\"integrity\":\"$integrity\"}}"
+}
+
+priv fn cat_integrity() -> str {
+    "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+}
+
+priv fn cat_deprecated(version: str, deprecated: str, integrity: str, tarball: str) -> str {
+    "\"$version\":{\"deprecated\":$deprecated,\"dist\":{\"tarball\":\"$tarball\",\"integrity\":\"$integrity\"}}"
+}
+
+test "stable versions need three numbers and order like numbers" {
+    assert parse_stable("1.9.0") == .Some(Version { major: 1, minor: 9, patch: 0 })
+    let .Some(v) = parse_stable("1.10.0") else { assert false; return }
+    assert Version.earlier(Version { major: 1, minor: 9, patch: 0 }, v)
+    assert parse_stable("1.10.0-rc.1") is .None
+    assert parse_stable("1.10") is .None && parse_stable("") is .None && parse_stable("a.b.c") is .None
+}
+
+test "the newest compatible stable release is picked and verified" {
+    let sum = cat_integrity()
+    let url = "${CATALOG_REGISTRY}pi.tgz"
+    let listing = cat_registry("${cat_release("1.8.0", sum, url)},${cat_release("1.10.0", sum, url)},${cat_release("1.12.0-rc.1", sum, url)},${cat_release("2.0.0", sum, url)}")
+    let found = select_release(std.bytes.of_str(listing), "^1.9.0")
+    match found {
+        .Ok(release) => assert release.version == "1.10.0" && release.sha512.len() == 128 && release.tarball == url,
+        .Err(_) => assert false,
+    }
+    // A deprecated release is skipped; a non-string deprecation does not skip it.
+    let skipped = cat_registry("${cat_release("1.9.0", sum, url)},${cat_deprecated("1.10.0", quoted("broken"), sum, url)}")
+    match select_release(std.bytes.of_str(skipped), "^1.9.0") {
+        .Ok(r) => assert r.version == "1.9.0",
+        .Err(_) => assert false,
+    }
+    let not_skipped = cat_registry(cat_deprecated("1.10.0", "7", sum, url))
+    match select_release(std.bytes.of_str(not_skipped), "^1.9.0") {
+        .Ok(r) => assert r.version == "1.10.0",
+        .Err(_) => assert false,
+    }
+    // The range must be a caret range with a positive major.
+    for range in [">=1.9.0", "^0.9.0", "1.x"] {
+        match select_release(std.bytes.of_str(listing), range) {
+            .Err(e) => assert e.why == "Unsupported Pi AI version range ${quoted(range)}.",
+            .Ok(_) => assert false,
+        }
+    }
+    let none = cat_registry(cat_release("1.11.0-rc.1", sum, url))
+    match select_release(std.bytes.of_str(none), "^1.9.0") {
+        .Err(e) => assert e.why == "Registry returned no compatible stable Pi AI version.",
+        .Ok(_) => assert false,
+    }
+    // Wrong host, wrong hash prefix, wrong hash length and bad base64 are refused.
+    for (shown, tarball) in [
+        ("sha1-AAAA", url.clone()),
+        ("sha512-AAAA", url.clone()),
+        (sum, "https://example.com/pi.tgz"),
+        ("sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", url.clone()),
+    ] {
+        let tested = cat_registry(cat_release("1.9.0", shown, tarball))
+        match select_release(std.bytes.of_str(tested), "^1.9.0") {
+            .Err(e) => assert e.why == "Registry returned no verifiable download for Pi AI 1.9.0.",
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "pnpm's newest stable accepts one version or a list" {
+    assert newest_stable_json(std.bytes.of_str("\"1.10.0\"")) == .Ok(.Some("1.10.0"))
+    assert newest_stable_json(std.bytes.of_str("[\"1.9.0\",\"1.10.0\",\"1.11.0-rc.1\"]")) == .Ok(.Some("1.10.0"))
+    assert newest_stable_json(std.bytes.of_str("[\"1.11.0-rc.1\"]")) == .Ok(.None)
+    assert newest_stable_json(std.bytes.of_str("")) is .Err(_)
+}
+
+test "the launch rows gate the adapter without changing its config" {
+    let sel = Selected { anchor: "/a \"b\"/cli.js", file: "/c/catalog.json" }
+    let rows = sel.rows("/p/link \"x\"/catalog-plugin.mjs")
+    assert rows == "- insert:\n    - id: dsh-blood-catalog\n      name: \"/p/link \\\"x\\\"/catalog-plugin.mjs\"\n      config: {\"anchor\":\"/a \\\"b\\\"/cli.js\",\"file\":\"/c/catalog.json\"}\n- id: llm-pi-ai\n  inject: [dshbloodCatalog]\n"
+    assert rows.contains("id: llm-pi-ai\n  inject: [dshbloodCatalog]") && !rows.contains("llm-pi-ai\n  config:")
+}
+
+priv fn cat_ready(mut app: App) -> Session {
+    let s = Session.new("s", "mock/big", Folders { cwd: "/w", home: "/h" })
+    app.phase = .Starting
+    s.line(mut app, std.bytes.of_str("{\"method\":\"live/ready\",\"params\":{}}")) ?? ()
+    s.line(mut app, std.bytes.of_str("{\"id\":1,\"result\":{}}")) ?? ()
+    s.out = []
+    s
+}
+
+test "the menu lists /update-catalog beside settings, and the command waits for the worker" {
+    let app = App.new("~")
+    app.commands = menu([Choice.command("/compact", "")])
+    let at: u64 = 0
+    let settings: u64 = 0
+    for i in 0..app.commands.len() {
+        if app.commands[i].value == "/settings" { settings = i }
+        if app.commands[i].value == "/update-catalog" { at = i }
+    }
+    assert app.commands[at].value == "/update-catalog" && at == settings + 1
+    assert app.commands[at].detail == "Update Pi AI for the next launch (check or roll back)"
+    let s = cat_ready(mut app)
+    let _ = s.submit(mut app, "/update-catalog")
+    assert app.catalog_ask == .Some(CatalogAction.Update) && s.out.len() == 0
+    let _ = s.submit(mut app, "/update-catalog rollback")
+    assert app.catalog_ask == .Some(CatalogAction.Rollback) && s.out.len() == 0
+    let _ = s.submit(mut app, "/update-catalog check")
+    assert app.catalog_ask == .Some(CatalogAction.Check) && s.out.len() == 0
+    // A bad argument is explained and the draft comes back.
+    app.catalog_ask = .None
+    app.draft.replace("/update-catalog check now")
+    let text = app.draft.text.clone()
+    app.send_command(text)
+    let _ = s.submit(mut app, "/update-catalog check now")
+    assert app.catalog_ask == .None && app.draft.text == "/update-catalog check now"
+    assert app.toast is .Some(t) && t.text == "Usage: /update-catalog [check|rollback]"
+}
+
+test "a launch uses what is selected, and the Harness given if that is damaged or outdated" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.temp_dir()}/dshblood-pick-${std.Uuid.v7()?}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        // A standalone pnpm install and its newer copy.
+        let real = std.path.resolve(dir)?
+        let copy = "$real/h.dshblood-catalog/generation-1-0"
+        for at in ["$real/h", copy.clone()] {
+            std.sys.Fs.make_dir_all("$at/node_modules/.bin")?
+            std.sys.Fs.symlink("/bin/sh", "$at/node_modules/.bin/dsh")?
+        }
+        for (name, text) in [("package.json", "{}"), ("pnpm-lock.yaml", "lock")] {
+            std.sys.Fs.write("$real/h/$name", std.bytes.of_str(text))?
+            std.sys.Fs.write("$copy/source-$name", std.bytes.of_str(text))?
+        }
+        let base = "$real/h/node_modules/.bin/dsh"
+        assert pick(base).dsh == base
+        let selection = "$real/h.dshblood-catalog/selection.json"
+        std.sys.Fs.write(selection, std.bytes.of_str("{\"active\":\"generation-1-0\",\"previous\":null}"))?
+        assert pick(base).dsh == "$copy/node_modules/.bin/dsh"
+        std.sys.Fs.write("$real/h/pnpm-lock.yaml", std.bytes.of_str("newer"))?
+        assert pick(base).dsh == base && pick(base).warning == ""
+        std.sys.Fs.write(selection, std.bytes.of_str("{"))?
+        assert pick(base).dsh == base && pick(base).warning.starts_with("Using the original Harness: Invalid")
+        // Model data for a Harness that stays as it is.
+        let ov = Overlay { node: "node", anchor: "/a", store: "$real/h.dshblood-catalog" }
+        assert overlay_selected(ov) is .Err(_)
+        std.sys.Fs.write(selection, std.bytes.of_str("{\"active\":\"generation-1-0\"}"))?
+        assert overlay_selected(ov) is .Ok(.None)
+        std.sys.Fs.write("$copy/catalog.json", std.bytes.of_str("{}"))?
+        assert overlay_selected(ov) is .Ok(.Some(sel)) && sel.file == "$copy/catalog.json" && sel.anchor == "/a"
+    }
+}

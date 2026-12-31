@@ -1,0 +1,429 @@
+/// Laid-out text: `Ink` is styled text before wrapping, `Block` is rows ready to draw.
+namespace dshblood
+
+/// Text up to byte `end` (from the previous run's end) in one style.
+@derive(Copy)
+pub struct Run { end: u64, style: terminal.Style }
+
+pub struct Ink { text: str, runs: Vec<Run> }
+
+pub fn Ink.new() -> Ink { Ink { text: "", runs: [] } }
+
+pub fn Ink.of(text: str, style: terminal.Style) -> Ink {
+    let k = Ink.new()
+    k.push(text, style)
+    k
+}
+
+pub fn Ink.push(mut k: Ink, text: str, style: terminal.Style) {
+    if text.len() == 0 { return }
+    k.text.push(text)
+    let end = k.text.len()
+    let last = k.runs.len()
+    if last > 0 && k.runs[last - 1].style == style { k.runs[last - 1].end = end } else { k.runs.push(Run { end, style }) }
+}
+
+pub fn Ink.push_ink(mut k: Ink, other: Ink) {
+    let from: u64 = 0
+    for run in other.runs {
+        k.push(other.text[from..run.end], run.style)
+        from = run.end
+    }
+}
+
+pub fn Ink.clear(mut k: Ink) {
+    k.text = ""
+    k.runs.clear()
+}
+
+pub fn Ink.width(k: Ink) -> u64 { std.text.str_width(k.text) }
+
+/// Whether two inks say the same text in the same styles.
+pub fn Ink.same(a: Ink, b: Ink) -> bool {
+    if a.text != b.text || a.runs.len() != b.runs.len() { return false }
+    for i in 0..a.runs.len() {
+        if a.runs[i].end != b.runs[i].end || a.runs[i].style != b.runs[i].style { return false }
+    }
+    true
+}
+
+/// Bytes `start..end` of the block's text in one style.
+@derive(Copy)
+pub struct Seg { start: u64, end: u64, style: terminal.Style }
+
+/// Something said about the text, not part of it. It is never copied, and a click counts on all of it.
+pub const QUIET: u8 = 1
+/// The next row goes on with the same line. The white space dropped between them stays in the block's text.
+priv const SOFT: u8 = 2
+/// The last segment only fills the row.
+priv const PADDED: u8 = 4
+
+/// Where a row's segments end, what a click on it opens, and its columns before the text.
+@derive(Copy, Eq)
+pub struct Row { end: u32, hit: u16, lead: u8, flags: u8 }
+
+pub fn Row.quiet(r: Row) -> bool { (r.flags & QUIET) != 0 }
+pub fn Row.padded(r: Row) -> bool { (r.flags & PADDED) != 0 }
+
+/// What one row shows of a table cell that wrapped.
+@derive(Copy, Eq)
+pub struct CellRow {
+    /// Its bytes in the block's text, and those of the white space dropped after it.
+    from: u64
+    to: u64
+    gap: u64
+    gap_end: u64
+    /// Where it begins in what the table row says, and the column its cell begins at.
+    at: u64
+    col: u64
+}
+
+/// A table row whose cells wrapped. It takes `high` rows from `top` on. Its pieces begin at `first`,
+/// cell after cell, and each cell has `high` of them; the ones it does not need are empty. What it says,
+/// with one byte between two cells, is `len` bytes long.
+@derive(Copy, Eq)
+pub struct Tall { top: u64, high: u64, first: u64, cells: u64, len: u64 }
+
+/// Rows share one text and one segment list, so a block is three allocations however long it is.
+pub struct Block {
+    text: str
+    segs: Vec<Seg>
+    rows: Vec<Row>
+    /// For the rows that end from here on.
+    hit: u16
+    /// Only for table rows that wrapped, from top to bottom.
+    talls: Vec<Tall>
+    pieces: Vec<CellRow>
+}
+
+pub fn Block.new() -> Block { Block { text: "", segs: [], rows: [], hit: 0, talls: [], pieces: [] } }
+
+pub fn Block.height(b: Block) -> u64 { b.rows.len() }
+
+pub fn Block.put(mut b: Block, text: str, style: terminal.Style) {
+    if text.len() == 0 { return }
+    let start = b.text.len()
+    b.text.push(text)
+    b.segs.push(Seg { start, end: b.text.len(), style })
+}
+
+pub fn Block.put_ink(mut b: Block, k: Ink) {
+    let from: u64 = 0
+    for run in k.runs {
+        b.put(k.text[from..run.end], run.style)
+        from = run.end
+    }
+}
+
+pub fn Block.end_row(mut b: Block) { b.end_row_at(0) }
+
+/// Ends a row whose text begins at column `lead`.
+pub fn Block.end_row_at(mut b: Block, lead: u64) {
+    b.rows.push(Row { end: b.segs.len().to_u32(), hit: b.hit, lead: std.num.min<u64>(lead, 255).to_u8(), flags: 0 })
+}
+
+/// Ends a row that says something about the text. `hit` is what a click on it opens; 0 for nothing.
+pub fn Block.end_quiet(mut b: Block, hit: u16) { b.rows.push(Row { end: b.segs.len().to_u32(), hit, lead: 0, flags: QUIET }) }
+
+/// A place in a block to go back to.
+@derive(Copy)
+pub struct Place { text: u64, segs: u64, rows: u64 }
+
+pub fn Block.mark(b: Block) -> Place { Place { text: b.text.len(), segs: b.segs.len(), rows: b.rows.len() } }
+
+/// A place just before the block's last row, keeping any white space dropped above it.
+pub fn Block.before_last(b: Block) -> Place {
+    let total = b.height()
+    if total == 0 { return b.mark() }
+    let rows = total - 1
+    let segs: u64 = if rows == 0 { 0 } else { b.rows[rows - 1].end.to_u64() }
+    let text: u64 = if segs < b.segs.len() { b.segs[segs].start } else { b.text.len() }
+    Place { text, segs, rows }
+}
+
+/// Drops what was added since `to`, also to the row before it.
+pub fn Block.rewind(mut b: Block, to: Place) {
+    if b.text.len() > to.text { b.text = b.text[0..to.text].clone() }
+    b.segs.truncate(to.segs)
+    b.rows.truncate(to.rows)
+    if to.rows > 0 { b.rows[to.rows - 1].end = to.segs.to_u32() }
+    while b.talls.len() > 0 {
+        let last = b.talls[b.talls.len() - 1]
+        if last.top + last.high <= to.rows { break }
+        b.pieces.truncate(last.first)
+        b.talls.truncate(b.talls.len() - 1)
+    }
+}
+
+/// Adds text to the last row.
+pub fn Block.extend(mut b: Block, text: str, style: terminal.Style) {
+    if b.rows.len() == 0 { b.end_row() }
+    b.put(text, style)
+    let last = b.rows.len() - 1
+    b.rows[last].end = b.segs.len().to_u32()
+}
+
+pub fn Block.pad(mut b: Block, count: u64, style: terminal.Style) {
+    if count > 0 { b.put(spaces(count), style) }
+}
+
+/// Draws row `row` at `(x, y)` in at most `cols` columns.
+pub fn Block.draw(b: Block, mut g: terminal.Grid, row: u64, x: u64, y: u64, cols: u64) {
+    let first: u64 = if row == 0 { 0 } else { b.rows[row - 1].end.to_u64() }
+    let at = x
+    for i in first..b.rows[row].end.to_u64() {
+        let seg = b.segs[i]
+        if at >= x + cols { return }
+        at = terminal.put_str_range(mut g, at, y, x + cols - at, b.text, seg.start, seg.end, seg.style)
+    }
+}
+
+pub fn spaces(count: u64) -> str { repeat(" ", count) }
+
+pub fn repeat(piece: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(piece) }
+    out
+}
+
+/// Whether the character at `at` is white space, and its length in bytes.
+priv fn blank_at(s: str, at: u64) -> (bool, u64) {
+    let b = s.byte(at)
+    if b < 0x80 { return (b == 32 || (b >= 9 && b <= 13), 1) }
+    let d = std.text.decode_char(s, at)
+    (std.text.is_whitespace(d.c), d.len)
+}
+
+/// `end` moved back over white space, not past `start`.
+priv fn trim_back(s: str, start: u64, end: u64) -> u64 {
+    let to = end
+    while to > start {
+        let at = to - 1
+        while at > start && !s.is_char_boundary(at) { at -= 1 }
+        let (blank, _) = blank_at(s, at)
+        if !blank { break }
+        to = at
+    }
+    to
+}
+
+/// How a wrap ended: the rows it wrote, whether `limit` cut it short, and where its last row began.
+@derive(Copy)
+pub struct Wrapped { rows: u64, more: bool, last_from: u64 }
+
+/// Pads every emitted row to `width` columns with `style`.
+@derive(Copy)
+pub struct Fill { style: terminal.Style, width: u64 }
+
+/// What every row of one wrap shares.
+priv struct Frame {
+    first: Ink
+    rest: Ink
+    /// Pads each row to the fill's width in its style.
+    fill: Option<Fill>
+    width: u64
+    rows: u64
+    last_from: u64
+    /// The source run the next row starts in.
+    run: u64
+}
+
+/// Writes one row: the lead, then bytes `from..to` of `src`. The next row, if any, goes on at `next`.
+priv fn emit(mut b: Block, mut f: Frame, src: Ink, from: u64, to: u64, next: Option<u64>) {
+    f.last_from = from
+    if f.rows == 0 { b.put_ink(f.first) } else { b.put_ink(f.rest) }
+    let at = from
+    while at < to {
+        while src.runs[f.run].end <= at { f.run += 1 }
+        let run = src.runs[f.run]
+        let end = if run.end < to { run.end } else { to }
+        b.put(src.text[at..end], run.style)
+        at = end
+    }
+    let lead = if f.rows == 0 { f.first.width() } else { f.rest.width() }
+    let flags: u8 = 0
+    if f.fill is .Some(fill) {
+        let used = lead + std.text.str_width(src.text[from..to])
+        if used < fill.width { b.pad(fill.width - used, fill.style); flags = PADDED }
+    }
+    b.end_row_at(lead)
+    if next is .Some(at) { flags |= SOFT; b.text.push(src.text[to..at]) }
+    b.rows[b.rows.len() - 1].flags = flags
+    f.rows += 1
+}
+
+/// Word-wraps `src` to `width` columns exactly as dshrs does. The first row starts with `first`
+/// and the others with `rest`. Leading white space survives on the first row (code indentation)
+/// but not after a soft break; words wider than a row split between graphemes.
+pub fn wrap(mut b: Block, src: Ink, width: u64, first: Ink, rest: Ink) -> u64 {
+    wrap_limited(mut b, src, width, first, rest, std.u64.MAX, .None).rows
+}
+
+/// Like `wrap`, and also says where in `src` its last row began.
+pub fn wrap_tail(mut b: Block, src: Ink, width: u64, first: Ink, rest: Ink) -> (u64, u64) {
+    let w = wrap_limited(mut b, src, width, first, rest, std.u64.MAX, .None)
+    (w.rows, w.last_from)
+}
+
+pub fn wrap_limited(
+    mut b: Block, src: Ink, width: u64, first: Ink, rest: Ink, limit: u64, fill: Option<Fill>,
+) -> Wrapped {
+    let n = src.text.len()
+    if limit == 0 { return Wrapped { rows: 0, more: n > 0, last_from: 0 } }
+    let indent = rest.width()
+    let used = first.width()
+    let max = if width > indent { width } else { indent + 1 }
+    let f = Frame { first: first.clone(), rest: rest.clone(), fill, width, rows: 0, last_from: 0, run: 0 }
+    let fresh = true
+    let soft = false
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        let (blank, len) = blank_at(src.text, at)
+        let end = at + len
+        while end < n {
+            let (next, step) = blank_at(src.text, end)
+            if next != blank { break }
+            end += step
+        }
+        let wide = std.text.str_width(src.text[at..end])
+        if blank {
+            if soft && fresh {
+                from = end
+            } else if used + wide > max {
+                emit(mut b, mut f, src, from, trim_back(src.text, from, at), .Some(end))
+                if f.rows >= limit { return Wrapped { rows: f.rows, more: true, last_from: f.last_from } }
+                used = indent
+                fresh = true
+                soft = true
+                from = end
+            } else {
+                used += wide
+            }
+            at = end
+            continue
+        }
+        if used + wide > max && !fresh {
+            emit(mut b, mut f, src, from, trim_back(src.text, from, at), .Some(at))
+            if f.rows >= limit { return Wrapped { rows: f.rows, more: true, last_from: f.last_from } }
+            used = indent
+            soft = true
+            from = at
+        }
+        if used + wide <= max {
+            used += wide
+        } else {
+            let g = at
+            while g < end {
+                let next = std.text.next_grapheme(src.text, g)
+                let w = std.text.grapheme_width(src.text[g..next])
+                if used + w > max && used > indent {
+                    emit(mut b, mut f, src, from, g, .Some(g))
+                    if f.rows >= limit { return Wrapped { rows: f.rows, more: true, last_from: f.last_from } }
+                    used = indent
+                    soft = true
+                    from = g
+                }
+                used += w
+                g = next
+            }
+        }
+        fresh = false
+        at = end
+    }
+    emit(mut b, mut f, src, from, n, .None)
+    Wrapped { rows: f.rows, more: false, last_from: f.last_from }
+}
+
+/// The white space dropped after a row whose line goes on in the next, as bytes of the block's text.
+pub fn Block.dropped(b: Block, row: u64) -> Option<(u64, u64)> {
+    let r = b.rows[row]
+    let end = r.end.to_u64()
+    if (r.flags & SOFT) == 0 || end == 0 || row + 1 >= b.rows.len() || b.rows[row + 1].end == r.end { return .None }
+    .Some((b.segs[end - 1].end, b.segs[end].start))
+}
+
+/// The text of row `row`, as it is copied.
+pub fn Block.line(b: Block, row: u64) -> Line {
+    if b.rows[row].quiet() { return Line { text: "", lead: 0, join: .None, shown: false } }
+    let (at, end) = b.content(row)
+    let lead: u64 = 0
+    for i in (if row == 0 { 0 } else { b.rows[row - 1].end.to_u64() })..at { lead += std.text.str_width(b.text[b.segs[i].start..b.segs[i].end]) }
+    let join = Option<str>.None
+    if b.dropped(row) is .Some((from, to)) { join = .Some(b.text[from..to].clone()) }
+    Line { text: if at < end { b.text[b.segs[at].start..b.segs[end - 1].end].clone() } else { "" }, lead, join, shown: true }
+}
+
+/// The wrapped table row that row `row` is part of.
+pub fn Block.tall_at(b: Block, row: u64) -> Option<Tall> {
+    let lo: u64 = 0
+    let hi = b.talls.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let t = b.talls[mid]
+        if row < t.top { hi = mid } else if row >= t.top + t.high { lo = mid + 1 } else { return .Some(t) }
+    }
+    .None
+}
+
+/// What a wrapped table row says: its cells whole, with `between` between them.
+pub fn Block.tall_text(b: Block, t: Tall, between: str) -> str {
+    let out = ""
+    for c in 0..t.cells {
+        if c > 0 { out.push(between) }
+        for y in 0..t.high {
+            let p = b.pieces[t.first + c * t.high + y]
+            out.push(b.text[p.from..p.to])
+            out.push(b.text[p.gap..p.gap_end])
+        }
+    }
+    out
+}
+
+/// The cell at column `col`. What separates two cells belongs to the one before it.
+pub fn Block.cell_at(b: Block, t: Tall, col: u64) -> u64 {
+    let c = less(t.cells, 1)
+    while c > 0 && b.pieces[t.first + c * t.high].col > col { c -= 1 }
+    c
+}
+
+/// The rows of one cell, as they are copied without the cells beside it.
+pub fn Block.cell_lines(b: Block, t: Tall, cell: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for y in 0..t.high {
+        let p = b.pieces[t.first + cell * t.high + y]
+        let (at, end) = b.content(t.top + y)
+        let lead = b.rows[t.top + y].lead.to_u64()
+        if at < end { lead += std.text.str_width(b.text[b.segs[at].start..p.from]) }
+        let join = Option<str>.None
+        if y + 1 < t.high { join = .Some(b.text[p.gap..p.gap_end].clone()) }
+        out.push(Line { text: b.text[p.from..p.to].clone(), lead, join, shown: true })
+    }
+    out
+}
+
+/// `text` in at most `width` columns, ending in `…` where it is cut.
+pub fn truncate(text: str, width: u64) -> str {
+    if width == 0 { return "" }
+    if std.text.str_width(text) <= width { return text.clone() }
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        let w = std.text.grapheme_width(text[at..next])
+        if used + w + 1 > width { break }
+        used += w
+        at = next
+    }
+    "${text[0..trim_back(text, 0, at)]}…"
+}
+
+pub fn Block.append(mut b: Block, other: Block) {
+    let base = b.text.len()
+    let segs = b.segs.len()
+    for t in other.talls { b.talls.push(Tall { top: b.rows.len() + t.top, first: b.pieces.len() + t.first, ..t }) }
+    for p in other.pieces { b.pieces.push(CellRow { from: base + p.from, to: base + p.to, gap: base + p.gap, gap_end: base + p.gap_end, ..p }) }
+    b.text.push(other.text)
+    for seg in other.segs { b.segs.push(Seg { start: base + seg.start, end: base + seg.end, style: seg.style }) }
+    for row in other.rows { b.rows.push(Row { end: row.end + segs.to_u32(), ..row }) }
+}

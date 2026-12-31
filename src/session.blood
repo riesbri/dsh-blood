@@ -1,0 +1,1399 @@
+/// One Harness session: the JSON-RPC messages on the link, and what they mean for the screen.
+namespace dshblood
+
+/// Which session to begin with.
+pub enum Begin { Fresh, Latest, Pick, Past(str) }
+
+/// A call that has no result yet, so an approval can show what it would do.
+priv struct OpenCall { session: str, id: str, arguments: str }
+
+/// A model switch waiting for Harness's reply under its own request id.
+priv struct PendingRoute { id: u64, route: Route, why: Switching }
+
+/// Why waiting prompts are wanted back, and how many were dropped here already.
+@derive(Copy)
+pub enum Recall { Edit, Cancel(u64) }
+
+/// What was used before the switch that request `id` told the open session, and the model that was gone then.
+priv struct Undo { id: u64, route: Route, gone: str }
+
+/// `Opens`: a session waits for it. `Back`: the one before it could not be used after all.
+@derive(Copy, Eq, Show)
+priv enum Switching { Asked, Opens, Back }
+
+pub struct Session {
+    id: str
+    /// The first session's id; the ones after it add a number.
+    base: str
+    /// Counts what needs a name of its own: requests, messages and sessions.
+    count: u64
+    /// The model is empty until Harness names its default.
+    route: Route
+    /// The route comes from dshrs, so Harness's default replaces it if it does not work here.
+    optional: bool
+    fallback: Route
+    /// Model switches on their way, each under its own request id.
+    pending: Vec<PendingRoute>
+    /// The newest switch Harness agreed to; its word on older ones comes too late.
+    routed: u64
+    /// The route from before the last switch, until Harness has it for the open session too.
+    undo: Option<Undo>
+    /// Harness still has a route the open session could not take. It would give that to a new session too, so
+    /// this outlasts the session.
+    behind: bool
+    /// A stop was requested and is waiting for prompt ids.
+    stop_pending: bool
+    /// A stop has been sent; later prompt replies must not send another.
+    stop_sent: bool
+    /// Waiting prompts are wanted back, and why, once all of them have ids.
+    recalling: Option<Recall>
+    /// The search for files under way; 0 for none. Any other answer is out of date.
+    finding: u64
+    cwd: str
+    /// Where the session on screen works.
+    folder: str
+    home: str
+    /// Lines written before Harness was ready.
+    held: Vec<str>
+    /// Sessions Harness has open.
+    opened: Vec<str>
+    begin: Begin
+    /// A first prompt that begins with `/` or `!`. A command waits in the draft for Enter, and Harness has to say what is one.
+    first: str
+    /// Our request to work in another folder; 0 for none.
+    moving: u64
+    /// The session being opened, and where it works.
+    wanted: str
+    wanted_cwd: str
+    /// What waits was written for the wanted session, not for the one before it.
+    carry: bool
+    /// The commands were asked for with this session's agent running, so none is missing.
+    listed: bool
+    /// A command that waits for its session to exist: our request, and the command.
+    touching: Option<(u64, u64, str)>
+    /// The compaction under way, whether it has left a summary, and whether the user stopped it.
+    compaction: str
+    compacted: bool
+    uncompacting: bool
+    /// Our request to follow the subagent that is open. What answers an older one is not shown.
+    watching: u64
+    calls: Vec<OpenCall>
+    /// Lines to send.
+    out: Vec<str>
+}
+
+/// Where dshblood was started, and the home folder that paths are shortened by.
+pub struct Folders { cwd: str, home: str }
+
+pub fn Session.new(id: str, model: str, at: Folders) -> Session {
+    Session {
+        id: id.clone(), base: id.clone(), count: 10, route: Route { model: model.clone(), effort: "" },
+        optional: false, fallback: Route { model: "", effort: "" }, pending: [], routed: 0, undo: .None, behind: false, stop_pending: false, stop_sent: false, recalling: .None, finding: 0,
+        cwd: at.cwd.clone(), folder: at.cwd.clone(), home: at.home.clone(),
+        held: [], opened: [], begin: .Fresh, first: "", moving: 0, wanted: "", wanted_cwd: "", carry: false, listed: false, touching: .None, compaction: "", compacted: false, uncompacting: false, watching: 0, calls: [], out: [],
+    }
+}
+
+/// `text` as a JSON string.
+pub fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, text)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Requests with fixed ids; prompts are numbered from `Session.count`.
+priv const INITIALIZE: str = "1"
+priv const RESUME: str = "2"
+
+/// Sends a line, or keeps it until Harness is ready.
+priv fn Session.send(mut s: Session, app: App, line: str) {
+    if app.phase == .Starting { s.held.push(line.clone()) } else { s.out.push(line.clone()) }
+}
+
+priv fn Session.next(mut s: Session) -> u64 { s.count += 1; s.count }
+
+/// Asks the plugin. It recognises exactly this beginning.
+priv fn Session.live(mut s: Session, app: App, method: str, more: str) {
+    let line = "{\"jsonrpc\":\"2.0\",\"method\":\"live/$method\",\"params\":{\"sessionId\":${quoted(s.id)}$more}}"
+    s.send(app, line)
+}
+
+/// Sends what the user wrote. Returns true if it was a command to quit.
+pub fn Session.submit(mut s: Session, mut app: App, text: str) -> bool {
+    if app.viewing() {
+        let why = app.refusal(text)
+        if why.len() > 0 { app.say(why, WARN); return false }
+        if text.starts_with("/") && s.command(mut app, text) is .Some(quit) { return quit }
+        s.tell(mut app, text)
+        return false
+    }
+    if text.starts_with("/") {
+        if s.command(mut app, text) is .Some(quit) { return quit }
+        if s.moving != 0 && app.is_command(text) { app.give_back([text.clone()]); app.say("The directory is changing · draft kept", WARN); return false }
+        // It would start a turn, with a model that is gone. Other commands say themselves what they lack.
+        if app.gone.len() > 0 && (!app.is_command(text) || text.starts_with("/goal ")) { s.say(mut app, text, false); return false }
+        // Harness runs it if it knows the command, and otherwise takes it as a prompt.
+        if (app.shell.running.is_some() || s.moving != 0) && !app.is_command(text) { s.say(mut app, text, false); return false }
+        if app.shell.running.is_some() { app.give_back([text.clone()]); app.say("${app.shell.what()} is running · esc stops it · draft kept", WARN); return false }
+        // Harness's own server would take it as a prompt for the next turn.
+        if app.commands_known && !app.is_command(text) && !app.is_skill(text) { s.say(mut app, text, app.turn == .Running && app.steers); return false }
+        if app.is_command(text) || app.attached.staged.len() == 0 {
+            if app.attached.staged.len() > 0 { app.say("The attachments stay for your next message", ACCENT) }
+            if app.command_name(text) is .Some(name) && app.of_plugin(name) { app.shell.plugin = true; s.run(mut app, text); return false }
+            s.prompt(mut app, text, [], .Command)
+        } else { s.say(mut app, text, false) }
+        return false
+    }
+    s.say(mut app, text, app.turn == .Running && app.steers)
+    false
+}
+
+/// Sends what the user wrote to the subagent on screen. It is shown once the subagent has read it.
+priv fn Session.tell(mut s: Session, mut app: App, text: str) {
+    let n = s.next()
+    let steer = app.busy() && app.steers
+    app.sent.push(Sent { request: n, id: "", text: text.clone(), how: if steer { .Steer } else { .Queued }, with: [] })
+    s.live(app, "tell", ",\"child\":${quoted(app.viewed())},\"id\":\"$n\",\"text\":${quoted(text)},\"steer\":$steer")
+}
+
+/// Follows the conversation of the subagent that was opened; none if `kid` is empty.
+pub fn Session.watch(mut s: Session, app: App, kid: str) {
+    s.watching = s.next()
+    s.live(app, "watch", ",\"id\":\"${s.watching}\",\"child\":${quoted(kid)}")
+}
+
+/// Asks the plugin what the screen wants to know.
+pub fn Session.post(mut s: Session, mut app: App) {
+    for (method, more) in std.mem.take(mut app.post) { s.live(app, method, more) }
+    let ids = app.list.untitled()
+    if ids.len() > 0 {
+        app.list.reading = s.next()
+        s.live(app, "titles", ",\"id\":\"${app.list.reading}\",\"ids\":[$ids]")
+    }
+    if app.want_skills() { s.skills(app) }
+}
+
+pub fn Session.halt(mut s: Session, app: App, kid: str) { s.live(app, "halt", ",\"child\":${quoted(kid)}") }
+
+/// Sends a prompt, or keeps it back while a command from before it still runs or waits.
+priv fn Session.say(mut s: Session, mut app: App, text: str, steer: bool) {
+    if app.gone.len() > 0 {
+        app.give_back([text.clone()])
+        app.say("${app.gone} is gone · choose another with /model · draft kept", WARN)
+        return
+    }
+    if app.too_many_images() { app.give_back([text.clone()]); app.say(TOO_MANY, WARN); return }
+    app.whale.hide()
+    let with = std.mem.take(mut app.attached.staged)
+    // What is sent while a turn is being stopped would be stopped too.
+    if app.shell.holds() || s.moving != 0 || app.turn == .Opening || app.turn == .Stopping || s.stop_pending { app.shell.waiting.push(Waits { text: text.clone(), command: false, with }); return }
+    // Harness steers with text only.
+    s.prompt(mut app, text, with, if app.turn == .Idle { .Shown } else if steer && with.len() == 0 { .Steer } else { .Queued })
+}
+
+/// Takes a command that begins with `!`.
+pub fn Session.shell(mut s: Session, mut app: App, command: str) {
+    app.whale.hide()
+    app.shell.waiting.push(Waits { text: command.clone(), command: true, with: [] })
+    s.advance(mut app)
+}
+
+/// Runs or sends what waits next, once nothing else runs: Harness would give a running turn whatever
+/// joins its session, at the price of another step.
+pub fn Session.advance(mut s: Session, mut app: App) {
+    let before = app.viewing()
+    // The Enter that waited for an attachment.
+    if app.takes_enter() {
+        match on_key(mut app, terminal.KEY_ENTER, 0, std.perf.now_ns()) {
+            .Some(.Send(text)) => { let _ = s.submit(mut app, text) },
+            .Some(.Shell(command)) => { app.turn_page(before); s.shell(mut app, command); return },
+            _ => (),
+        }
+    }
+    app.turn_page(before)
+    if s.first.len() > 0 && app.phase == .Ready && app.turn == .Idle && app.commands_known {
+        let text = std.mem.take(mut s.first)
+        if text.starts_with("!") || app.is_command(text) { app.give_back([text]); app.sync_menu() }
+        else { app.history.sent(Prompt.typed(text)); s.say(mut app, text, false) }
+    }
+    if app.phase != .Ready || app.turn != .Idle || app.compacting || s.moving != 0 || s.stop_pending || app.shell.running.is_some() || app.shell.waiting.len() == 0 { return }
+    if app.gone.len() > 0 && !app.shell.waiting[0].command { return }
+    let .Some(next) = app.shell.waiting.try_remove(0) else { return }
+    if !next.command { s.prompt(mut app, next.text, next.with, .Shown); return }
+    app.history.sent(Prompt.typed("!${next.text}"))
+    app.log.start_shell(s.count + 1, next.text)
+    s.run(mut app, next.text)
+}
+
+/// Runs a command of the user's, or of a plugin's if `app.shell.plugin`. Its number is the next one.
+priv fn Session.run(mut s: Session, mut app: App, command: str) {
+    let id = s.next()
+    app.shell.running = .Some(id)
+    app.shell.stopping = false
+    app.view.follow()
+    if s.opened.contains(s.id) { s.launch(app, id, command); return }
+    // A new session exists only once something is asked about it.
+    let request = s.next()
+    s.touching = .Some((request, id, command.clone()))
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":$request,\"method\":\"session/working-directory/get\",\"params\":{\"sessionId\":${quoted(s.id)}}}"
+    s.send(app, line)
+}
+
+priv fn Session.launch(mut s: Session, app: App, id: u64, command: str) { s.live(app, if app.shell.plugin { "command" } else { "shell" }, ",\"id\":\"$id\",\"command\":${quoted(command)}") }
+
+/// The session a command waited for is there, or why it is not.
+priv fn Session.touched(mut s: Session, mut app: App, id: u64, command: str, problem: str) {
+    let why = if problem.len() > 0 { problem.clone() } else if app.shell.stopping { "Stopped before it started" } else { "" }
+    if problem.len() == 0 { let open = s.id.clone(); s.opened.push(open) }
+    if why.len() == 0 { s.launch(app, id, command) }
+    else if app.shell.plugin && problem.len() == 0 {
+        app.plugin_ended(id, "")
+        // History has it too.
+        if app.draft.text.len() == 0 { app.give_back([command.clone()]) }
+        app.say(why, ACCENT)
+    }
+    else if app.shell.plugin { app.plugin_ended(id, "$why: $command") }
+    else { app.shell_ended(ShellRun { end: .Failed(why), ..ShellRun.new(id) }) }
+}
+
+priv fn Session.stop_shell(mut s: Session, mut app: App) {
+    let .Some(id) = app.shell.running else { return }
+    if app.shell.stopping || app.phase != .Ready { return }
+    app.shell.stopping = true
+    app.say("Stopping the command", WARN)
+    if s.touching.is_none() { s.live(app, "unshell", ",\"id\":\"$id\"") }
+}
+
+priv fn Session.prompt(mut s: Session, mut app: App, text: str, with: Vec<Staged>, how: How) {
+    if how == .Shown { app.log.user(with_names(text, with)) }
+    let n = s.next()
+    if how == .Steer {
+        let id = "${s.base}-m$n"
+        app.sent.push(Sent { request: n, id: id.clone(), text: text.clone(), how, with: [] })
+        s.live(app, "steer", ",\"id\":${quoted(id)},\"text\":${quoted(text)}")
+        return
+    }
+    let blocks = content_blocks(text, with)
+    let kept: Vec<Staged> = []
+    for one in with { kept.push(one.clone()) }
+    app.sent.push(Sent { request: n, id: "", text: text.clone(), how, with: move kept })
+    if app.turn == .Idle { app.turn = .Sent }
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":$n,\"method\":\"session/query\",\"params\":{\"sessionId\":${quoted(s.id)},\"contentBlocks\":$blocks}}"
+    s.send(app, line)
+}
+
+/// Runs one of dshblood's own commands: whether to quit, or nothing if it is not one.
+priv fn Session.command(mut s: Session, mut app: App, text: str) -> Option<bool> {
+    let space = std.bytes.find_byte(text, 0, text.len(), 32)
+    let name = text[0..space].clone()
+    let rest = text[space..text.len()].trim().clone()
+    if name == "/update-catalog" {
+        if rest.len() > 0 && rest != "rollback" && rest != "check" {
+            app.give_back([text.clone()])
+            app.say("Usage: /update-catalog [check|rollback]", WARN)
+            return .Some(false)
+        }
+        app.catalog_ask = .Some(match rest {
+            "rollback" => CatalogAction.Rollback,
+            "check" => CatalogAction.Check,
+            _ => CatalogAction.Update,
+        })
+        return .Some(false)
+    }
+    if name == "/queue" && rest == "clear" {
+        let n = app.drop_waiting()
+        // Harness has the others, and maybe some of an earlier run. Its answer counts them all.
+        s.recall(app, .Cancel(n))
+        return .Some(false)
+    }
+    if name == "/queue" && rest.len() > 0 {
+        s.say(mut app, rest, false)
+        return .Some(false)
+    }
+    if name == "/model" && rest.len() > 0 {
+        let cut = std.bytes.find_byte(rest, 0, rest.len(), 32)
+        let model = rest[0..cut].clone()
+        if !model.contains("/") && cut == rest.len() {
+            app.list.open(.Models, [], "Loading…")
+            app.list.query = model
+            s.live(app, "models", "")
+            return .Some(false)
+        }
+        if !model.contains("/") { app.say("Usage: /model [filter or provider/model [effort]]", WARN); return .Some(false) }
+        s.switch(mut app, Route { model, effort: rest[cut..rest.len()].trim().clone() }, .Asked)
+        return .Some(false)
+    }
+    if name == "/reasoning" && rest.len() > 0 {
+        // It is about the model that was asked for last, also if Harness has not agreed to it yet.
+        let model = if app.viewing() { app.route.model.clone() } else { s.newest().model }
+        s.switch(mut app, Route { model, effort: if rest == "default" { "" } else { rest } }, .Asked)
+        return .Some(false)
+    }
+    if name == "/permissions" || name == "/permission" {
+        if rest.len() > 0 { s.prompt(mut app, "/permission $rest", [], .Command); return .Some(false) }
+        if app.phase != .Ready { app.next_permission = false; app.say("Wait for Harness to be ready.", WARN); return .Some(false) }
+        if !app.next_permission { app.list.open(.Permissions, [], "Reading permission presets from Harness…") }
+        s.live(app, "permissions", "")
+        return .Some(false)
+    }
+    if name == "/cd" { s.move_to(mut app, rest); return .Some(false) }
+    if name == "/resume" && rest.len() > 0 {
+        if app.turn != .Idle { app.log.note(BUSY) } else { s.open(mut app, rest) }
+        return .Some(false)
+    }
+    if name == "/sessions" && rest.len() > 0 {
+        app.open_leaf("{\"page\":\"found\",\"query\":${quoted(rest)}}", "Session content matches · ${truncate(rest, 40)}")
+        return .Some(false)
+    }
+    if name == "/image" || name == "/attach" {
+        if rest.len() == 0 { app.say("Usage: $name <path>", WARN) } else { app.attach(if name == "/image" { "image" } else { "file" }, rest, s.folder) }
+        return .Some(false)
+    }
+    if name == "/providers" || name == "/provider" {
+        let cut = std.bytes.find_byte(rest, 0, rest.len(), 32)
+        let (id, act) = (rest[0..cut].clone(), rest[cut..rest.len()].trim().clone())
+        if act == "models" { app.list.open(.Models, [], "Loading…"); app.list.about = id.clone() }
+        else if act.len() == 0 {
+            // F5 asks again for the list that is open.
+            let query = if app.list.kind == .Providers && app.list.about == id { app.list.query.clone() } else { "" }
+            app.list.open(.Providers, [], "Loading providers from Harness…")
+            app.list.about = id.clone()
+            app.list.query = query
+        }
+        s.live(app, "providers", ",\"id\":${quoted(id)},\"act\":${quoted(act)}")
+        return .Some(false)
+    }
+    if app.command(name, rest) { return .Some(false) }
+    if rest.len() > 0 { return .None }
+    if name == "/quit" || name == "/exit" { return .Some(true) }
+    if name == "/model" || name == "/models" { app.list.open(.Models, [], "Loading…"); s.live(app, "models", "") }
+    else if name == "/skills" { app.list.open(.Skills, [], "Reading skills from Harness…"); s.skills(app) }
+    else if name == "/reasoning" { app.open_efforts() }
+    else if name == "/queue" { app.log.note("Write the prompt after it: /queue <text>. /queue clear cancels the ones that wait.") }
+    else if name == "/new" {
+        if app.turn != .Idle { app.log.note(BUSY); return .Some(false) }
+        if app.keeps_session() { app.give_back([text.clone()]); return .Some(false) }
+        if s.moving != 0 { app.say("The directory is changing · try again in a moment", WARN); return .Some(false) }
+        let id = "${s.base}-${s.next()}"
+        let cwd = s.cwd.clone()
+        s.enter(mut app, id, cwd)
+        app.whale.start()
+        s.live(app, "commands", "")
+    } else if name == "/sessions" || name == "/resume" {
+        if app.turn != .Idle { app.log.note(BUSY); return .Some(false) }
+        app.list.open(.Sessions, [], "Loading…")
+        app.listing = ""
+        s.live(app, "sessions", "")
+    } else { return .None }
+    .Some(false)
+}
+
+/// Asks for the skills, which depend on the folder.
+pub fn Session.skills(mut s: Session, app: App) { s.live(app, "skills", ",\"cwd\":${quoted(s.folder)}") }
+
+/// `/cd`: has Harness work in another folder. What is sent meanwhile waits.
+priv fn Session.move_to(mut s: Session, mut app: App, path: str) {
+    if path.len() == 0 { app.say("Usage: /cd <path>", WARN); return }
+    if app.phase != .Ready || app.turn != .Idle || app.shell.running.is_some() || s.moving != 0 {
+        app.give_back(["/cd $path"])
+        app.say("Wait for the session to settle before /cd · draft kept", WARN)
+        return
+    }
+    // Harness takes `~` for a name.
+    let to = if path == "~" || path.starts_with("~/") { "${s.home}${path[1..path.len()]}" } else { path }
+    s.moving = s.next()
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":${s.moving},\"method\":\"session/working-directory/set\",\"params\":{\"sessionId\":${quoted(s.id)},\"path\":${quoted(to)}}}"
+    s.send(app, line)
+}
+
+priv fn Session.moved(mut s: Session, mut app: App, cwd: str, problem: str) {
+    s.moving = 0
+    if problem.len() > 0 { app.log.error("Could not change directory: $problem · check the path and permissions, then retry /cd"); return }
+    if !s.opened.contains(s.id) { let open = s.id.clone(); s.opened.push(open) }
+    s.folder = cwd.clone()
+    app.cwd = short_path(cwd, s.home)
+    s.finding = 0
+    app.files = Files.new()
+    app.forget_skills()
+    app.log.set_folder(app.cwd)
+    app.log.note("Working directory: ${app.cwd}")
+    app.view.follow()
+}
+
+/// Goes to the session that was asked for at the start, now that Harness is there.
+priv fn Session.start(mut s: Session, mut app: App) {
+    match std.mem.replace(mut s.begin, .Fresh) {
+        .Fresh => (),
+        .Pick => { let _ = s.submit(mut app, "/resume") },
+        .Past(id) => s.open(mut app, id),
+        .Latest => { app.turn = .Opening; s.live(app, "latest", ",\"cwd\":${quoted(s.cwd)}") },
+    }
+}
+
+/// The id to come back to, if there is anything to come back to.
+pub fn Session.resumable(s: Session) -> Option<str> { if s.opened.contains(s.id) { .Some(s.id.clone()) } else { .None } }
+
+pub const BUSY: str = "Stop the running turn first."
+
+/// Shows another session from its beginning.
+priv fn Session.enter(mut s: Session, mut app: App, id: str, cwd: str) {
+    if app.leave_kid() { s.watch(app, "") }
+    app.close_paste(true)
+    app.close_review()
+    app.drop_voice()
+    // What waits was written for the session that goes, so it stays with that one's draft.
+    app.back_to_draft()
+    if app.shell.running is .Some(run) { s.live(app, "unshell", ",\"id\":\"$run\"") }
+    let unrun = app.leave_shell()
+    app.swap_draft(s.id, id, s.opened.contains(s.id))
+    if s.opened.contains(s.id) { app.before = s.id.clone() }
+    app.crew = Crew.new()
+    s.touching = .None
+    s.id = id.clone()
+    s.calls = []
+    s.listed = false
+    s.folder = cwd.clone()
+    s.moving = 0
+    s.finding = 0
+    s.undo = .None
+    s.compaction = ""
+    s.compacted = false
+    s.uncompacting = false
+    app.next_permission = false
+    app.panel = .None
+    app.files = Files.new()
+    app.forget_skills()
+    app.cwd = short_path(cwd, s.home)
+    app.session = id.clone()
+    app.facts = Facts.new()
+    app.whale.hide()
+    app.compacting = false
+    app.clear()
+    app.history.start()
+    app.sent = []
+    app.report_unrun(unrun)
+    app.asks = []
+    app.inquiries = []
+    app.tokens_in = 0
+    app.tokens_out = 0
+    s.stop_pending = false
+    s.stop_sent = false
+    s.recalling = .None
+}
+
+/// Opens a past session. The one on screen stays until Harness has the other.
+pub fn Session.open(mut s: Session, mut app: App, id: str) {
+    let cwd = ""
+    for c in app.sessions { if c.id == id { cwd = c.cwd.clone() } }
+    if id == s.id { app.say("That is the current session", ACCENT); return }
+    if app.turn != .Idle || app.phase != .Ready || app.keeps_session() { return }
+    if s.moving != 0 { app.say("The directory is changing · try again in a moment", WARN); return }
+    app.turn = .Opening
+    s.wanted = id.clone()
+    s.wanted_cwd = cwd
+    s.carry = app.shell.running.is_none()
+    // The session keeps the model it was last used with.
+    s.live(app, "route", ",\"wanted\":${quoted(id)}")
+}
+
+/// Loads the wanted session, now that its model is settled.
+priv fn Session.load(mut s: Session, mut app: App) {
+    let id = s.wanted.clone()
+    if s.opened.contains(id) { s.show_past(mut app); return }
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":$RESUME,\"method\":\"session/resume\",\"params\":{\"sessionId\":${quoted(id)}}}"
+    s.send(app, line)
+}
+
+priv fn Session.show_past(mut s: Session, mut app: App) {
+    let (id, cwd) = (s.wanted.clone(), s.wanted_cwd.clone())
+    let waits = if s.carry { std.mem.take(mut app.shell.waiting) } else { [] }
+    s.enter(mut app, id, cwd)
+    app.shell.waiting = move waits
+    app.log.note("Resumed this session.")
+    if cwd.len() > 0 { app.log.note("Working directory: ${app.cwd}") }
+    s.live(app, "history", "")
+}
+
+/// Asks Harness to use another model or level. Nothing changes until it agrees.
+priv fn Session.switch(mut s: Session, mut app: App, move to: Route, why: Switching) {
+    if why == .Asked && app.viewing() { s.live(app, "kid-model", ",\"child\":${quoted(app.viewed())},${to.fields()}"); return }
+    let id = s.next()
+    let line = s.initialize_line("$id", to)
+    s.pending.push(PendingRoute { id, route: to, why })
+    s.send(app, line)
+}
+
+/// The route asked for last, whether or not Harness has agreed to it.
+priv fn Session.newest(s: Session) -> Route {
+    let n = s.pending.len()
+    if n > 0 { s.pending[n - 1].route.clone_of() } else { s.route.clone_of() }
+}
+
+/// Harness takes `initialize` again: it checks the model and uses it for every session it opens later.
+priv fn Session.initialize_line(s: Session, id: str, route: Route) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"initialize\",\"params\":{\"cwd\":${quoted(s.cwd)},${route.fields()},\"approvalRequests\":true,\"capabilities\":{\"userQuestions\":true}}}"
+}
+
+priv fn Session.switched(mut s: Session, mut app: App, done: PendingRoute, problem: str) {
+    let route = done.route
+    let opening = done.why == .Opens
+    if problem.len() > 0 {
+        // A past session's model may be gone; the session still opens, on the model in use.
+        app.log.error("Cannot use ${route.model}. $problem")
+    } else {
+        if !opening {
+            if route.model != s.route.model { app.say("Model: ${route.model}", ACCENT) }
+            else { app.say("Reasoning: ${if route.effort.len() > 0 { route.effort } else { "provider default" }}", ACCENT) }
+            if app.cycling { app.flash_until = std.perf.now_ns() + FLASH_NS }
+        }
+        let told = s.next()
+        s.undo = if done.why == .Asked { .Some(Undo { id: told, route: s.route.clone_of(), gone: app.gone.clone() }) } else { .None }
+        // Another level does not bring a model back.
+        if route.model != app.gone { app.gone = "" }
+        if route.model != s.route.model { app.model_window = 0 }
+        s.route = route.clone_of()
+        app.route = s.route.clone_of()
+        app.efforts = []
+        s.live(app, "efforts", ",${s.route.fields()}")
+        // A session that is open has its own setting; it changes from its next step.
+        if !opening { s.live(app, "model", ",\"id\":\"$told\",${s.route.fields()}") }
+    }
+    if opening && app.turn == .Opening { s.load(mut app) }
+}
+
+/// Stops the running turn. Messages it has not taken come back to the draft.
+pub fn Session.stop(mut s: Session, mut app: App) {
+    if app.compacting && app.turn != .Running && app.turn != .Stopping { s.uncompacting = true; s.live(app, "uncompact", ""); return }
+    if app.turn != .Running && app.turn != .Sent { s.stop_shell(mut app) }
+    if app.phase != .Ready || (app.turn != .Running && app.turn != .Sent) { return }
+    // They go on, and each result starts a new turn, so this is not the end of it.
+    let count = app.crew.count()
+    if count.len() > 0 { app.say("Main agent stopped · $count still running and will report back", WARN) }
+    app.turn = .Stopping
+    // It brings back what waits, too.
+    s.recalling = .None
+    s.stop_pending = true
+    s.stop_sent = false
+    s.flush_stop(mut app)
+}
+
+/// Sends the stop once every prompt request has its Harness-assigned id, so none is missed.
+priv fn Session.flush_stop(mut s: Session, mut app: App) {
+    s.flush_recall(app)
+    if !s.stop_pending || s.stop_sent || app.phase != .Ready { return }
+    for one in app.sent { if one.id.len() == 0 { return } }
+    s.stop_pending = false
+    s.stop_sent = true
+    s.live(app, "stop", ",\"waiting\":[${named(app)}]")
+}
+
+/// The ids of the messages Harness may still have waiting, as JSON.
+priv fn named(app: App) -> str {
+    let out = ""
+    for one in app.sent {
+        if one.id.len() == 0 { continue }
+        if out.len() > 0 { out.push(",") }
+        out.push(quoted(one.id))
+    }
+    out
+}
+
+/// Asks for the prompts that wait: to edit them, or to cancel them.
+pub fn Session.recall(mut s: Session, app: App, why: Recall) {
+    s.recalling = .Some(why)
+    s.flush_recall(app)
+}
+
+/// Asks once Harness has named every prompt that waits, so none stays behind and runs.
+priv fn Session.flush_recall(mut s: Session, app: App) {
+    let .Some(why) = s.recalling else { return }
+    for one in app.sent { if one.id.len() == 0 && one.how == .Queued { return } }
+    let more = match why { .Edit => "\"edit\"", .Cancel(n) => "\"cancel\",\"cleared\":$n" }
+    s.live(app, "recall", ",\"waiting\":[${named(app)}],\"why\":$more")
+    s.recalling = .None
+}
+
+/// Asks for the files that match what follows an `@`.
+pub fn Session.files(mut s: Session, app: App, query: str) {
+    s.finding = s.next()
+    s.live(app, "files", ",\"id\":\"${s.finding}\",\"query\":${quoted(query)},\"cwd\":${quoted(s.folder)}")
+}
+
+/// The files Harness found, or why it did not. An answer to a question that no longer stands is dropped.
+priv fn Session.found(mut s: Session, mut app: App, params: std.json.Cursor, problem: str) fails { std.json.Bad } {
+    if s.finding == 0 || params.str_or("id", "")? != "${s.finding}" { return }
+    s.finding = 0
+    let read = try { Option.Some(files_in(params)?) } catch { std.json.Bad { .. } => .None }
+    let why = if read.is_none() { "Harness's answer cannot be read" } else { problem }
+    app.found_files(read ?? [], why)
+    if app.want_files() is .Some(query) { s.files(app, query) }
+}
+
+priv fn files_in(params: std.json.Cursor) -> Vec<FileMatch> fails { std.json.Bad } {
+    let files: Vec<FileMatch> = []
+    if params.get_field("files")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(one) { files.push(FileMatch { path: one.str_or("path", "")?, folder: one.bool_or("folder", false)? }) }
+    }
+    files
+}
+
+/// Harness gave these back, and why they were asked for.
+priv fn returned(mut app: App, params: std.json.Cursor) fails { std.json.Bad } {
+    let ids: Vec<str> = []
+    if params.get_field("ids")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(one) { ids.push(one.as_str()?) }
+    }
+    let texts = app.untaken(ids)
+    let why = params.str_or("why", "")?
+    let n = texts.len() + params.u64_or("others", 0)?
+    let what = "$n queued ${if n == 1 { "prompt" } else { "prompts" }}"
+    if why == "cancel" { app.say(if n == 0 { "No queued prompts" } else { "Cleared $what" }, ACCENT); return }
+    app.give_back(texts)
+    if why == "edit" { app.say(if n == 0 { "No queued prompt can be edited" } else { "Editing $what" }, ACCENT) }
+}
+
+/// Replies to a request of Harness's with `result`, which is JSON.
+pub fn Session.answer(mut s: Session, id: str, result: str) {
+    s.out.push("{\"jsonrpc\":\"2.0\",\"id\":${quoted(id)},\"result\":$result}")
+}
+
+priv fn Session.lose(mut s: Session, mut app: App, why: str) {
+    if app.phase == .Lost { return }
+    s.pending = []
+    s.undo = .None
+    s.behind = false
+    s.moving = 0
+    s.uncompacting = false
+    app.cycling = false
+    app.next_permission = false
+    let _ = app.leave_kid()
+    app.crew = Crew.new()
+    app.board = Board.new()
+    app.setup = Setup.new()
+    app.review = Review.new()
+    app.whale.hide()
+    app.forget_reading()
+    app.asked = .None
+    app.jobs = 0
+    app.schedules = 0
+    app.phase = .Lost
+    app.compacting = false
+    app.panel = .None
+    app.turn = .Idle
+    app.asks = []
+    app.inquiries = []
+    app.list.close()
+    s.stop_pending = false
+    s.stop_sent = false
+    s.recalling = .None
+    s.out = []
+    let unrun = app.leave_shell()
+    s.touching = .None
+    // What Harness never took goes back to the draft, so nothing typed is lost.
+    let lost: Vec<str> = []
+    if s.first.len() > 0 { lost.push(std.mem.take(mut s.first)) }
+    let with: Vec<Staged> = []
+    for one in std.mem.take(mut app.sent) { for a in one.with { with.push(a.clone()) }; if one.how != .Shown { lost.push(one.text.clone()) } }
+    app.restage(with)
+    app.give_back(lost)
+    app.log.end_stream()
+    app.report_unrun(unrun)
+    app.log.error(why)
+}
+
+/// Harness is gone.
+pub fn Session.closed(mut s: Session, mut app: App, words: str) {
+    let when = if app.phase == .Starting { "Harness did not start." } else { "Harness stopped." }
+    let advice = if app.phase != .Starting { "" }
+        else if words.contains("env: node:") || words.contains("env: ‘node’:") { "Harness needs Node.js ^24.22.3 or >=26.13.1 on your PATH." }
+        else if words.len() == 0 { "It ended without a message. Check that `node --version` is ^24.22.3 or >=26.13.1." }
+        else if words.contains("env: ") && words.contains("No such file or directory") { "Is DeepSeek Harness installed? Install its Desktop app or `dsh`, or name the command with --dsh PATH." }
+        else { "" }
+    s.lose(mut app, if words.len() > 0 { "$when $words" } else { when })
+    if advice.len() > 0 { app.log.note(advice) }
+}
+
+priv fn Session.initialize(mut s: Session, mut app: App, params: std.json.Cursor) fails { std.json.Bad } {
+    s.fallback = Route.read(params)?
+    if s.route.model.len() == 0 { s.route = s.fallback.clone_of() }
+    app.route = s.route.clone_of()
+    let line = s.initialize_line(INITIALIZE, s.route)
+    s.out.push(line)
+}
+
+/// The reply to one of our requests.
+priv fn Session.reply(mut s: Session, mut app: App, id: str, frame: std.json.Cursor) fails { std.json.Bad } {
+    let problem = if frame.get_field("error")? is .Some(e) { e.str_or("message", "unknown error")? } else { "" }
+    if id == INITIALIZE {
+        if problem.len() > 0 && s.optional {
+            s.optional = false
+            app.log.note("${s.route.model}, dshrs's model, is not available here. Using ${s.fallback.model}.")
+            s.route = s.fallback.clone_of()
+            app.route = s.route.clone_of()
+            let line = s.initialize_line(INITIALIZE, s.route)
+            s.out.push(line)
+            return
+        }
+        if problem.len() > 0 { s.lose(mut app, "Harness did not start. $problem"); return }
+        app.phase = .Ready
+        app.session = s.id.clone()
+        for line in std.mem.take(mut s.held) { s.out.push(line.clone()) }
+        s.live(app, "commands", "")
+        s.live(app, "efforts", ",${s.route.fields()}")
+        s.start(mut app)
+        return
+    }
+    if id == RESUME {
+        if app.turn != .Opening { return }
+        if problem.len() > 0 {
+            app.turn = .Idle
+            app.review.after = ""
+            // What was meant for it must not go to this one.
+            if s.carry { let unrun = app.leave_shell(); app.report_unrun(unrun) }
+            app.log.error("Cannot open that session. $problem")
+        } else {
+            let now_open = s.wanted.clone()
+            s.opened.push(now_open)
+            s.show_past(mut app)
+        }
+        return
+    }
+    let n = std.num.parse_u64(id) ?? 0
+    if n != 0 && n == s.moving {
+        let cwd = if frame.get_field("result")? is .Some(r) { r.str_or("cwd", "")? } else { "" }
+        s.moved(mut app, cwd, if problem.len() > 0 || cwd.len() > 0 { problem } else { "Harness did not report the session directory" })
+        return
+    }
+    if s.touching is .Some((request, _, _)) && request == n && std.mem.take(mut s.touching) is .Some((_, run, command)) {
+        s.touched(mut app, run, command, problem)
+        return
+    }
+    for i in 0..s.pending.len() {
+        if s.pending[i].id != n { continue }
+        let .Some(pending) = s.pending.try_remove(i) else { return }
+        if n > s.routed {
+            if problem.len() == 0 { s.routed = n; s.behind = false }
+            s.switched(mut app, pending, problem)
+        // One that was overtaken changes nothing, but a session may wait for it.
+        } else if pending.why == .Opens && app.turn == .Opening { s.load(mut app) }
+        if s.behind && s.pending.len() == 0 { s.behind = false; let back = s.route.clone_of(); s.switch(mut app, back, .Back) }
+        if s.pending.len() == 0 { app.cycling = false }
+        return
+    }
+    // The message may have come before the reply that names it.
+    let .Some(i) = app.sent_as(n, "") else { return }
+    if problem.len() > 0 {
+        app.log.error("Harness refused the prompt. $problem")
+    } else if frame.get_field("result")? is .Some(r) && r.str_or("kind", "prompt")? == "prompt" {
+        app.sent[i].id = r.str_or("messageId", "")?
+        s.flush_stop(mut app)
+        return
+    }
+    // Refused, or a command, which is not echoed as a message.
+    if app.sent.try_remove(i) is .Some(one) { app.restage(one.with) }
+    if app.turn == .Sent { app.turn = .Idle }
+    s.flush_stop(mut app)
+}
+
+priv fn Session.approval(mut s: Session, mut app: App, id: str, params: std.json.Cursor) fails { std.json.Bad } {
+    let call = params.str_or("callId", "")?
+    let of_session = params.str_or("sessionId", "")?
+    let child = of_session != s.id
+    let arguments = Option<str>.None
+    // Two open calls under one id: which of them is asked about cannot be told, so neither is shown.
+    let matches: u64 = 0
+    for c in s.calls { if c.id == call && c.session == of_session { arguments = .Some(c.arguments.clone()); matches += 1 } }
+    if matches > 1 { arguments = .None }
+    let of = Request {
+        id: id.clone(), call, tool: params.str_or("toolName", "tool")?, reason: params.str_or("reason", "")?, session: of_session.clone(),
+    }
+    app.help = false
+    app.asks.push(Ask.new(move of, arguments, child))
+}
+
+priv fn Session.event(mut s: Session, mut app: App, event: std.json.Cursor) fails { std.json.Bad } {
+    let kind = event.str_or("type", "")?
+    let .Some(data) = event.get_field("data")? else { return }
+    if kind == "user/message" {
+        // Harness adds messages of its own; only the user's are shown.
+        let .Some(source) = data.get_field("source")? else { return }
+        let from = source.str_or("kind", "")?
+        if from == "user-shell" && app.turn == .Opening {
+            let run = ShellRun.read(s.next(), second_text(data)?, source)?
+            let command = source.str_or("command", "")?
+            app.log.start_shell(run.id, command)
+            app.log.end_shell(run)
+            app.replayed("!$command", true)
+        }
+        if from == "subagent-settled" { settled_note(mut app, s.id, source)?; return }
+        if from != "user" { return }
+        let id = data.str_or("id", "")?
+        let known = app.sent_as(0, id)
+        if known.is_none() { known = app.sent_as(0, "") }
+        let how = if known is .Some(i) && app.sent.try_remove(i) is .Some(one) { one.how } else { How.Queued }
+        // It may have been the last one a stop waited for.
+        s.flush_stop(mut app)
+        if how == .Shown { return }
+        let text = user_text(data)?
+        if app.turn == .Opening { app.replayed(text, false) }
+        if how == .Steer { app.log.steer(text) } else { app.log.user(text) }
+        return
+    }
+    if kind == "turn/start" {
+        // A stop that still waits for the ids is about this turn too.
+        app.turn = if s.stop_pending { .Stopping } else { .Running }
+        // A call that comes with it is timed from its arrival, not from the next frame.
+        app.log.set_live(true)
+        app.log.begin_turn()
+        if !s.listed { s.listed = true; s.live(app, "commands", "") }
+        if !s.opened.contains(s.id) { let id = s.id.clone(); s.opened.push(id) }
+    }
+    if kind == "plan/mode" { app.plan_mode(data.bool_or("active", false)?); return }
+    let compaction = if kind.starts_with("compaction/") { data.str_or("compactionId", "")? } else { "" }
+    if kind == "compaction/start" { app.compacting = true; s.compaction = compaction.clone(); s.compacted = false; s.uncompacting = false }
+    if kind == "compaction/summary" && (!app.compacting || s.compaction == compaction) { s.compaction = compaction.clone(); s.compacted = true }
+    if kind == "compaction/end" {
+        // The end of another one says nothing about the one under way.
+        if app.compacting && s.compaction != compaction { return }
+        if s.compaction != compaction { s.compacted = false }
+        app.compacting = false
+        let stopped = s.uncompacting || app.turn == .Stopping
+        s.uncompacting = false
+        // A command reports the end itself.
+        if data.str_or("sourceCommandId", "")?.len() > 0 { s.compacted = false; return }
+        let why = if data.get_field("error")? is .Some(e) { if e.kind()? == .Str { e.as_str()? } else { e.str_or("message", "unknown error")? } } else { "" }
+        if why.len() > 0 && stopped { app.log.note("Compaction stopped") }
+        else if why.len() > 0 { app.log.error("Compaction failed: $why") }
+        // Only the latest events are read again, so its summary may be further back.
+        else if !s.compacted && app.turn == .Opening { app.log.note("Compaction ended") }
+        else { app.log.note(if s.compacted { "✓ Context compacted" } else { "Compaction ended without a recorded summary" }) }
+        s.compacted = false
+        return
+    }
+    if kind == "llm/retry-started" { app.log.note("Retrying the model request…") }
+    if kind == "goal/change" && data.get_field("goal")? is .Some(goal) && goal.kind()? == .Object {
+        let objective = goal.str_or("objective", "")?
+        if objective.len() > 0 { app.log.note("Goal: $objective") }
+    }
+    if kind == "tool/call" {
+        let (id, arguments) = app.tool_call(data)?
+        s.calls.push(OpenCall { session: s.id.clone(), id, arguments })
+        return
+    }
+    if kind == "tool/result" {
+        if app.tool_result(data)? is .Some(id) {
+            s.calls.retain(|c| c.id != id || c.session != s.id)
+            app.asks.retain(|a| a.of.session != s.id || a.of.call != id)
+        }
+        return
+    }
+    if kind == "turn/end" { s.calls.retain(|c| c.session != s.id); app.asks.retain(|a| a.of.session != s.id); app.inquiries.retain(|q| q.session != s.id) }
+    app.event(kind, data)?
+}
+
+/// A message from another agent without what Harness adds for the model: who sent it, and how a task's
+/// answer is delivered.
+priv fn told_text(data: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(all) = data.get_field("content")? else { return "" }
+    let out: Vec<str> = []
+    while all.next_elem()? is .Some(part) {
+        let text = part.str_or("text", "")?
+        if out.len() == 0 && text.starts_with("Agent ") && text.ends_with(" sent a message: ") { continue }
+        if out.len() > 0 && text.starts_with("Your final answer is delivered automatically") { continue }
+        if text.len() > 0 { out.push(text) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Harness's words for the end of a subagent, under the name the user knows.
+priv fn renamed(app: App, main: str, id: str, said: str) -> str {
+    let words = said.split(" ")
+    let name = app.crew_name(main, id)
+    if !said.starts_with("Background subagent ") || words.len() < 4 || name == OTHER_AGENT { return said.clone() }
+    let rest = said[21 + words[2].len()..said.len()].clone()
+    // What it can still be sent is advice to the main agent.
+    if rest.starts_with("finished") { "$name finished" } else { "$name $rest" }
+}
+
+priv fn settled_note(mut app: App, main: str, source: std.json.Cursor) fails { std.json.Bad } {
+    let reason = source.str_or("stopReason", "")?
+    let said = renamed(app, main, source.str_or("senderSessionId", "")?, source.str_or("summary", "")?)
+    app.log.settled_kid(if reason == "completed" { ENDED_WELL } else if reason == "aborted" { ENDED_STOPPED } else { 0 }, if said.trim().len() > 0 { said } else { "Subagent settled." })
+}
+
+/// What a subagent did. The calls are kept for an approval, and what the open one did is shown.
+priv fn Session.kid_event(mut s: Session, mut app: App, kid: str, event: std.json.Cursor, past: bool) fails { std.json.Bad } {
+    let kind = event.str_or("type", "")?
+    let .Some(data) = event.get_field("data")? else { return }
+    if !past {
+        if kind == "tool/call" { s.calls.push(OpenCall { session: kid.clone(), id: data.str_or("callId", "")?, arguments: data.str_or("arguments", "")? }) }
+        if kind == "tool/result" && data.get_field("message")? is .Some(m) {
+            let done = m.str_or("toolCallId", "")?
+            s.calls.retain(|c| c.id != done || c.session != kid)
+            app.asks.retain(|a| a.of.session != kid || a.of.call != done)
+        }
+        if kind == "turn/end" { s.calls.retain(|c| c.session != kid); app.asks.retain(|a| a.of.session != kid); app.inquiries.retain(|q| q.session != kid) }
+    }
+    // Until its past was read, that is where this will be.
+    if !app.viewing() || app.viewed() != kid || (app.turn == .Opening && !past) { return }
+    if kind == "user/message" {
+        let .Some(source) = data.get_field("source")? else { return }
+        let from = source.str_or("kind", "")?
+        if from == "subagent-settled" { settled_note(mut app, s.id, source)?; return }
+        if from == "agent-message" {
+            let who = app.crew_name(s.id, source.str_or("senderSessionId", "")?)
+            app.log.told(who, told_text(data)?)
+            return
+        }
+        if from != "user" { return }
+        let text = user_text(data)?
+        let sent = app.sent_as(0, data.str_or("id", "")?)
+        // It may come before the answer that names it.
+        if sent.is_none() { for i in 0..app.sent.len() { if app.sent[i].id.len() == 0 && app.sent[i].text.trim() == text.trim() { sent = .Some(i); break } } }
+        if sent is .Some(i) { let _ = app.sent.try_remove(i) }
+        app.log.user(text)
+        return
+    }
+    if kind == "turn/start" { app.turn = .Running; app.log.set_live(true); app.log.begin_turn() }
+    if kind == "turn/end" && !past { app.turn = .Idle }
+    app.event(kind, data)?
+}
+
+/// Of a command's message, the second part is what it wrote.
+priv fn second_text(data: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(all) = data.get_field("content")? else { return "" }
+    let _ = all.next_elem()?
+    if all.next_elem()? is .Some(part) { part.str_or("text", "")? } else { "" }
+}
+
+/// What a list of ours says about one past session.
+pub struct Past { id: str, cwd: str }
+
+/// `just now`, `5m ago`, `3h ago`, `12d ago`.
+priv fn ago(seconds: u64) -> str {
+    if seconds < 60 { return "just now" }
+    if seconds < 3600 { return "${seconds / 60}m ago" }
+    if seconds < 86_400 { return "${seconds / 3600}h ago" }
+    "${seconds / 86_400}d ago"
+}
+
+priv fn Session.past(mut s: Session, mut app: App, params: std.json.Cursor) fails { std.json.Bad } {
+    // The list may have been closed while Harness was reading.
+    if app.list.kind != .Sessions { return }
+    let under = params.str_or("under", "")?
+    // Or something else asked for since.
+    if under != app.listing { return }
+    let choices: Vec<Choice> = []
+    let unread: Vec<Title> = []
+    if under.len() == 0 { app.sessions = [] }
+    if params.get_field("sessions")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(one) {
+            let id = one.str_or("id", "")?
+            let cwd = one.str_or("cwd", "")?
+            let age = ago(one.u64_or("age", 0)?)
+            let title = one.str_or("title", "")?.replace("\n", " ")
+            unread.push(if title.len() > 0 { .Old } else { .None })
+            choices.push(Choice {
+                value: id.clone(), label: if title.len() > 0 { title } else { "Untitled · $id" }, mark: if id == s.id { "✓ current" } else { "" },
+                detail: "$age · ${short_path(cwd, s.home)}",
+            })
+            if under.len() == 0 { app.sessions.push(Past { id, cwd }) }
+        }
+    }
+    let total = params.u64_or("total", choices.len())?
+    app.list.open(.Sessions, move choices, if under.len() > 0 { "No subagents listed for this session" } else { "No past sessions" })
+    app.list.titles = move unread
+    app.list.about = under.clone()
+    let kids = params.u64_or("kids", 0)?
+    if under.len() > 0 { app.list.note = params.str_or("name", under)? }
+    else {
+        if kids > 0 { app.list.note = " · $kids ${if kids == 1 { "subagent" } else { "subagents" }}" }
+        // Enter goes back and forth between two sessions.
+        for i in 0..app.list.items.len() { if app.list.items[i].value != s.id { app.list.at = i; break } }
+        if app.before != s.id { app.list.select(app.before) }
+        app.list.select(params.str_or("select", "")?)
+    }
+    if total > app.list.total { app.list.total = total }
+}
+
+priv fn native_commands(params: std.json.Cursor) -> Vec<Choice> fails { std.json.Bad } {
+    let native: Vec<Choice> = []
+    if params.get_field("commands")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(one) {
+            let name = "/${one.str_or("name", "")?}"
+            native.push(Choice.command(name, one.str_or("description", "")?.split("\n")[0]))
+        }
+    }
+    native
+}
+
+priv fn skill_choices(params: std.json.Cursor) -> Vec<Choice> fails { std.json.Bad } {
+    let out: Vec<Choice> = []
+    if params.get_field("skills")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(one) { out.push(Choice.command("/${one.str_or("name", "")?}", one.str_or("about", "")?)) }
+    }
+    out
+}
+
+/// Something asked of the plugin did not work.
+priv fn Session.failed(mut s: Session, mut app: App, params: std.json.Cursor) fails { std.json.Bad } {
+    let about = params.str_or("about", "")?
+    let why = params.str_or("message", "")?
+    if about == "live/steer" {
+        let texts = app.untaken([params.str_or("id", "")?])
+        app.give_back(texts)
+        app.log.error("Harness did not take the message. $why")
+    } else if about == "live/watch" {
+        if app.kid is .Some(_) && params.str_or("id", "")? == "${s.watching}" {
+            app.turn_page(true)
+            app.turn = .Idle
+            app.turn_page(false)
+            app.kid_problem(why)
+        }
+    } else if about == "live/tell" {
+        let child = params.str_or("child", "")?
+        let n = std.num.parse_u64(params.str_or("id", "")?) ?? 0
+        let back = "text kept in history (Ctrl+R)"
+        if app.viewed() == child {
+            app.turn_page(true)
+            if app.sent_as(n, "") is .Some(i) && app.sent.try_remove(i) is .Some(one) { app.give_back([one.text.clone()]); back = "text is back in the prompt" }
+            app.turn_page(false)
+        } else if app.desk_told(child, n, "") { back = "text is back in the prompt of ${app.crew_name(s.id, child)}" }
+        app.say("Not sent: $why · $back", BAD)
+    } else if about == "live/halt" {
+        let kid = params.str_or("child", "")?
+        app.crew.stopping.retain(|one| one != kid)
+        app.say("Could not stop the subagent: $why", BAD)
+    } else if about == "live/kid-model" {
+        app.cycling = false
+        app.say("Could not change the model: $why", BAD)
+    } else if about == "live/voice" {
+        app.end_voice(why)
+    } else if about == "live/history" {
+        app.review.after = ""
+        app.turn = .Idle
+        app.log.error("Cannot read the earlier messages. $why")
+    } else if about == "live/route" {
+        if app.turn == .Opening { s.load(mut app) }
+    } else if about == "live/shell" {
+        app.shell_ended(ShellRun { end: .Failed(why), ..ShellRun.new(std.num.parse_u64(params.str_or("id", "")?) ?? 0) })
+    } else if about == "live/command" {
+        app.plugin_ended(std.num.parse_u64(params.str_or("id", "")?) ?? 0, why)
+    } else if about == "live/settings" || about == "live/set" {
+        app.setup_failed(why)
+    } else if about == "live/act" {
+        app.acted("It did not work: $why", true)
+    } else if about == "live/work" || about == "live/fold" {
+        if app.board.up { app.acted("Harness could not show all of the work: $why", true) }
+    } else if about == "live/files" {
+        app.face()
+        s.found(mut app, params, why)?
+    } else if about == "live/recall" {
+        app.say("Could not take back the queued prompts: $why", BAD)
+    } else if about == "live/uncompact" {
+        // Its end still comes if it goes on.
+        s.uncompacting = false
+        app.compacting = false
+        app.say("Could not stop compacting: $why", WARN)
+    } else if about == "live/latest" {
+        app.turn = .Idle
+        // What was meant for it must not go to this one.
+        let unrun = app.leave_shell()
+        app.report_unrun(unrun)
+        app.log.error("Cannot find the last session. $why")
+    } else if about == "live/skills" {
+        // Without skills the menu still lists every command.
+        if app.skills_are == .Unread { app.skills_are = .Failed }
+        if app.list.kind == .Skills { app.list.empty = "Could not read the skills: $why" }
+    } else if about == "live/commands" {
+        // Harness's own are not in the menu then, and prompts need not wait for them.
+        app.commands_known = true
+        app.log.error("Cannot list the commands. $why")
+    } else if about == "live/models" {
+        if app.list.kind == .Models { app.list.close() }
+        app.log.error("Cannot list the models. $why")
+    } else if about == "live/titles" {
+        if params.str_or("id", "")? == "${app.list.reading}" { app.list.reading = 0 }
+    } else if about == "live/model" {
+        app.log.error("Cannot change the model. $why")
+        // The open session still has the one before, unless there was another switch since.
+        let last = if s.undo is .Some(u) { params.str_or("id", "")? == "${u.id}" } else { false }
+        if last && std.mem.take(mut s.undo) is .Some(before) {
+            app.gone = before.gone.clone()
+            if s.pending.len() == 0 { s.switch(mut app, before.route, .Back); return }
+            // Harness is only told if the switch on its way fails too.
+            s.route = before.route.clone_of()
+            app.route = s.route.clone_of()
+            s.behind = true
+        }
+    } else if about == "live/providers" {
+        if app.list.kind == .Providers || app.list.kind == .Models { app.list.close() }
+        app.log.error("Harness could not do that for the provider. $why")
+    } else if about == "live/sessions" {
+        if app.list.kind == .Sessions { app.list.close() }
+        app.log.error("Cannot list the sessions. $why")
+    } else if about == "live/permissions" {
+        app.next_permission = false
+        if app.list.kind == .Permissions { app.list.close() }
+        app.say("Could not read permission presets: $why", WARN)
+    } else if about == "live/stop" {
+        if app.turn == .Stopping { app.turn = .Sent }
+        s.stop_pending = false
+        s.stop_sent = false
+        app.log.error("Cannot stop the turn. $why")
+    }
+}
+
+/// `Preparing Read File… · 2.1 KB`.
+priv fn preparing(name: str, bytes: u64) -> str {
+    let label = label_of(name)
+    let size = if bytes == 0 { "" } else if bytes < 1024 { " · $bytes B" } else {
+        let (unit, sign): (u64, str) = if bytes < 1_048_576 { (1024, "KB") } else { (1_048_576, "MB") }
+        let tenths = rounded(bytes * 10, unit)
+        " · ${tenths / 10}.${tenths % 10} $sign"
+    }
+    "Preparing ${if label.len() > 0 { label } else { "tool call" }}…$size"
+}
+
+/// What Harness or the plugin says about a subagent, with its page turned to if it is open.
+priv fn Session.kid_line(mut s: Session, mut app: App, kid: str, method: str, params: std.json.Cursor) fails { std.json.Bad } {
+    if method == "session.event" { if params.get_field("event")? is .Some(event) { s.kid_event(mut app, kid, event, false)? }; return }
+    if method == "live/told" && !app.viewing() { let _ = app.desk_told(kid, std.num.parse_u64(params.str_or("id", "")?) ?? 0, params.str_or("messageId", "")?); return }
+    if !app.viewing() { return }
+    // The same subagent may have been left and opened again meanwhile.
+    if one_of(method, ["live/past", "live/watching", "live/watched"]) && params.str_or("id", "")? != "${s.watching}" { return }
+    if method == "live/past" { if params.get_field("event")? is .Some(event) { s.kid_event(mut app, kid, event, true)? } }
+    else if method == "live/watching" {
+        if params.bool_or("copied", false)? { app.log.note("This subagent started with a copy of its parent's conversation, which is not repeated here.") }
+        if params.bool_or("more", false)? { app.log.note("Earlier messages are not shown.") }
+    }
+    else if method == "live/watched" {
+        app.turn = if params.bool_or("running", false)? { .Running } else { .Idle }
+        app.route = Route.read(params)?
+        app.seen = app.log.arrived
+        app.view.follow()
+        s.live(app, "efforts", ",${app.route.fields()}")
+    }
+    else if method == "live/kid-model" {
+        let before = app.route.model.clone()
+        app.route = Route.read(params)?
+        app.say(if app.route.model != before { "Model: ${app.route.model}" } else { "Reasoning: ${if app.route.effort.len() > 0 { app.route.effort } else { "provider default" }}" }, ACCENT)
+        if app.cycling { app.flash_until = std.perf.now_ns() + FLASH_NS; app.cycling = false }
+        if app.route.model != before { s.live(app, "efforts", ",${app.route.fields()}") }
+    }
+    else if method == "live/told" {
+        if app.sent_as(std.num.parse_u64(params.str_or("id", "")?) ?? 0, "") is .Some(i) { app.sent[i].id = params.str_or("messageId", "")? }
+    }
+    else if app.turn == .Opening { return }
+    else if method == "live/facts" { if params.get_field("facts")? is .Some(facts) { app.learn(Facts.read(facts)?, params.bool_or("quiet", false)?) } }
+    else if method == "live/text" { app.act.output = .Text; app.log.stream(params.u64_or("block", 0)?, params.str_or("text", "")?) }
+    else if method == "live/thought" { app.act.output = .Thought; app.log.think(params.u64_or("block", 0)?, params.str_or("text", "")?) }
+    else if method == "live/tool" { app.act.output = .Tool; app.log.prepare(preparing(params.str_or("name", "")?, params.u64_or("bytes", 0)?)) }
+}
+
+/// Takes one line from Harness. It is about the main agent, unless it names the subagent that is open or
+/// answers something on screen. Whatever page it turns to, the next line finds the main agent's.
+pub fn Session.line(mut s: Session, mut app: App, line: [u8]) fails { std.json.Bad } {
+    app.turn_page(false)
+    let done: Result<(), std.json.Bad> = try s.take_line(mut app, line)
+    app.turn_page(false)
+    done?
+}
+
+priv fn Session.take_line(mut s: Session, mut app: App, line: [u8]) fails { std.json.Bad } {
+    let frame = std.json.Cursor.new(line)
+    let id = if frame.get_field("id")? is .Some(v) {
+        if v.kind()? == .Str { v.as_str()? } else { "${v.as_i64()?}" }
+    } else { "" }
+    let .Some(method) = frame.opt_str("method")? else { return s.reply(mut app, id, frame)? }
+    let .Some(params) = frame.get_field("params")? else { return }
+    if method == "live/ready" { return s.initialize(mut app, params)? }
+    if method == "approval/request" { return s.approval(mut app, id, params)? }
+    if method == "user-question/ask" {
+        if Inquiry.read(id, params)? is .Some(q) {
+            let read = details(params)?
+            if read.len() > 0 { app.log.end_stream(); app.log.reply(read) }
+            app.view.follow()
+            app.help = false
+            let one = q.clone()
+            if one.session.len() == 0 { one.session = s.id.clone() }
+            app.inquiries.push(one)
+        } else { s.answer(id, DISMISSED) }
+        return
+    }
+    if method == "user-question.cancelled" {
+        let name = params.str_or("requestId", "")?
+        let before = app.inquiries.len()
+        app.inquiries.retain(|q| q.name != name)
+        if app.inquiries.len() < before { app.log.note("Harness withdrew its question.") }
+        return
+    }
+    if method == "live/models" {
+        // Another list of models may have been opened since.
+        let of = params.str_or("of", "")?
+        if app.list.kind != .Models || app.list.about != of { return }
+        // What was typed while the list loaded stays.
+        let query = app.list.query.clone()
+        let model = if app.kid is .Some(k) { k.page.route.model.clone() } else { s.route.model.clone() }
+        let items = model_choices(params, model)?
+        // The rest of a list that was shown in part.
+        if app.list.items.len() > 0 { app.list.renew(items); return }
+        app.list.open(.Models, items, if of.len() > 0 { "$of lists no models" } else { "No provider is set up" })
+        app.list.about = of
+        for i in 0..app.list.items.len() { if app.list.items[i].mark.starts_with("✓") { app.list.at = i } }
+        app.list.search(query)
+        return
+    }
+    if method == "live/providers" {
+        let id = params.str_or("id", "")?
+        if !(app.list.kind == .Providers || app.list.kind == .Models) || app.list.about != id { return }
+        if params.bool_or("gone", false)? { app.list.close(); return }
+        if app.list.kind == .Models { return }
+        let query = app.list.query.clone()
+        let items: Vec<Choice> = []
+        if params.get_field("items")? is .Some(found) {
+            let all = found
+            while all.next_elem()? is .Some(one) {
+                items.push(Choice { value: one.str_or("value", "")?, label: one.str_or("label", "")?, mark: one.str_or("mark", "")?, detail: one.str_or("detail", "")? })
+            }
+        }
+        app.list.open(.Providers, move items, if id.len() > 0 { "Nothing can be done about this one here" } else { "Harness advertised no providers" })
+        app.list.about = id
+        app.list.search(query)
+        return
+    }
+    if method == "live/review" { app.got_leaf(params)?; return }
+    if method == "live/whale" { app.got_whale(params)?; return }
+    if method == "live/voice" {
+        app.face()
+        app.heard(params)?
+        return
+    }
+    if method == "live/attached" { app.got_attachment(params)?; return }
+    if method == "live/ask" { app.face(); app.asked_for(params)?; return }
+    if method == "live/left" { app.left(params)?; return }
+    if method == "live/said" { app.log.note(params.str_or("text", "")?); app.view.follow(); return }
+    if method == "live/efforts" {
+        // The answer about a model that was since replaced says nothing.
+        let model = Route.read(params)?.model
+        for inside in [false, true] {
+            app.turn_page(inside)
+            if app.viewing() != inside || app.route.model != model { continue }
+            app.efforts = effort_choices(params)?
+            app.model_window = sane(params.u64_or("window", 0)?)
+        }
+        app.turn_page(false)
+        return
+    }
+    if method == "live/route" {
+        if app.turn != .Opening { return }
+        let cwd = params.str_or("cwd", "")?
+        if cwd.len() > 0 { s.wanted_cwd = cwd }
+        if params.get_field("route")? is .Some(r) {
+            let saved = Route.read(r)?
+            if !saved.same(s.newest()) { s.switch(mut app, saved, .Opens); return }
+        }
+        s.load(mut app)
+        return
+    }
+    if method == "live/permissions" {
+        if params.str_or("sessionId", s.id)? != s.id { return }
+        if app.permissions(params)? is .Some(command) { s.prompt(mut app, command, [], .Command) }
+        return
+    }
+    if method == "live/commands" {
+        app.commands = menu(native_commands(params)?)
+        app.commands_known = true
+        app.face()
+        // It may also have been closed because nothing fitted.
+        if app.list.kind == .Menu { app.list.close() }
+        if app.find.is_none() { app.sync_menu() }
+        return
+    }
+    if method == "live/crew" { if params.str_or("sessionId", "")? == s.id { app.crew.read(params, std.perf.now_ns())? }; return }
+    if method == "live/skills" {
+        // Those of another session or folder are of no use here.
+        if params.str_or("sessionId", s.id)? != s.id || params.str_or("cwd", s.folder)? != s.folder { return }
+        app.face()
+        app.found_skills(skill_choices(params)?)
+        return
+    }
+    if method == "live/latest" {
+        app.turn = .Idle
+        let latest = params.str_or("id", "")?
+        if latest.len() > 0 { s.open(mut app, latest) } else { app.log.note("No earlier session in this directory · started a new one") }
+        return
+    }
+    if method == "live/files" { app.face(); return s.found(mut app, params, "")? }
+    if method == "live/sessions" { return s.past(mut app, params)? }
+    if method == "live/titles" {
+        if app.list.kind != .Sessions { return }
+        // More of them follow by themselves; the next are asked for after the last.
+        if params.str_or("id", "")? == "${app.list.reading}" && !params.bool_or("more", false)? { app.list.reading = 0 }
+        let .Some(found) = params.get_field("titles")? else { return }
+        let all = found
+        let named: Vec<(str, str)> = []
+        while all.next_elem()? is .Some(one) {
+            let of = one.str_or("id", "")?
+            let title = one.str_or("title", "")?.replace("\n", " ")
+            if title.len() == 0 { title = "Untitled · $of" }
+            if app.list.about == of { app.list.note = title.clone() }
+            named.push((of, title))
+        }
+        app.list.name(named)
+        return
+    }
+    if method == "live/settings" { app.show_settings(params)?; if params.opt_str("done")? is .Some(bad) { app.settled(bad) }; return }
+    if method == "live/error" { return s.failed(mut app, params)? }
+    let about = params.str_or("sessionId", "")?
+    if about != s.id {
+        app.turn_page(app.viewed() == about)
+        s.kid_line(mut app, about, method, params)?
+        app.turn_page(false)
+        return
+    }
+    if method == "live/facts" {
+        if params.get_field("facts")? is .Some(facts) { app.learn(Facts.read(facts)?, params.bool_or("quiet", false)?) }
+        return
+    }
+    if method == "live/board" { app.read_board(params, std.perf.now_ns())?; return }
+    if method == "live/output" { app.read_output(params)?; return }
+    if method == "live/acted" { app.acted(params.str_or("text", "")?, params.bool_or("bad", false)?); return }
+    if method == "live/note" { app.log.note(params.str_or("text", "")?); return }
+    if method == "live/counts" { app.jobs = params.u64_or("jobs", 0)?; app.schedules = params.u64_or("schedules", 0)?; return }
+    if method == "live/shell-output" { app.log.shell_output(std.num.parse_u64(params.str_or("id", "")?) ?? 0, params.str_or("text", "")?); return }
+    if method == "live/command-end" { app.plugin_ended(std.num.parse_u64(params.str_or("id", "")?) ?? 0, params.str_or("bad", "")?); return }
+    if method == "live/shell-end" {
+        app.shell_ended(ShellRun.read(std.num.parse_u64(params.str_or("id", "")?) ?? 0, params.str_or("output", "")?, params)?)
+        return
+    }
+    if method == "live/text" { app.act.output = .Text; app.log.stream(params.u64_or("block", 0)?, params.str_or("text", "")?) }
+    if method == "live/thought" { app.act.output = .Thought; app.log.think(params.u64_or("block", 0)?, params.str_or("text", "")?) }
+    if method == "live/tool" {
+        app.act.output = .Tool
+        app.log.prepare(preparing(params.str_or("name", "")?, params.u64_or("bytes", 0)?))
+    }
+    else if method == "session.event" { if params.get_field("event")? is .Some(event) { s.event(mut app, event)? } }
+    else if method == "session.status" { app.status(params.str_or("status", "")? == "running") }
+    else if method == "live/returned" { returned(mut app, params)? }
+    else if method == "live/history" {
+        s.calls = []
+        let cwd = params.str_or("cwd", "")?
+        if s.folder.len() == 0 && cwd.len() > 0 {
+            s.folder = cwd.clone()
+            app.cwd = short_path(cwd, s.home)
+            app.log.set_folder(app.cwd)
+            app.log.note("Working directory: ${app.cwd}")
+        }
+        if params.bool_or("more", false)? { app.log.note("Only the latest messages are shown.") }
+        app.log.note("History restored from Harness · new activity follows")
+        app.turn = if params.bool_or("running", false)? { .Running } else { .Idle }
+        s.live(app, "commands", "")
+        app.review_after()
+    }
+}

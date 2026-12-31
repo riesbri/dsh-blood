@@ -1,0 +1,109 @@
+/// `/work`: its rows, its keys and what is asked of the plugin.
+namespace dshblood
+
+const NOW: u64 = 1000 * SECOND_NS
+const ROWS: str = "{\"key\":\"j\",\"kind\":\"bash job\",\"name\":\"sleep 9\",\"doing\":\"bash\",\"state\":\"job-running\",\"section\":0,\"counted\":true,\"clock\":\"up\",\"at\":95000,\"job\":true,\"stop\":\"stop\",\"facts\":[{\"k\":\"state\",\"v\":\"running\"}]},{\"key\":\"p\",\"kind\":\"schedule\",\"name\":\"Look\",\"doing\":\"once\",\"state\":\"due\",\"section\":2,\"counted\":true,\"clock\":\"in\",\"at\":160000,\"stop\":\"delete\",\"change\":\"pause\",\"revision\":\"r1\",\"texts\":[[\"Prompt\",\"Look at it\"]]}"
+
+fn hear_board(mut app: App, rows: str) fails { std.json.Bad } {
+    app.read_board(std.json.Cursor.new(std.bytes.of_str("{\"now\":100000,\"running\":1,\"limit\":8,\"rows\":[$rows]}")), NOW)?
+}
+
+fn boarded(cols: u64) -> (App, terminal.Grid) fails { std.json.Bad } {
+    let app = App.new("~")
+    app.open_board()
+    hear_board(mut app, ROWS)?
+    let g = terminal.new_grid(cols, 24)
+    app.draw(mut g, NOW)
+    (app, g)
+}
+
+fn on_screen(g: terminal.Grid) -> str {
+    let out: Vec<str> = []
+    for y in 0..g.rows {
+        let row = ""
+        for x in 0..g.cols { let cell = terminal.cell_text(g, x, y); row.push(if cell.len() > 0 { cell } else { " " }) }
+        out.push(row)
+    }
+    std.text.join(out, "\n")
+}
+
+/// Presses a key and returns what the plugin was asked since.
+fn tap(mut app: App, code: u32, now: u64) -> str {
+    let acts: Vec<Act> = []
+    app.post = []
+    app.key(code, 0, now, mut acts)
+    let out: Vec<str> = []
+    for (method, more) in app.post { out.push("$method$more") }
+    std.text.join(out, "|")
+}
+
+test "rows say what they are, for how long, and when" {
+    let (_, g) = boarded(120)?
+    let seen = on_screen(g)
+    for part in ["Running 1", "▌ • sleep 9", "5s", "Scheduled 1", "○ Look", "in 1m", "1 running · 1 of 8 slots", "bash job", "x stop"] { assert seen.contains(part) }
+}
+
+test "the output of the selected job is read, and only that" {
+    let (app, _) = boarded(120)?
+    assert tap(mut app, terminal.KEY_DOWN, NOW) == "work,\"open\":true,\"show\":\"\""
+    assert tap(mut app, terminal.KEY_UP, NOW) == "work,\"open\":true,\"show\":\"j\""
+    app.read_output(std.json.Cursor.new(std.bytes.of_str("{\"id\":\"other\",\"parts\":[[\"\",\"no\"]]}")))?
+    app.read_output(std.json.Cursor.new(std.bytes.of_str("{\"id\":\"j\",\"cut\":true,\"parts\":[[\"\",\"one\\ntwo\\n\"],[\"stderr\",\"bad\"]]}")))?
+    let g = terminal.new_grid(120, 24)
+    app.draw(mut g, NOW)
+    let seen = on_screen(g)
+    assert seen.contains("Output") && seen.contains("│ two") && seen.contains("│ bad") && !seen.contains("│ no")
+    assert tap(mut app, terminal.KEY_ESCAPE, NOW) == "work,\"open\":false,\"show\":\"\"" && !app.board.up
+}
+
+test "a schedule is paused at once, and deleted at the second press" {
+    let (app, _) = boarded(120)?
+    let _ = tap(mut app, terminal.KEY_DOWN, NOW)
+    assert tap(mut app, 'p', NOW) == "act,\"key\":\"p\",\"act\":\"pause\",\"revision\":\"r1\""
+    // Until that is answered, nothing else is asked.
+    assert tap(mut app, 'p', NOW) == ""
+    app.acted("Schedule paused.", false)
+    assert tap(mut app, 'x', NOW) == "" && tap(mut app, 'x', NOW + 50 * MS) == ""
+    // It changed meanwhile, so the second press is a first one again.
+    hear_board(mut app, ROWS.replace("r1", "r2"))?
+    assert tap(mut app, 'x', NOW + 400 * MS) == ""
+    app.let_go()
+    assert tap(mut app, 'x', NOW + 800 * MS) == "act,\"key\":\"p\",\"act\":\"delete\",\"revision\":\"r2\""
+}
+
+test "a key meant for a row that went does nothing to the one in its place" {
+    let (app, _) = boarded(120)?
+    hear_board(mut app, ROWS.replace("\"key\":\"j\"", "\"key\":\"k\""))?
+    assert app.board.at == "k"
+    // An arrow at the end of the list moves nothing, so the warning still stands.
+    let _ = tap(mut app, terminal.KEY_UP, NOW)
+    assert tap(mut app, 'x', NOW) == "" && app.board.armed.is_none()
+    assert tap(mut app, 'x', NOW) == "" && app.board.armed.is_some()
+}
+
+test "in a narrow terminal the details take the list's place" {
+    let (app, g) = boarded(60)?
+    assert !on_screen(g).contains("bash job") && on_screen(g).contains("i details")
+    let _ = tap(mut app, 'i', NOW)
+    app.draw(mut g, NOW)
+    assert on_screen(g).contains("bash job") && !on_screen(g).contains("Scheduled")
+    let _ = tap(mut app, terminal.KEY_ESCAPE, NOW)
+    assert app.board.up && !app.board.reading
+}
+
+test "work draws at every small size" {
+    let (app, _) = boarded(120)?
+    for cols in 12..100 { for rows in 6..14 {
+        let g = terminal.new_grid(cols, rows)
+        app.draw(mut g, NOW)
+        assert app.board.up
+    } }
+}
+
+test "enter does not open the row that took the place of another" {
+    let (app, _) = boarded(120)?
+    let flow = "{\"key\":\"f\",\"name\":\"audit\",\"state\":\"busy\",\"fold\":\"open\"}"
+    hear_board(mut app, flow)?
+    assert tap(mut app, terminal.KEY_ENTER, NOW) == "" && app.board.notice.is_some()
+    assert tap(mut app, terminal.KEY_ENTER, NOW) == "fold,\"key\":\"f\""
+}

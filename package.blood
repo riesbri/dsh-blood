@@ -1,0 +1,15 @@
+/// dsh-blood: a native terminal interface for DeepSeek Harness.
+Package {
+    name: "dshblood"
+    version: "0.1.0"
+    src: "src"
+    entry: "dshblood.main"
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "md", source: .Blood }
+    ]
+    // `std.os.Libc`, which the terminal host needs, counts as an FFI layer.
+    // The rest is job control, for the editor.
+    ffi: Ffi { symbols: ["getpgrp", "tcsetpgrp", "waitpid", "signal", "kill", "raise"] }
+}

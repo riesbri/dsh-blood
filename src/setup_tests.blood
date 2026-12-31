@@ -1,0 +1,91 @@
+/// `/settings`.
+namespace dshblood
+
+priv const ROWS_TEXT: str = "{\"rows\":[{\"id\":\"allowed\",\"group\":\"Subagents\",\"name\":\"Allowed models\",\"value\":\"None\",\"many\":true,\"revision\":\"a\",\"choices\":[{\"value\":\"p/one\",\"label\":\"One\",\"detail\":\"p/one\"},{\"value\":\"p/two\",\"label\":\"Two\",\"detail\":\"p/two\"}]},{\"id\":\"active\",\"group\":\"Subagents\",\"name\":\"Active at once\",\"value\":\"8 at once\",\"source\":\"Default\",\"typed\":true,\"revision\":\"3\",\"choices\":[{\"value\":\"\",\"label\":\"Default\",\"mark\":\"current\"},{\"value\":\"16\",\"label\":\"16 at once\"}]},{\"id\":\"wait\",\"group\":\"Providers\",\"name\":\"Timeout\",\"value\":\"5 ms\",\"source\":\"External\",\"locked\":\"set above\"}]}"
+
+fn opened() -> App {
+    let app = App.new("~")
+    app.open_setup()
+    app.told()
+    app
+}
+
+fn App.told(mut app: App) { app.show_settings(std.json.Cursor.new(std.bytes.of_str(ROWS_TEXT))) ?? () }
+
+fn App.types(mut app: App, text: str) { for c in std.bytes.of_str(text) { app.setup_key(c.to_u32(), 0) } }
+
+test "settings are found, and a list of models takes several" {
+    let app = opened()
+    assert app.setup.at == "allowed" && app.setup_ids().len() == 7
+    app.setup_key(terminal.KEY_ENTER, 0)
+    assert app.setup.editing && app.setup.offered().len() == 2
+    app.types("two")
+    assert app.setup.offered().len() == 1
+    app.setup_key(terminal.KEY_ENTER, 0)
+    assert app.post[app.post.len() - 1].0 == "set" && app.post[app.post.len() - 1].1.contains("\"value\":\"p/two\"")
+    // One at a time: the next needs the revision that this one leaves.
+    let n = app.post.len()
+    app.setup_key(terminal.KEY_ENTER, 0)
+    assert app.post.len() == n
+    app.settled("")
+    assert app.setup.editing && !app.setup.asked
+}
+
+test "the values of the settings stand in one column, and beside the names only where there is room" {
+    let app = opened()
+    let column: Option<u64> = .None
+    for one in app.setup_lines(92) {
+        if one.row.is_none() { continue }
+        let text = one.line.text
+        for value in ["None", "8 at once", "5 ms", "‹ "] {
+            if text.contains(value) {
+                let x = std.text.str_width(text.split(value)[0])
+                assert column.is_none() || column == .Some(x)
+                column = .Some(x)
+            }
+        }
+    }
+    assert column.is_some()
+    // In a narrow window a name is not followed by the room that the longest one takes.
+    for one in app.setup_lines(46) { if one.line.text.contains("Allowed models") { assert one.line.text.contains("Allowed models  None") } }
+    for one in app.setup_lines(26) { assert !one.line.text.contains("Mouse…") }
+}
+
+test "a number can be typed, and what is held elsewhere cannot be changed" {
+    let app = opened()
+    app.setup_key(terminal.KEY_DOWN, 0)
+    app.setup_key(terminal.KEY_ENTER, 0)
+    app.types("016x")
+    assert app.setup.typed == "16" && app.setup.pick == 1 && app.setup.offered().len() == 2
+    app.types("0")
+    assert app.setup.offered().len() == 3 && app.setup_about().contains("a lot at once")
+    app.setup_key(terminal.KEY_ENTER, 0)
+    assert app.post[app.post.len() - 1].1.contains("\"value\":\"160\",\"revision\":\"3\"")
+    app.settled("It changed elsewhere")
+    assert app.setup.editing && app.setup.notice.is_some()
+    app.setup_key(terminal.KEY_ESCAPE, 0)
+    app.setup_key(terminal.KEY_DOWN, 0)
+    app.setup_key(terminal.KEY_ENTER, 0)
+    assert !app.setup.editing && app.setup.notice.is_some()
+}
+
+test "dshblood's own settings work without Harness's, and are kept" {
+    let app = App.new("~")
+    app.open_setup()
+    app.setup_failed("no answer")
+    // Enter alone changes nothing before something is selected.
+    app.setup_key(terminal.KEY_ENTER, 0)
+    assert app.saving.len() == 0
+    app.types("speed")
+    // Harness's rows that arrive now do not select one of these.
+    app.setup.at = ""
+    app.told()
+    assert app.setup.at == ""
+    app.types(" ")
+    app.setup_key(terminal.KEY_ENTER, 0)
+    assert app.wheel_rows == 2 && app.saving[0].0 == "scroll_rows" && app.saving[0].1 == "2"
+    app.told()
+    assert app.setup.at == "scroll_rows"
+    app.setup_key(terminal.KEY_ESCAPE, 0)
+    assert app.surface() == .Composer
+}

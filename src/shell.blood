@@ -1,0 +1,382 @@
+/// Shell mode: a draft that begins with `!` is a command for the user's machine, not a prompt. Harness
+/// runs it outside the agent's sandbox and tells the model of it with the next prompt.
+namespace dshblood
+
+/// How a command ended, if it has.
+pub enum Ending { Running, Exited(i64), Killed(str), Stopped, Failed(str) }
+
+/// A command in the transcript, whose text is item `item`.
+pub struct ShellRun {
+    item: u64
+    id: u64
+    /// Standard output and errors, in the order written.
+    output: str
+    end: Ending
+    /// Only the end of the output was kept. All of it may be in this file.
+    cut: Option<str>
+    seconds: u64
+    /// Harness could not add it to the conversation.
+    unrecorded: bool
+}
+
+pub fn ShellRun.new(id: u64) -> ShellRun {
+    ShellRun { item: 0, id, output: "", end: .Running, cut: .None, seconds: 0, unrecorded: false }
+}
+
+/// Something that waits for the turn or a command to end.
+pub struct Waits { text: str, command: bool, with: Vec<Staged> }
+
+pub struct ShellQueue {
+    running: Option<u64>
+    /// What runs is the command of a Harness plugin. It has the same place, as neither can run beside the other.
+    plugin: bool
+    /// The user asked to stop it.
+    stopping: bool
+    waiting: Vec<Waits>
+}
+
+pub fn ShellQueue.new() -> ShellQueue { ShellQueue { running: .None, plugin: false, stopping: false, waiting: [] } }
+
+/// Whether a prompt sent now has to wait, as it would start without what a command before it says.
+pub fn ShellQueue.holds(q: ShellQueue) -> bool { q.running.is_some() || q.waiting.len() > 0 }
+
+/// What runs, to say so.
+pub fn ShellQueue.what(q: ShellQueue) -> str { if q.plugin { "A command" } else { "A shell command" } }
+
+/// The draft is a command. What was pasted in a fold is a prompt, whatever it begins with.
+pub fn App.shell_draft(app: App) -> bool {
+    app.draft.text.starts_with("!") && !(app.draft.folds.len() > 0 && app.draft.folds[0].from == 0)
+}
+
+/// Enter on a command.
+pub fn App.submit_shell(mut app: App) -> Option<Act> {
+    let typed = app.draft.text.clone()
+    let command = typed[1..typed.len()].trim().clone()
+    if command.len() == 0 || app.phase == .Lost || app.turn == .Opening { return .None }
+    if app.draft.folds.len() > 0 { app.say("A shell command cannot contain a collapsed paste · draft kept", WARN); return .None }
+    app.take_command()
+    .Some(.Shell(command))
+}
+
+pub fn App.shell_ended(mut app: App, move run: ShellRun) {
+    if app.shell.running == .Some(run.id) { app.shell.running = .None }
+    app.log.end_shell(run)
+}
+
+/// The command of a plugin's ended. Harness records what became of it, so only what kept it from running is said here.
+pub fn App.plugin_ended(mut app: App, id: u64, bad: str) {
+    if app.shell.running != .Some(id) { return }
+    app.shell.running = .None
+    app.shell.plugin = false
+    if bad.len() > 0 { app.log.error(bad) }
+}
+
+/// Whether a plugin's command still needs the session on screen; if so it is said.
+pub fn App.keeps_session(mut app: App) -> bool {
+    if app.shell.running.is_none() || !app.shell.plugin { return false }
+    app.say("A command is running · esc stops it", WARN)
+    true
+}
+
+/// Up brings back what was entered last of what waits.
+pub fn App.recall_shell(mut app: App) -> bool {
+    let n = app.shell.waiting.len()
+    if app.draft.text.len() > 0 || n == 0 { return false }
+    let .Some(last) = app.shell.waiting.try_remove(n - 1) else { return false }
+    if last.command { app.draft.replace("!${last.text}") } else { app.restage(last.with); app.give_back([last.text.clone()]) }
+    true
+}
+
+/// Drops what waits, which history keeps; attachments are staged again. Returns how much there was.
+pub fn App.drop_waiting(mut app: App) -> u64 {
+    let all = std.mem.take(mut app.shell.waiting)
+    let with: Vec<Staged> = []
+    for one in all { if one.command { app.history.add(Prompt.typed("!${one.text}")) } else { for a in one.with { with.push(a.clone()) } } }
+    app.restage(with)
+    all.len()
+}
+
+/// The session is gone or another one takes its place. Prompts that waited return to the draft.
+/// Returns the commands that never ran.
+pub fn App.leave_shell(mut app: App) -> Vec<str> {
+    let plugin = std.mem.take(mut app.shell.plugin)
+    if std.mem.take(mut app.shell.running) is .Some(id) && !plugin {
+        app.log.end_shell(ShellRun { end: .Failed("Harness disconnected before the command ended"), ..ShellRun.new(id) })
+    }
+    app.shell.stopping = false
+    let commands: Vec<str> = []
+    let prompts: Vec<str> = []
+    let with: Vec<Staged> = []
+    for one in std.mem.take(mut app.shell.waiting) { if one.command { commands.push(one.text.clone()) } else { for a in one.with { with.push(a.clone()) }; prompts.push(one.text.clone()) } }
+    app.restage(with)
+    app.give_back(prompts)
+    commands
+}
+
+pub fn App.report_unrun(mut app: App, commands: Vec<str>) {
+    for one in commands {
+        app.log.note("Did not run: !$one")
+        app.history.add(Prompt.typed("!$one"))
+    }
+}
+
+priv fn one_in(set: str, c: u32) -> bool { c < 128 && std.bytes.find_byte(set, 0, set.len(), c.to_u8()) < set.len() }
+
+/// `path` as one word of a command; nothing if it cannot be shown.
+pub fn shell_path(path: str, folder: bool) -> Option<str> {
+    if std.text.escape_term_hazards(path) != path { return .None }
+    // A name that begins with a dash would be read as an option.
+    let out = if path.starts_with("-") { "./" } else { "" }
+    for c in path.chars() {
+        let known = c >= 128 || std.text.is_alphanumeric(c) || one_in("_-./+,@%:=", c)
+        if !known { out.push("\\") }
+        std.text.push_char(mut out, c)
+    }
+    if folder { out.push("/") }
+    .Some(out)
+}
+
+/// The word of a command that ends at the cursor, without its escapes. Nothing inside quotes.
+pub fn Composer.shell_word(c: Composer) -> Option<Mention> {
+    if !c.text.starts_with("!") || c.cursor == 0 { return .None }
+    let from: u64 = 1
+    let query = ""
+    let at: u64 = 1
+    let quote: u32 = 0
+    let quotes = false
+    while at < c.cursor {
+        let d = std.text.decode_char(c.text, at)
+        let ch: u32 = d.c
+        at += d.len
+        if quote != 0 && ch == quote { quote = 0 }
+        else if quote == 39 { continue }
+        else if ch == '\\' {
+            if at >= c.cursor { break }
+            let next = std.text.decode_char(c.text, at)
+            std.text.push_char(mut query, next.c)
+            at += next.len
+        }
+        else if quote != 0 { continue }
+        else if ch == 39 || ch == 34 { quote = ch; quotes = true }
+        else if std.text.is_whitespace(d.c) || one_in("=<>|;&(", ch) { from = at; query = ""; quotes = false }
+        else { std.text.push_char(mut query, d.c) }
+    }
+    if quotes || quote != 0 { return .None }
+    .Some(Mention { from, to: c.cursor, query, quoted: false })
+}
+
+/// Tab completes a command from the newest one in history that it begins, or else the path before the
+/// cursor.
+pub fn App.complete_shell(mut app: App) {
+    let typed = app.draft.text.clone()
+    let word = app.draft.shell_word()
+    let at_end = if word is .Some(w) { w.to == typed.len() } else { true }
+    if at_end && typed.len() > 1 && app.history.begins(typed) is .Some(whole) { app.draft.replace(whole); return }
+    let .Some(w) = word else { return }
+    // The first word names a program, unless it is a path.
+    if typed[1..w.from].trim().len() == 0 && !w.query.contains("/") { return }
+    app.files.shell = .Some(w.from)
+    app.files.completing = true
+    app.files.dismissed = .None
+    if app.files.answered is .Some(q) && q == w.query { app.complete_only_path() }
+}
+
+/// If only one path goes on from what Tab was pressed after, it needs no list.
+pub fn App.complete_only_path(mut app: App) {
+    if !std.mem.replace(mut app.files.completing, false) || !app.shell_draft() { return }
+    let .Some(m) = app.file_word() else { return }
+    if app.files.answered is .Some(q) && q != m.query { return }
+    let rows = app.file_rows(m)
+    if rows.len() == 1 && rows[0].label.starts_with(m.query) { let text = rows[0].value.clone(); app.insert_file(text) }
+}
+
+/// What a terminal would show in the end: without escape sequences, and with a line that was written
+/// over as it was left.
+pub fn settled(text: str) -> str {
+    let out = ""
+    let line = ""
+    let at: u64 = 0
+    let n = text.len()
+    while at < n {
+        let b = text.byte(at)
+        if b == 27 { at = after_escape(text, at + 1); continue }
+        if b == 10 { out.push(std.text.escape_term_hazards(line)); out.push("\n"); line = ""; at += 1; continue }
+        if b == 13 {
+            at += 1
+            if at < n && text.byte(at) != 10 && text.byte(at) != 13 { line = "" }
+            continue
+        }
+        if b == 8 { if line.len() > 0 { line = "${line[0..std.text.prev_grapheme(line, line.len())]}" }; at += 1; continue }
+        if b == 9 { line.push("    "); at += 1; continue }
+        let to = at
+        while to < n && text.byte(to) >= 32 { to += 1 }
+        if to == at { to = at + 1 }
+        line.push(text[at..to])
+        at = to
+    }
+    out.push(std.text.escape_term_hazards(line))
+    out
+}
+
+/// Where an escape sequence ends. One that never does stops at a line's end, so it hides nothing else.
+priv fn after_escape(text: str, from: u64) -> u64 {
+    let n = text.len()
+    if from >= n || text.byte(from) < 32 { return from }
+    let kind = text.byte(from)
+    let at = from + std.text.decode_char(text, from).len
+    if kind == '[' {
+        while at < n && text.byte(at) >= 32 { let b = text.byte(at); at += 1; if b >= 0x40 && b <= 0x7e { break } }
+    } else if kind == ']' || kind == 'P' || kind == 'X' || kind == '^' || kind == '_' {
+        while at < n && text.byte(at) != 10 {
+            let b = text.byte(at)
+            at += 1
+            if b == 7 { break }
+            if b == 27 && at < n && text.byte(at) == '\\' { at += 1; break }
+        }
+    } else if (kind == '(' || kind == ')') && at < n && text.byte(at) >= 32 { at += std.text.decode_char(text, at).len }
+    at
+}
+
+/// How Harness says that a command ended.
+pub fn ShellRun.read(id: u64, output: str, how: std.json.Cursor) -> ShellRun fails { std.json.Bad } {
+    let run = ShellRun.new(id)
+    // As the message to the model says it.
+    run.output = if output == "(no output)" { "" } else { settled(output) }
+    run.end = .Failed("Harness did not say how the command ended")
+    if how.get_field("exitCode")? is .Some(code) && code.kind()? == .Number { run.end = .Exited(code.as_i64()?) }
+    if how.get_field("signal")? is .Some(signal) && signal.kind()? == .Str { run.end = .Killed(settled(signal.as_str()?)) }
+    if how.bool_or("stopped", false)? { run.end = .Stopped }
+    if how.bool_or("truncated", false)? { run.cut = .Some(settled(how.str_or("spillPath", "")?)) }
+    run.seconds = how.u64_or("durationMs", 0)? / 1000
+    run.unrecorded = how.bool_or("unrecorded", false)?
+    run
+}
+
+pub fn Transcript.start_shell(mut t: Transcript, id: u64, command: str) {
+    t.push(.Shell, command)
+    t.shells.push(ShellRun { item: t.items.len() - 1, ..ShellRun.new(id) })
+}
+
+/// The newest output of a command that runs.
+pub fn Transcript.shell_output(mut t: Transcript, id: u64, text: str) {
+    for i in 0..t.shells.len() {
+        if t.shells[i].id != id || !(t.shells[i].end is .Running) { continue }
+        t.shells[i].output = settled(text)
+        let item = t.shells[i].item
+        t.touch(item)
+    }
+}
+
+pub fn Transcript.end_shell(mut t: Transcript, move run: ShellRun) {
+    for i in 0..t.shells.len() {
+        if t.shells[i].id != run.id { continue }
+        let item = t.shells[i].item
+        run.item = item
+        t.shells[i] = move run
+        t.touch(item)
+        return
+    }
+}
+
+/// Output lines shown before a command is opened, how many of those come from the start if it worked,
+/// and how many are shown while it runs.
+priv const PREVIEW: u64 = 12
+priv const HEAD: u64 = 3
+priv const LIVE: u64 = 6
+/// Rows that one long line may take, closed and open.
+priv const LINE_ROWS: u64 = 2
+priv const OPEN_LINE_ROWS: u64 = 40
+
+/// How many of the newest lines there is room for below the first `head`.
+priv fn newest_that_fit(lines: [str], head: u64, room: u64, cols: u64) -> u64 {
+    // One row says how much is hidden.
+    let left = RESULT_ROWS - 1
+    let n: u64 = 0
+    for k in 0..lines.len() {
+        let i = if k < head { k } else { lines.len() - 1 - (k - head) }
+        let (text, _) = head_of(lines[i], cols)
+        let w = std.text.str_width(text)
+        // Words wrap early, so a long line may need more rows than its width.
+        let used = if w <= room { 1 } else { (w + room - 1) / room * 5 / 4 + 1 }
+        if k >= head { if used > left { break }; n += 1 }
+        left = less(left, used)
+    }
+    n
+}
+
+/// A command and what it wrote. `found` is a match in it.
+pub fn lay_shell(mut out: Block, command: str, run: ShellRun, width: u64, open: bool, found: Option<Found>) {
+    let tool = bold(fg(TOOL))
+    let at: u64 = 0
+    for line in command.split("\n") {
+        let ink = Ink.new()
+        let end = at + line.len()
+        if found is .Some(f) && f.field == .Target && f.from >= at && f.to <= end { ink.push_lit(line, fg(TEXT), f.from - at, f.to - at) }
+        else { ink.push(line, fg(TEXT)) }
+        wrap(mut out, ink, less(width, 1), Ink.of(if at == 0 { " ! " } else { "   " }, tool), Ink.of("   ", plain()))
+        at = end + 1
+    }
+    let side = Side { indent: 0, width }
+    let start = out.height()
+    let running = run.end is .Running
+    let (said, bad) = match run.end {
+        .Running | .Exited(0) => ("", false),
+        .Exited(code) => ("exit code $code", true),
+        .Killed(signal) => ("killed by $signal", true),
+        .Stopped => ("stopped", false),
+        .Failed(why) => (why.clone(), true),
+    }
+    let output = run.output.trim_end()
+    let lines: Vec<str> = if output.len() == 0 { [] } else { split_result(output) }
+    let n = lines.len()
+    let cols = side.room() * (if open { OPEN_LINE_ROWS } else { LINE_ROWS })
+    let clipped: Vec<str> = []
+    let long = false
+    if found is .Some(f) && f.field == .Result && n > 0 {
+        side.found(mut out, output, lines, fg(SUBDUED), f, RESULT_ROWS, HIT_RUN)
+    } else {
+        for line in lines {
+            let (text, cut) = head_of(line, cols)
+            if cut { long = true; text.push("…") }
+            clipped.push(text)
+        }
+        let limit = if open { n } else if running { LIVE } else { PREVIEW }
+        // What went wrong is at the end, and so is what is happening now. The start of an output that
+        // was cut is somewhere in its middle.
+        let head = if running || bad || run.cut.is_some() { 0 } else { HEAD }
+        let tail = std.num.min<u64>(less(limit, head), newest_that_fit(lines, std.num.min<u64>(head, n), side.room(), cols))
+        let hidden = less(n, head + tail)
+        side.shell_lines(mut out, clipped[0..if hidden == 0 { n } else { head }], start)
+        if hidden > 0 {
+            let what = if head == 0 { count_lines(hidden).replace("line", "earlier line") } else { count_lines(hidden) }
+            side.remark(mut out, if out.height() == start { "⎿" } else { " " }, "… $what · ${if open { "not shown" } else { "click to expand" }}", fg(MUTED), if open { 0 } else { HIT_RUN })
+            side.shell_lines(mut out, clipped[head + hidden..n], start)
+        }
+        if open && (n > PREVIEW || long) { side.remark(mut out, " ", "▴ collapse", fg(MUTED), HIT_RUN) }
+        else if !open && hidden == 0 && long { side.remark(mut out, " ", "… long lines cut · click to expand", fg(MUTED), HIT_RUN) }
+    }
+    let took = if run.seconds > 0 { "took ${duration(run.seconds)}" } else { "" }
+    if running { if n == 0 { side.state(mut out, "running…", with(fg(MUTED), terminal.ATTR_ITALIC), start) }; return }
+    let state = if said.len() > 0 { said } else if n == 0 { "no output" } else { "" }
+    if state.len() > 0 && took.len() > 0 { state.push(" · ") }
+    state.push(took)
+    if state.len() > 0 { side.state(mut out, state, fg(if bad { BAD } else { MUTED }), start) }
+    if run.cut is .Some(path) {
+        side.state(mut out, "only the end of the output was kept${if path.len() > 0 { " · all of it:" } else { "" }}", fg(MUTED), start)
+        if path.len() > 0 { side.state(mut out, path, fg(MUTED), start) }
+    }
+    if run.unrecorded { side.state(mut out, "not saved to the conversation: the model will not see it", fg(WARN), start) }
+}
+
+/// Output below a command whose first row is `start`.
+priv fn Side.shell_lines(side: Side, mut out: Block, lines: [str], start: u64) {
+    if lines.len() == 0 { return }
+    let mark = if out.height() == start { "⎿" } else { " " }
+    let budget = less(RESULT_ROWS, out.height() - start)
+    if side.lines(mut out, lines, fg(SUBDUED), mark, " ", budget, .None) { side.remark(mut out, " ", "… output not shown past $RESULT_ROWS rows", fg(MUTED), 0) }
+}
+
+/// How it ended. It is wrapped and not cut, as a path or a reason is only useful whole.
+priv fn Side.state(side: Side, mut out: Block, text: str, style: terminal.Style, start: u64) {
+    let _ = wrap(mut out, Ink.of(text, style), side.width, side.lead(if out.height() == start { "⎿" } else { " " }), side.lead(" "))
+}

@@ -1,0 +1,1352 @@
+namespace dshblood
+
+priv fn hear(mut s: Session, mut app: App, line: str) { s.line(mut app, line) ?? () }
+
+priv fn event(mut s: Session, mut app: App, kind: str, data: str) {
+    hear(mut s, mut app, "{\"method\":\"session.event\",\"params\":{\"sessionId\":\"s\",\"event\":{\"type\":\"$kind\",\"data\":$data}}}")
+}
+
+/// A session that is up, and whatever it sent so far forgotten.
+priv fn ready(mut app: App) -> Session {
+    let s = Session.new("s", "mock/big/v2", Folders { cwd: "/w", home: "/h" })
+    app.phase = .Starting
+    hear(mut s, mut app, "{\"method\":\"live/ready\",\"params\":{}}")
+    hear(mut s, mut app, "{\"id\":1,\"result\":{}}")
+    s.out = []
+    s
+}
+
+priv fn last(app: App) -> Item { app.log.items[app.log.items.len() - 1].clone() }
+
+test "a prompt written while Harness starts is sent once it is ready" {
+    let app = App.new("~")
+    let s = Session.new("s", "", Folders { cwd: "/w", home: "/h" })
+    app.phase = .Starting
+    let _ = s.submit(mut app, "say \"hi\"\n")
+    assert s.out.len() == 0 && last(app).kind == .User
+    hear(mut s, mut app, "{\"method\":\"live/ready\",\"params\":{\"provider\":\"p\",\"model\":\"a/b\"}}")
+    assert app.route.model == "p/a/b"
+    assert s.out[0].contains("\"provider\":\"p\",\"model\":\"a/b\"")
+    hear(mut s, mut app, "{\"id\":1,\"result\":{}}")
+    assert app.phase == .Ready && s.out.len() == 4
+    assert s.out[1].contains("\"text\":\"say \\\"hi\\\"\\n\"")
+}
+
+/// The event for a message of the user's.
+priv fn said(id: str, text: str) -> str {
+    "{\"id\":\"$id\",\"source\":{\"kind\":\"user\"},\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}"
+}
+
+test "messages are matched by id, so a steer may overtake a queued prompt" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    let _ = s.submit(mut app, "one")
+    assert app.turn == .Sent && app.log.items.len() == 2
+    // Its event comes before the reply that names it.
+    event(mut s, mut app, "user/message", said("m1", "one"))
+    event(mut s, mut app, "user/message", "{\"source\":{\"kind\":\"time-context\"},\"content\":[]}")
+    hear(mut s, mut app, "{\"id\":11,\"result\":{\"kind\":\"prompt\",\"messageId\":\"m1\"}}")
+    assert app.log.items.len() == 2 && app.sent.len() == 0
+    event(mut s, mut app, "turn/start", "{}")
+    let _ = s.submit(mut app, "/queue later")
+    let _ = s.submit(mut app, "now")
+    hear(mut s, mut app, "{\"id\":12,\"result\":{\"kind\":\"prompt\",\"messageId\":\"m2\"}}")
+    assert app.sent[0].how == .Queued && app.sent[1].how == .Steer && app.log.items.len() == 2
+    event(mut s, mut app, "user/message", said("s-m13", "now"))
+    assert last(app).kind == .Steer && app.sent.len() == 1
+    event(mut s, mut app, "user/message", said("m2", "later"))
+    assert last(app).kind == .User && last(app).text == "later" && app.sent.len() == 0
+}
+
+test "a steer Harness refuses, or never took, goes back to the draft" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    event(mut s, mut app, "turn/start", "{}")
+    let _ = s.submit(mut app, "one")
+    hear(mut s, mut app, "{\"method\":\"live/error\",\"params\":{\"about\":\"live/steer\",\"id\":\"s-m11\",\"message\":\"no\"}}")
+    assert app.draft.text == "one" && app.sent.len() == 0
+    let _ = s.submit(mut app, "two")
+    s.closed(mut app, "")
+    assert app.draft.text == "two\none" && app.turn == .Idle
+}
+
+test "a command is never echoed, but an unknown one turns out to be a prompt" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    let _ = s.submit(mut app, "/compact")
+    assert app.log.items.len() == 1 && app.turn == .Sent
+    hear(mut s, mut app, "{\"id\":11,\"result\":{\"kind\":\"command\"}}")
+    assert app.turn == .Idle && app.sent.len() == 0
+    let _ = s.submit(mut app, "/etc/hosts?")
+    event(mut s, mut app, "user/message", said("m", "/etc/hosts?"))
+    assert last(app).text == "/etc/hosts?"
+    assert s.submit(mut app, "/quit")
+}
+
+test "another session replaces the screen only once Harness has it" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.log.user("old")
+    let _ = s.submit(mut app, "/resume")
+    hear(mut s, mut app, "{\"method\":\"live/sessions\",\"params\":{\"sessions\":[{\"id\":\"s\",\"cwd\":\"/w\",\"age\":1},{\"id\":\"past\",\"cwd\":\"/h/x\",\"age\":7200}]}}")
+    hear(mut s, mut app, "{\"method\":\"live/titles\",\"params\":{\"titles\":[{\"id\":\"past\",\"title\":\"Fix it\"}]}}")
+    app.list.search("fix")
+    assert app.list.chosen() == .Some("past") && app.list.items[1].detail == "2h ago · ~/x"
+    s.open(mut app, "past")
+    assert app.turn == .Opening && app.log.items.len() == 2
+    hear(mut s, mut app, "{\"id\":2,\"error\":{\"message\":\"gone\"}}")
+    assert app.turn == .Idle && s.id == "s" && last(app).kind == .Error
+    s.open(mut app, "past")
+    hear(mut s, mut app, "{\"id\":2,\"result\":{}}")
+    assert s.id == "past" && app.cwd == "~/x"
+    hear(mut s, mut app, "{\"method\":\"session.event\",\"params\":{\"sessionId\":\"past\",\"event\":{\"type\":\"user/message\",\"data\":${said("m", "hello")}}}}")
+    assert last(app).text == "hello"
+    hear(mut s, mut app, "{\"method\":\"live/history\",\"params\":{\"sessionId\":\"past\",\"running\":false,\"more\":false}}")
+    assert app.turn == .Idle
+}
+
+test "the menu follows the draft" {
+    let app = App.new("~")
+    app.sync_menu()
+    app.draft.insert("/")
+    app.sync_menu()
+    assert app.list.kind == .Closed
+    app.commands = menu([Choice.command("/compact", "")])
+    app.sync_menu()
+    assert app.list.kind == .Menu && app.list.shown.len() == app.commands.len()
+    app.draft.insert("c")
+    app.sync_menu()
+    assert app.list.chosen() == .Some("/clear")
+    app.draft.insert("x y")
+    app.sync_menu()
+    assert app.list.kind == .Closed
+}
+
+test "commands stand in dshrs's order, and those that need more leave room for it" {
+    let all = menu([Choice.command("/compact", "c"), Choice.command("/extra", "e"), Choice.command("/export", "e")])
+    assert all[0].value == "/model" && all[1].value == "/sessions" && all[4].value == "/compact" && all[all.len() - 1].value == "/extra"
+    let app = App.new("~")
+    app.commands = move all
+    app.draft.replace("/attach")
+    app.sync_menu()
+    let acts: Vec<Act> = []
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert app.draft.text == "/attach "
+}
+
+test "a whole command name wins over a longer one" {
+    let app = App.new("~")
+    app.commands = menu([])
+    app.draft.insert("/session")
+    app.sync_menu()
+    assert app.list.chosen() == .Some("/session")
+}
+
+test "lists draw at every small size" {
+    let app = App.new("~")
+    app.commands = menu([])
+    for kind in [Listing.Menu, .Sessions, .Models, .Efforts, .Permissions, .Context, .Cache, .Enter, .Skills, .Providers] {
+        app.commands[0].mark = "✓ current"
+        app.list.open(kind, app.commands.clone(), "")
+        for rows in 1..24 { for cols in 1..40 {
+            let g = terminal.new_grid(cols, rows)
+            app.draw(mut g, 0)
+            app.list.step(true, 1)
+            assert g.cols == cols && g.rows == rows
+        } }
+    }
+}
+
+test "the committed reply replaces what was streamed, and a failed attempt leaves nothing" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    let _ = app.log.layout(40)
+    for piece in ["Hal", "lo"] { hear(mut s, mut app, "{\"method\":\"live/text\",\"params\":{\"sessionId\":\"s\",\"text\":\"$piece\"}}") }
+    let _ = app.log.layout(40)
+    assert last(app).text == "Hallo" && app.log.open.is_some()
+    event(mut s, mut app, "assistant/attempt", "{}")
+    assert app.log.items.len() == 1 && app.log.open.is_none()
+    assert app.log.layout(40) == app.log.height()
+    hear(mut s, mut app, "{\"method\":\"live/text\",\"params\":{\"sessionId\":\"s\",\"text\":\"Hel\"}}")
+    event(mut s, mut app, "assistant/message", "{\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]}}")
+    assert app.log.items.len() == 2 && last(app).text == "Hello"
+}
+
+test "another session's events and broken lines change nothing" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    for line in [
+        "{\"method\":\"live/text\",\"params\":{\"sessionId\":\"child\",\"text\":\"x\"}}", "", "{", "[]", "null",
+        "{\"id\":2}", "{\"method\":\"session.event\"}", "{\"method\":7}",
+        "{\"method\":\"session.event\",\"params\":{\"sessionId\":\"s\",\"event\":{\"type\":\"tool/result\",\"data\":{\"message\":3}}}}",
+    ] { hear(mut s, mut app, line) }
+    assert app.log.items.len() == 1
+}
+
+test "keys typed before an approval was on screen never answer it" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    event(mut s, mut app, "tool/call", "{\"callId\":\"c\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}")
+    hear(mut s, mut app, "{\"id\":\"req_1\",\"method\":\"approval/request\",\"params\":{\"sessionId\":\"s\",\"callId\":\"c\",\"toolName\":\"bash\"}}")
+    assert app.asks.len() == 1 && app.asks[0].yes
+    let ms: u64 = 1_000_000
+    assert app.asks[0].key(terminal.KEY_ENTER, 100 * ms) == .Wait
+    let g = terminal.new_grid(60, 20)
+    app.draw(mut g, 100 * ms)
+    assert app.asks[0].key(terminal.KEY_ENTER, 110 * ms) == .Wait
+    // Each early key starts the rest again.
+    assert app.asks[0].key(terminal.KEY_ENTER, 600 * ms) == .Wait
+    assert app.asks[0].key(terminal.KEY_ENTER, 1101 * ms) == .Allow
+}
+
+test "ordinary typing never answers an approval" {
+    let app = App.new("~")
+    app.asks.push(Ask.new(Request { id: "r", call: "c", tool: "bash", reason: "", session: "s" }, .Some("{\"command\":\"ls\"}"), false))
+    let ms: u64 = 1_000_000
+    let g = terminal.new_grid(60, 20)
+    app.draw(mut g, 1000 * ms)
+    for at in [1080u64, 1300, 1620, 2000] { assert app.asks[0].key('o', at * ms) == .Wait }
+    assert app.asks[0].key(terminal.KEY_ENTER, 2200 * ms) == .Wait
+}
+
+test "an approval writes out characters nobody can see" {
+    let app = App.new("~")
+    app.asks.push(Ask.new(Request { id: "r", call: "c", tool: "ba\u{200b}sh", reason: "", session: "s" }, .Some("{\"command\":\"cat a\u{2060}b\u{e0041}\",\"x\u{feff}y\":\"1\"}"), false))
+    let g = terminal.new_grid(100, 20)
+    app.draw(mut g, 0)
+    let all = ""
+    for y in 0..g.rows { for x in 0..g.cols { if terminal.cell_width(g, x, y) > 0 { all.push(terminal.cell_text(g, x, y)) } } }
+    assert all.contains("ba\\u{200b}sh") && all.contains("cat a\\u{2060}b\\u{e0041}") && all.contains("x\\u{feff}y: 1")
+}
+
+test "two open calls with one id are not shown as either" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    for command in ["ls", "rm"] { event(mut s, mut app, "tool/call", "{\"callId\":\"c\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"$command\\\"}\"}") }
+    hear(mut s, mut app, "{\"id\":\"req_1\",\"method\":\"approval/request\",\"params\":{\"sessionId\":\"s\",\"callId\":\"c\",\"toolName\":\"bash\"}}")
+    assert !app.asks[0].yes
+}
+
+test "an approval without details starts on No and goes away with its turn" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    hear(mut s, mut app, "{\"id\":\"req_1\",\"method\":\"approval/request\",\"params\":{\"sessionId\":\"child\",\"toolName\":\"bash\"}}")
+    assert !app.asks[0].yes && app.asks[0].child
+    // It is the subagent's, so only the end of that one's turn takes it away.
+    event(mut s, mut app, "turn/end", "{\"reason\":{\"kind\":\"aborted\",\"reason\":{\"kind\":\"user\"}}}")
+    assert app.asks.len() == 1 && last(app).kind == .Note
+    hear(mut s, mut app, "{\"method\":\"session.event\",\"params\":{\"sessionId\":\"child\",\"event\":{\"type\":\"turn/end\",\"data\":{}}}}")
+    assert app.asks.len() == 0
+}
+
+test "approvals draw at every small size" {
+    let app = App.new("~")
+    app.asks.push(Ask.new(Request { id: "r", call: "c", tool: "write", reason: "because", session: "s" }, .Some("{\"path\":\"a\",\"content\":\"1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\"}"), false))
+    for rows in 1..24 { for cols in 1..40 {
+        let g = terminal.new_grid(cols, rows)
+        app.draw(mut g, 0)
+        app.asks[0].scroll(true, 3)
+        assert g.cols == cols && g.rows == rows
+    } }
+}
+
+test "a model is used only once Harness agrees" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    let _ = s.submit(mut app, "/model lab/a/b high")
+    assert s.out[0].contains("\"provider\":\"lab\",\"model\":\"a/b\",\"reasoningEffort\":\"high\"") && s.route.model == "mock/big/v2"
+    s.out = []
+    hear(mut s, mut app, "{\"id\":11,\"error\":{\"message\":\"no\"}}")
+    assert app.route.model == "mock/big/v2" && last(app).kind == .Error && s.out.len() == 0
+    let _ = s.submit(mut app, "/model lab/a/b")
+    hear(mut s, mut app, "{\"id\":12,\"result\":{}}")
+    assert app.route.model == "lab/a/b" && s.out.len() == 3 && s.out[2].contains("live/model\"")
+    // An answer about the model before it is ignored.
+    hear(mut s, mut app, "{\"method\":\"live/efforts\",\"params\":{\"provider\":\"mock\",\"model\":\"big/v2\",\"efforts\":[{\"id\":\"x\",\"name\":\"X\"}]}}")
+    assert app.next_effort() == .None
+    hear(mut s, mut app, "{\"method\":\"live/efforts\",\"params\":{\"provider\":\"lab\",\"model\":\"a/b\",\"efforts\":[{\"id\":\"off\",\"name\":\"Off\"},{\"id\":\"low\",\"name\":\"Low\"}]}}")
+    assert app.next_effort() == .Some("/reasoning low")
+    app.route.effort = "low"
+    assert app.next_effort() == .Some("/reasoning off")
+}
+
+test "dshrs's model gives way to Harness's default when it is not available" {
+    let app = App.new("~")
+    let s = Session.new("s", "gone/x", Folders { cwd: "/w", home: "/h" })
+    s.optional = true
+    app.phase = .Starting
+    hear(mut s, mut app, "{\"method\":\"live/ready\",\"params\":{\"provider\":\"p\",\"model\":\"m\"}}")
+    assert s.out[0].contains("\"provider\":\"gone\"")
+    hear(mut s, mut app, "{\"id\":1,\"error\":{\"message\":\"no\"}}")
+    assert app.phase == .Starting && s.out[1].contains("\"provider\":\"p\"") && app.route.model == "p/m"
+    hear(mut s, mut app, "{\"id\":1,\"error\":{\"message\":\"no\"}}")
+    assert app.phase == .Lost
+}
+
+priv fn asked(mut s: Session, mut app: App) {
+    hear(mut s, mut app, "{\"id\":\"q\",\"method\":\"user-question/ask\",\"params\":{\"requestId\":\"r\",\"sessionId\":\"s\",\"questions\":[{\"id\":\"a\",\"header\":\"Plan\",\"question\":\"Go?\",\"detail\":\"- one\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"N\\\"o\",\"description\":\"d\"}]},{\"id\":\"b\",\"question\":\"Which?\",\"multiSelect\":true,\"options\":[{\"label\":\"x\"},{\"label\":\"y\"},{\"label\":\"z\"}]},{\"id\":\"c\",\"question\":\"Name?\"}]}}")
+}
+
+test "questions are answered in turn, and a key from before they appeared does not count" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    asked(mut s, mut app)
+    assert last(app).text == "**Plan**\n\n- one"
+    let ms: u64 = 1_000_000
+    assert app.inquiries[0].key('2', 0, 90 * ms) == .Wait
+    let g = terminal.new_grid(60, 24)
+    app.draw(mut g, 100 * ms)
+    assert app.inquiries[0].key('2', 0, 110 * ms) == .Wait && app.inquiries[0].now == 0
+    let t = 700 * ms
+    let q = app.inquiries[0].clone()
+    let _ = q.key('2', 0, t)
+    assert q.now == 1
+    // Going back keeps the choice open to change.
+    let _ = q.key(terminal.KEY_ESCAPE, 0, t)
+    assert q.now == 0
+    let _ = q.key('2', 0, t)
+    let _ = q.key(' ', 0, t)
+    let _ = q.key(terminal.KEY_UP, 0, t)
+    let _ = q.key(terminal.KEY_UP, 0, t)
+    let _ = q.key(' ', 0, t)
+    let _ = q.key(terminal.KEY_ENTER, 0, t)
+    assert q.now == 2 && q.typing && q.key(terminal.KEY_ENTER, 0, t) == .Wait
+    let _ = q.key('Z', terminal.MOD_SHIFT, t)
+    assert q.key(terminal.KEY_ENTER, 0, t) == .Done
+    assert q.answers() == "{\"answers\":[{\"id\":\"a\",\"selected\":[\"N\\\"o\"]},{\"id\":\"b\",\"selected\":[\"x\",\"z\"]},{\"id\":\"c\",\"selected\":[],\"custom\":\"Z\"}]}"
+    assert q.summary() == "Plan → N\"o · Which? → x, z · Name? → Z"
+}
+
+test "a question goes away when Harness withdraws it" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    asked(mut s, mut app)
+    hear(mut s, mut app, "{\"method\":\"user-question.cancelled\",\"params\":{\"requestId\":\"other\"}}")
+    assert app.inquiries.len() == 1
+    hear(mut s, mut app, "{\"method\":\"user-question.cancelled\",\"params\":{\"requestId\":\"r\"}}")
+    assert app.inquiries.len() == 0 && last(app).kind == .Note
+}
+
+test "questions draw at every small size" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    asked(mut s, mut app)
+    for i in 0..3 {
+        for typing in [false, true] {
+            app.inquiries[0].now = i
+            app.inquiries[0].typing = typing
+            if typing { app.inquiries[0].paste("a\nb\nc\nd\ne\nf\ng") }
+            for rows in 1..30 { for cols in 1..40 {
+                let g = terminal.new_grid(cols, rows)
+                app.inquiries[0].at = rows % (app.inquiries[0].questions[i].options.len() + 1)
+                app.draw(mut g, 0)
+                assert g.cols == cols && g.rows == rows
+            } }
+        }
+    }
+}
+
+test "a model reply commits only the route whose request it answers" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    let _ = s.submit(mut app, "/model lab/a")
+    let _ = s.submit(mut app, "/model lab/b")
+    s.out = []
+    hear(mut s, mut app, "{\"id\":11,\"result\":{}}")
+    assert app.route.model == "lab/a" && s.pending.len() == 1
+    hear(mut s, mut app, "{\"id\":12,\"error\":{\"message\":\"no\"}}")
+    assert app.route.model == "lab/a" && s.pending.len() == 0 && last(app).kind == .Error
+}
+
+test "an approval with no visible arguments still starts on No" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    event(mut s, mut app, "tool/call", "{\"callId\":\"c\",\"name\":\"bash\"}")
+    hear(mut s, mut app, "{\"id\":\"req_1\",\"method\":\"approval/request\",\"params\":{\"sessionId\":\"s\",\"callId\":\"c\",\"toolName\":\"bash\"}}")
+    assert app.asks.len() == 1 && !app.asks[0].yes
+    let empty = Ask.new(Request { id: "r", call: "c", tool: "bash", reason: "", session: "s" }, .Some("{}"), false)
+    assert !empty.yes && empty.details.len() == 0
+}
+
+test "a tool result closes its pending approval and records the output" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    event(mut s, mut app, "tool/call", "{\"callId\":\"c\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}")
+    hear(mut s, mut app, "{\"id\":\"req_1\",\"method\":\"approval/request\",\"params\":{\"sessionId\":\"s\",\"callId\":\"c\",\"toolName\":\"bash\"}}")
+    assert app.asks.len() == 1 && s.calls.len() == 1
+    event(mut s, mut app, "tool/result", "{\"message\":{\"toolCallId\":\"c\",\"content\":[{\"type\":\"text\",\"text\":\"out\"}]}}")
+    assert app.asks.len() == 0 && s.calls.len() == 0
+    let run = app.log.items[app.log.items.len() - 1]
+    assert run.kind == .Run && run.calls[0].output is .Some("out")
+}
+
+test "a panel arriving over shortcuts becomes the only active surface" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.help = true
+    assert app.surface() == .Help
+    event(mut s, mut app, "tool/call", "{\"callId\":\"c\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}")
+    hear(mut s, mut app, "{\"id\":\"req_1\",\"method\":\"approval/request\",\"params\":{\"sessionId\":\"s\",\"callId\":\"c\",\"toolName\":\"bash\"}}")
+    assert !app.help && app.surface() == .Approval
+    app.asks = []
+    app.list.open(.Models, [], "")
+    app.help = true
+    assert app.surface() == .Help
+    asked(mut s, mut app)
+    assert !app.help && app.surface() == .Question
+}
+
+test "stop waits until every queued prompt has an id Harness gave it" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    event(mut s, mut app, "turn/start", "{}")
+    let _ = s.submit(mut app, "/queue first")
+    let _ = s.submit(mut app, "/queue second")
+    s.out = []
+    s.stop(mut app)
+    assert app.turn == .Stopping && s.out.len() == 0
+    hear(mut s, mut app, "{\"id\":11,\"result\":{\"kind\":\"prompt\",\"messageId\":\"m1\"}}")
+    assert app.turn == .Stopping && s.out.len() == 0
+    hear(mut s, mut app, "{\"id\":12,\"result\":{\"kind\":\"prompt\",\"messageId\":\"m2\"}}")
+    assert s.out.len() == 1 && s.out[0].contains("\"method\":\"live/stop\"")
+    assert s.out[0].contains("\"waiting\":[\"m1\",\"m2\"]")
+}
+
+test "a pending stop still returns queued prompts if the turn ends first" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    event(mut s, mut app, "turn/start", "{}")
+    let _ = s.submit(mut app, "/queue later")
+    s.out = []
+    s.stop(mut app)
+    app.status(false)
+    assert app.turn == .Idle && s.out.len() == 0
+    hear(mut s, mut app, "{\"id\":11,\"result\":{\"kind\":\"prompt\",\"messageId\":\"m1\"}}")
+    assert s.out.len() == 1 && s.out[0].contains("\"method\":\"live/stop\"")
+    assert s.out[0].contains("\"waiting\":[\"m1\"]")
+}
+
+test "a capped session list still reports the real total" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.list.open(.Sessions, [], "")
+    hear(mut s, mut app, "{\"method\":\"live/sessions\",\"params\":{\"total\":250,\"sessions\":[{\"id\":\"s\",\"cwd\":\"/w\",\"age\":1}]}}")
+    assert app.list.total == 250 && app.list.items.len() == 1
+}
+
+/// The titles that are asked for next.
+priv fn titles_asked(mut s: Session, mut app: App) -> str {
+    s.out = []
+    s.post(mut app)
+    if s.out.len() == 0 { return "" }
+    let from = std.bytes.find_byte(s.out[0], 0, s.out[0].len(), '[')
+    let ids = s.out[0][from + 1..s.out[0].len() - 3].clone()
+    ids.replace("\"", "").clone()
+}
+
+priv fn titles_said(mut s: Session, mut app: App, titles: str) { hear(mut s, mut app, "{\"method\":\"live/titles\",\"params\":{\"id\":\"${app.list.reading}\",\"titles\":[$titles]}}") }
+
+test "titles are read for the sessions on screen, or for all while one is looked for" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    let rows = ""
+    for i in 0..250 { rows.push("${if i > 0 { "," } else { "" }}${past_row("n$i")}") }
+    let line = "{\"method\":\"live/sessions\",\"params\":{\"sessions\":[$rows]}}"
+    app.list.open(.Sessions, [], "")
+    // A screen with room for twelve.
+    app.list.fits = app.list.room(27).0
+    assert app.list.fits == 12
+    hear(mut s, mut app, line)
+    assert titles_asked(mut s, mut app) == "n0,n1,n2,n3,n4,n5,n6,n7,n8,n9"
+    // One request at a time.
+    assert titles_asked(mut s, mut app) == ""
+    titles_said(mut s, mut app, "{\"id\":\"n3\",\"title\":\"Fix it\"},{\"id\":\"n4\"}")
+    assert app.list.items[3].label == "Fix it" && app.list.items[4].label == "Untitled · n4"
+    assert titles_asked(mut s, mut app) == "n10,n11"
+    // One that cannot be read is not asked for again.
+    let asked = app.list.reading
+    hear(mut s, mut app, "{\"method\":\"live/error\",\"params\":{\"about\":\"live/titles\",\"id\":\"1\",\"message\":\"no\"}}")
+    assert app.list.reading == asked
+    hear(mut s, mut app, "{\"method\":\"live/error\",\"params\":{\"about\":\"live/titles\",\"id\":\"$asked\",\"message\":\"no\"}}")
+    assert titles_asked(mut s, mut app) == ""
+    // Only what is drawn, after scrolling too: the selection is on the last row.
+    app.list.step(true, 50)
+    assert titles_asked(mut s, mut app) == "n39,n40,n41,n42,n43,n44,n45,n46,n47,n48"
+    titles_said(mut s, mut app, "")
+    app.list.search("zzz")
+    let more: u64 = 0
+    while titles_asked(mut s, mut app).len() > 0 { more += 1; titles_said(mut s, mut app, "") }
+    // The 228 that are left, ten at a time.
+    assert more == 23
+    app.list.close()
+    assert titles_asked(mut s, mut app) == ""
+}
+
+test "titles from before are there at once and read again, after those that are missing" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    let line = "{\"method\":\"live/sessions\",\"params\":{\"sessions\":[{\"id\":\"a\",\"cwd\":\"/w\",\"age\":1,\"title\":\"Old\"},${past_row("b")}]}}"
+    app.list.open(.Sessions, [], "")
+    app.list.fits = 9
+    hear(mut s, mut app, line)
+    assert app.list.items[0].label == "Old"
+    app.list.search("x")
+    assert titles_asked(mut s, mut app) == "b,a"
+    // What was asked for a list that was closed is of use too, and the next still waits for its own.
+    let before = app.list.reading
+    hear(mut s, mut app, line)
+    assert titles_asked(mut s, mut app) == "b,a"
+    let newer = app.list.reading
+    hear(mut s, mut app, "{\"method\":\"live/titles\",\"params\":{\"id\":\"$before\",\"titles\":[{\"id\":\"a\",\"title\":\"Late\"},{\"id\":\"b\",\"title\":\"First\"}]}}")
+    assert app.list.items[0].label == "Late" && app.list.items[1].label == "First" && app.list.reading == newer && titles_asked(mut s, mut app) == ""
+    // So it does while more of them come.
+    hear(mut s, mut app, "{\"method\":\"live/titles\",\"params\":{\"id\":\"$newer\",\"more\":true,\"titles\":[{\"id\":\"a\",\"title\":\"New\"}]}}")
+    assert app.list.items[0].label == "New" && app.list.reading == newer
+    // A title that is gone goes from the list too.
+    titles_said(mut s, mut app, "{\"id\":\"a\"}")
+    assert app.list.items[0].label == "Untitled · a"
+}
+
+test "a provider that does not answer is seen and cannot be chosen, and the rest of a list keeps the selection" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    let _ = s.submit(mut app, "/model b")
+    assert app.list.kind == .Models && app.list.query == "b"
+    hear(mut s, mut app, "{\"method\":\"live/models\",\"params\":{\"models\":[{\"route\":\"x/ab\"},{\"route\":\"x/bb\"}]}}")
+    app.list.step(true, 1)
+    let chosen = app.list.chosen() ?? ""
+    hear(mut s, mut app, "{\"method\":\"live/models\",\"params\":{\"models\":[{\"down\":\"bad\",\"why\":\"timed out\"},{\"route\":\"x/ab\"},{\"route\":\"x/bb\"}]}}")
+    assert app.list.items.len() == 3 && app.list.chosen() == .Some(chosen) && app.list.query == "b"
+    assert app.list.items[0].label == "bad" && app.list.items[0].mark == UNAVAILABLE && app.list.items[0].detail == "timed out"
+    app.list.select("")
+    let acts: Vec<Act> = []
+    app.key(terminal.KEY_ENTER, 0, SECOND_NS, mut acts)
+    assert app.list.kind == .Models && (acts.len() == 0 || acts[0] is .Nothing)
+}
+
+priv fn facts_line(more: str) -> str {
+    "{\"method\":\"live/facts\",\"params\":{\"sessionId\":\"s\",\"quiet\":false,\"facts\":{$more}}}"
+}
+
+test "the footer drops its parts in order, and the meter last" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.cwd = "~/work"
+    app.tokens_in = 1200
+    app.tokens_out = 5
+    hear(mut s, mut app, facts_line("\"permission\":\"workspace-write\",\"context\":{\"used\":123400,\"window\":1000000},\"usage\":{\"fresh\":100,\"read\":900,\"written\":0,\"output\":5}"))
+    let all = app.footer_facts(120, 100).text
+    assert all == "workspace-write • ~/work • CH90.0% • ↑1.2k ↓5 • ━━━─────────────────  123.4k of 1.00M (12%)"
+    // A shorter meter comes before losing the permission.
+    assert app.footer_facts(120, 90).text.contains("↓5 • ━━──────────  123.4k") && app.footer_facts(120, 60).text.starts_with("workspace-write")
+    assert app.footer_facts(120, 40).text == "~/work • CH90.0% • ↑1.2k ↓5 • ctx ~12%"
+    assert app.footer_facts(120, 20).text == "↑1.2k ↓5 • ctx ~12%" && app.footer_facts(120, 9).text == "ctx ~12%"
+    assert app.footer_facts(120, 3).text == "" && app.footer_facts(50, 40).text == "~/work • CH90.0% • ↑1.2k ↓5"
+    assert app.command("/context", "toggle") && !app.footer_facts(120, 100).text.contains("ctx")
+}
+
+test "plan mode that starts by itself is noted, and a commanded one is not" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    event(mut s, mut app, "plan/mode", "{\"active\":true}")
+    assert app.facts.plan && last(app).text == "Plan mode on"
+    let _ = s.submit(mut app, "/plan off")
+    event(mut s, mut app, "plan/mode", "{\"active\":false}")
+    assert !app.facts.plan && last(app).text == "Plan mode on"
+}
+
+test "Alt+P takes the next preset, and the list marks the one in use" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    let reply = "{\"method\":\"live/permissions\",\"params\":{\"current\":\"b\",\"options\":[{\"value\":\"a\",\"name\":\"a\",\"sandbox\":\"read-only\"},{\"value\":\"b\",\"name\":\"b\",\"sandbox\":\"danger-full-access\"}]}}"
+    let _ = s.submit(mut app, "/permissions")
+    hear(mut s, mut app, reply)
+    assert app.list.kind == .Permissions && app.list.at == 1 && app.list.items[1].mark == "✓ current"
+    assert app.list.items[1].detail == "unrestricted" && app.list.items[0].detail == ""
+    app.list.close()
+    // Closed before the answer: it stays closed and nothing changes.
+    let sent = s.out.len()
+    hear(mut s, mut app, reply)
+    assert app.list.kind == .Closed && s.out.len() == sent
+    app.next_permission = true
+    let _ = s.submit(mut app, "/permissions")
+    hear(mut s, mut app, reply)
+    assert s.out[s.out.len() - 1].contains("/permission a") && !app.next_permission
+}
+
+test "a cache rate is 100% only without a miss" {
+    let u = Usage { fresh: 1, read: 1_000_000, written: 0, output: 0 }
+    assert u.rate() == .Some("99.9%") && Usage { fresh: 0, ..u }.rate() == .Some("100%")
+    assert Usage { fresh: 5, read: 0, written: 0, output: 0 }.rate().is_none()
+    assert tokens(999) == "999" && tokens(1_234_567) == "1.23M" && tokens(1_050_000) == "1.05M"
+}
+
+test "/cd moves the session, and what is sent meanwhile waits" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    let _ = s.submit(mut app, "/cd ~/lib")
+    assert s.out.len() == 1 && s.out[0].contains("\"path\":\"/h/lib\"")
+    let _ = s.submit(mut app, "hello")
+    assert s.out.len() == 1 && app.waiting() == 1
+    hear(mut s, mut app, "{\"id\":${s.moving},\"result\":{\"cwd\":\"/h/lib\"}}")
+    assert app.cwd == "~/lib" && s.folder == "/h/lib" && app.log.items[0].text == "~/lib"
+    s.advance(mut app)
+    assert app.waiting() == 0 && s.out.len() == 2
+    // Not while a turn runs.
+    let _ = s.submit(mut app, "/cd /")
+    assert s.out.len() == 2 && app.draft.text == "/cd /"
+}
+
+test "a refused folder changes nothing" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    let _ = s.submit(mut app, "/cd nowhere")
+    hear(mut s, mut app, "{\"id\":${s.moving},\"error\":{\"message\":\"no such folder\"}}")
+    assert app.cwd == "~" && s.moving == 0 && last(app).kind == .Error
+}
+
+test "skills join the menu once, and a command keeps its name" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.commands = menu([])
+    let acts: Vec<Act> = []
+    app.key('/', 0, SECOND_NS, mut acts)
+    app.key('r', 0, SECOND_NS, mut acts)
+    s.post(mut app)
+    s.post(mut app)
+    assert s.out.len() == 1 && s.out[0].contains("live/skills")
+    hear(mut s, mut app, "{\"method\":\"live/skills\",\"params\":{\"skills\":[{\"name\":\"review\",\"about\":\"Reads the diff\"},{\"name\":\"new\",\"about\":\"x\"}]}}")
+    assert app.skills.len() == 1
+    app.key('e', 0, SECOND_NS, mut acts)
+    app.key('v', 0, SECOND_NS, mut acts)
+    assert app.list.kind == .Menu && app.list.chosen() == .Some("/review")
+    app.key(terminal.KEY_TAB, 0, SECOND_NS, mut acts)
+    assert app.draft.text == "/review "
+}
+
+test "the last session of a folder opens first, and a first prompt waits for it" {
+    let app = App.new("~")
+    let s = Session.new("s", "mock/big", Folders { cwd: "/w", home: "/h" })
+    app.phase = .Starting
+    s.begin = .Latest
+    app.shell.waiting.push(Waits { text: "go on", command: false, with: [] })
+    hear(mut s, mut app, "{\"method\":\"live/ready\",\"params\":{}}")
+    hear(mut s, mut app, "{\"id\":1,\"result\":{}}")
+    assert s.out[s.out.len() - 1].contains("live/latest") && app.turn == .Opening
+    s.advance(mut app)
+    assert app.waiting() == 1
+    hear(mut s, mut app, "{\"method\":\"live/latest\",\"params\":{\"id\":\"old\"}}")
+    assert s.out[s.out.len() - 1].contains("\"wanted\":\"old\"")
+    // There may be none.
+    s.begin = .Latest
+    app.turn = .Idle
+    hear(mut s, mut app, "{\"method\":\"live/latest\",\"params\":{}}")
+    s.advance(mut app)
+    assert app.waiting() == 0 && app.turn == .Sent
+}
+
+test "a prompt for a session that cannot open returns to the draft" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    s.open(mut app, "gone")
+    let _ = s.submit(mut app, "go on")
+    hear(mut s, mut app, "{\"method\":\"live/route\",\"params\":{}}")
+    assert app.waiting() == 1
+    hear(mut s, mut app, "{\"id\":2,\"error\":{\"message\":\"no such session\"}}")
+    assert app.turn == .Idle && app.waiting() == 0 && app.draft.text == "go on"
+}
+
+test "with its model gone a prompt stays in the draft until another is chosen" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    hear(mut s, mut app, "{\"method\":\"live/left\",\"params\":{\"provider\":\"mock\",\"models\":[\"small\"]}}")
+    app.draft.replace("go on")
+    let acts: Vec<Act> = []
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert acts.len() == 0 && app.draft.text == "go on"
+    let _ = s.submit(mut app, "/model mock/small")
+    assert app.gone.len() > 0
+    hear(mut s, mut app, "{\"id\":\"${s.pending[0].id}\",\"result\":{}}")
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert acts.len() == 1
+}
+
+test "shortcuts scroll in a short window, and any other key closes them" {
+    let app = App.new("~")
+    app.help = true
+    let g = terminal.new_grid(50, 12)
+    app.draw(mut g, 0)
+    assert on_screen(g).contains("Enter") && !on_screen(g).contains("Ctrl+C")
+    let acts: Vec<Act> = []
+    for _ in 0..3 { app.key(terminal.KEY_PAGE_DOWN, 0, 0, mut acts) }
+    app.draw(mut g, 0)
+    assert app.help && on_screen(g).contains("Ctrl+C")
+    app.key('x', 0, 0, mut acts)
+    assert !app.help && app.draft.text.len() == 0
+}
+
+test "a compaction in the past is told, and none is under way" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    event(mut s, mut app, "compaction/summary", "{}")
+    event(mut s, mut app, "compaction/end", "{}")
+    assert last(app).text == "✓ Context compacted" && !app.compacting
+}
+
+priv fn past_row(id: str) -> str { "{\"id\":\"$id\",\"cwd\":\"/w\",\"age\":1}" }
+
+test "sessions start on the one before, and show the subagents of the selected one" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.before = "c"
+    app.list.open(.Sessions, [], "")
+    let roots = "\"kids\":2,\"total\":3,\"sessions\":[${past_row("s")},${past_row("b")},${past_row("c")}]"
+    hear(mut s, mut app, "{\"method\":\"live/sessions\",\"params\":{$roots}}")
+    assert app.list.chosen() == .Some("c") && app.list.note == " · 2 subagents"
+    let acts: Vec<Act> = []
+    app.key('s', terminal.MOD_CTRL, 0, mut acts)
+    assert app.post.len() == 1 && app.post[0].1 == ",\"under\":\"c\",\"name\":\"Untitled · c\""
+    hear(mut s, mut app, "{\"method\":\"live/sessions\",\"params\":{\"under\":\"c\",\"name\":\"Plan\",\"total\":1,\"sessions\":[${past_row("kid")}]}}")
+    let g = terminal.new_grid(100, 20)
+    app.draw(mut g, 0)
+    assert on_screen(g).contains("Subagents of Plan · 1 shown")
+    app.key(terminal.KEY_ESCAPE, 0, 0, mut acts)
+    assert app.list.kind == .Sessions && app.post[1].1 == ",\"select\":\"c\""
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert acts[acts.len() - 1] is .Open(id) && id == "c"
+}
+
+test "a draft and its attachments stay with their session" {
+    let app = App.new("~")
+    app.draft.replace("half")
+    app.attached.staged.push(Staged { name: "a.png", size: "1 B", file: false, block: "{}" })
+    app.swap_draft("a", "b", true)
+    assert app.draft.text == "" && app.attached.staged.len() == 0
+    app.draft.replace("other")
+    app.swap_draft("b", "a", true)
+    assert app.draft.text == "half" && app.attached.staged.len() == 1
+    app.swap_draft("a", "b", true)
+    assert app.draft.text == "other" && app.attached.staged.len() == 0
+    // A session that never began cannot be opened again, so nothing is left there.
+    app.swap_draft("new", "c", false)
+    assert app.draft.text == "other"
+    app.swap_draft("new", "a", false)
+    assert app.draft.text == "half" && app.history.stashed.len() == 1
+}
+
+test "a level is for the model that was asked for last, and late answers change nothing" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    let _ = s.submit(mut app, "/model lab/a")
+    let _ = s.submit(mut app, "/reasoning high")
+    assert s.out[1].contains("\"model\":\"a\"") && s.out[1].contains("high")
+    let (first, second) = (s.pending[0].id, s.pending[1].id)
+    hear(mut s, mut app, "{\"id\":$second,\"result\":{}}")
+    hear(mut s, mut app, "{\"id\":$first,\"result\":{}}")
+    assert app.route.model == "lab/a" && app.route.effort == "high" && s.pending.len() == 0
+    // The open session could not take it, so Harness goes back too.
+    hear(mut s, mut app, "{\"method\":\"live/error\",\"params\":{\"about\":\"live/model\",\"id\":\"${if s.undo is .Some(u) { u.id } else { 0 }}\",\"message\":\"no\"}}")
+    hear(mut s, mut app, "{\"id\":${s.pending[0].id},\"result\":{}}")
+    assert app.route.model == "mock/big/v2"
+    hear(mut s, mut app, "{\"method\":\"live/error\",\"params\":{\"about\":\"live/model\",\"id\":\"${if s.undo is .Some(u) { u.id } else { 0 }}\",\"message\":\"no\"}}")
+    assert s.pending.len() == 0
+}
+
+test "a stop goes out also if the message comes before its id, and nothing joins it" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    let _ = s.submit(mut app, "one")
+    s.stop(mut app)
+    event(mut s, mut app, "turn/start", "{}")
+    assert app.turn == .Stopping
+    s.out = []
+    let _ = s.submit(mut app, "next")
+    assert s.out.len() == 0 && app.waiting() == 1
+    event(mut s, mut app, "user/message", said("m1", "one"))
+    assert s.out.len() == 1 && s.out[0].contains("live/stop")
+    hear(mut s, mut app, "{\"id\":11,\"result\":{\"kind\":\"prompt\",\"messageId\":\"m1\"}}")
+    s.advance(mut app)
+    assert s.out.len() == 1 && app.waiting() == 1
+    event(mut s, mut app, "turn/end", "{}")
+    app.status(false)
+    s.advance(mut app)
+    assert s.out.len() == 2 && s.out[1].contains("next")
+}
+
+test "a compaction ends once, and one the user stopped did not fail" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    event(mut s, mut app, "compaction/start", "{\"compactionId\":\"b\"}")
+    let n = app.log.items.len()
+    event(mut s, mut app, "compaction/end", "{\"compactionId\":\"a\",\"error\":\"late\"}")
+    assert app.compacting && app.log.items.len() == n
+    s.stop(mut app)
+    assert s.out[s.out.len() - 1].contains("live/uncompact")
+    event(mut s, mut app, "compaction/end", "{\"compactionId\":\"b\",\"error\":\"aborted\"}")
+    assert !app.compacting && last(app).text == "Compaction stopped" && last(app).kind == .Note
+    event(mut s, mut app, "compaction/start", "{\"compactionId\":\"c\"}")
+    event(mut s, mut app, "compaction/end", "{\"compactionId\":\"c\",\"error\":\"too long\"}")
+    assert last(app).text == "Compaction failed: too long"
+    // Only the end of one may be in what is read again.
+    app.turn = .Opening
+    event(mut s, mut app, "compaction/end", "{\"compactionId\":\"d\"}")
+    assert last(app).text == "Compaction ended"
+    app.compacting = true
+    hear(mut s, mut app, "{\"method\":\"live/error\",\"params\":{\"about\":\"live/uncompact\",\"message\":\"the session is not open\"}}")
+    assert !app.compacting
+}
+
+test "compacting does not count as work" {
+    let app = App.new("~")
+    app.turn = .Running
+    let _ = app.track(SECOND_NS)
+    app.compacting = true
+    let _ = app.track(3 * SECOND_NS)
+    let _ = app.track(60 * SECOND_NS)
+    app.compacting = false
+    let _ = app.track(61 * SECOND_NS)
+    app.turn = .Idle
+    assert app.track(63 * SECOND_NS) && app.act.done == "Worked for 4s"
+}
+
+test "the keys for modes leave open lists alone, and do not press twice" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    let acts: Vec<Act> = []
+    app.key('g', terminal.MOD_ALT, 0, mut acts)
+    assert acts.len() == 1 && acts[0] is .Send(text) && text == "/plan"
+    let _ = s.submit(mut app, "/plan")
+    app.key('g', terminal.MOD_ALT, 0, mut acts)
+    assert acts.len() == 1
+    app.sent = []
+    app.key('G', terminal.MOD_ALT | terminal.MOD_SHIFT, 0, mut acts)
+    app.list.open(.Models, [], "")
+    app.key('g', terminal.MOD_ALT, 0, mut acts)
+    app.key('p', terminal.MOD_ALT, 0, mut acts)
+    app.list.close()
+    app.turn = .Opening
+    app.key('p', terminal.MOD_ALT, 0, mut acts)
+    assert acts.len() == 1 && !app.next_permission
+}
+
+test "nothing of a session is left for the one after it" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.next_permission = true
+    app.view.jumps = true
+    app.skills.push(Choice.command("/old", ""))
+    app.show_panel(.Usage)
+    s.compacted = true
+    let _ = s.submit(mut app, "/new")
+    assert !app.next_permission && app.view.jumps && app.skills.len() == 0 && app.panel.is_none() && !s.compacted
+    app.next_permission = true
+    hear(mut s, mut app, "{\"method\":\"live/permissions\",\"params\":{\"sessionId\":\"s\",\"current\":\"b\",\"options\":[{\"value\":\"a\"},{\"value\":\"b\"}]}}")
+    assert app.next_permission
+    hear(mut s, mut app, "{\"method\":\"live/skills\",\"params\":{\"sessionId\":\"s\",\"cwd\":\"/w\",\"skills\":[{\"name\":\"old\"}]}}")
+    assert app.skills.len() == 0
+}
+
+test "what waits stays with the session it was written for" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    s.opened.push("s")
+    app.shell.running = .Some(5)
+    let _ = s.submit(mut app, "after that")
+    assert app.waiting() == 1
+    let _ = s.submit(mut app, "/new")
+    assert app.draft.text == "" && app.waiting() == 0
+    app.swap_draft(s.id, "s", true)
+    assert app.draft.text == "after that"
+}
+
+test "a model that is gone holds every way to send" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.gone = "mock/big/v2"
+    let _ = s.submit(mut app, "/queue later")
+    assert app.draft.text == "later" && s.out.len() == 0
+    app.draft.replace("")
+    app.attached.staged.push(Staged { name: "a", size: "", block: "{}", file: false })
+    let _ = s.submit(mut app, "")
+    let _ = s.submit(mut app, "/goal win")
+    assert s.out.len() == 0 && app.attached.staged.len() == 1 && app.draft.text == "/goal win"
+    app.shell.waiting.push(Waits { text: "waits", command: false, with: [] })
+    s.advance(mut app)
+    assert s.out.len() == 0 && app.waiting() == 1
+    // Another level is not another model.
+    let _ = s.submit(mut app, "/reasoning high")
+    hear(mut s, mut app, "{\"id\":${s.pending[0].id},\"result\":{}}")
+    assert app.gone.len() > 0
+    let _ = s.submit(mut app, "/model lab/b")
+    hear(mut s, mut app, "{\"id\":${s.pending[0].id},\"result\":{}}")
+    s.advance(mut app)
+    assert app.gone == "" && app.waiting() == 0
+}
+
+test "sessions: a late answer, a late title, and never the one that is open" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.before = "s"
+    let _ = s.submit(mut app, "/sessions")
+    let roots = "{\"method\":\"live/sessions\",\"params\":{\"sessions\":[${past_row("s")},${past_row("b")}]}}"
+    hear(mut s, mut app, roots)
+    assert app.list.chosen() == .Some("b")
+    app.flip_sessions()
+    hear(mut s, mut app, "{\"method\":\"live/sessions\",\"params\":{\"under\":\"b\",\"name\":\"Untitled · b\",\"sessions\":[${past_row("kid")}]}}")
+    hear(mut s, mut app, roots)
+    assert app.list.about == "b" && app.sessions.len() == 2 && app.sessions[1].id == "b"
+    hear(mut s, mut app, "{\"method\":\"live/titles\",\"params\":{\"titles\":[{\"id\":\"b\",\"title\":\"Plan\"}]}}")
+    assert app.list.note == "Plan"
+}
+
+test "without the last session, what was written for it returns to the draft" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.turn = .Opening
+    app.shell.waiting.push(Waits { text: "go on", command: false, with: [] })
+    hear(mut s, mut app, "{\"method\":\"live/error\",\"params\":{\"about\":\"live/latest\",\"message\":\"no\"}}")
+    assert app.draft.text == "go on" && app.waiting() == 0 && app.turn == .Idle
+}
+
+test "a command from the command line waits in the draft, and other text is sent" {
+    for (first, waits) in [("/Land now", true), ("  /land", true), ("/Model", true), ("/clear foo", true), ("!make", true), ("/tmp/x is full", false)] {
+        let app = App.new("~")
+        let s = Session.new("s", "mock/big", Folders { cwd: "/w", home: "/h" })
+        app.phase = .Starting
+        s.first = first.clone()
+        hear(mut s, mut app, "{\"method\":\"live/ready\",\"params\":{}}")
+        hear(mut s, mut app, "{\"id\":1,\"result\":{}}")
+        s.advance(mut app)
+        // Only Harness knows what its plugins offer.
+        assert s.first == first && app.draft.text == "" && app.sent.len() == 0
+        hear(mut s, mut app, "{\"method\":\"live/commands\",\"params\":{\"commands\":[{\"name\":\"land\",\"description\":\"Lands\\nit\"}]}}")
+        s.advance(mut app)
+        assert app.draft.text == (if waits { first } else { "" }) && app.sent.len() == (if waits { 0 } else { 1 })
+    }
+}
+
+/// What Enter on this draft asks for.
+priv fn entered(mut app: App) -> str {
+    let acts: Vec<Act> = []
+    app.key(terminal.KEY_ENTER, 0, SECOND_NS, mut acts)
+    if acts.len() == 1 && acts[0] is .Send(text) { text.clone() } else { "" }
+}
+
+test "a plugin's command runs without a prompt, one at a time, and stops" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.commands = menu([Choice.command("/land", "Lands"), Choice.command("/plan", "")])
+    assert app.of_plugin("/land") && !app.of_plugin("/plan") && !app.of_plugin("/model") && !app.of_plugin("/export") && !app.of_plugin("/nobody")
+    app.draft.insert("/Land\u{a0} two  words")
+    let line = entered(mut app)
+    assert line == "/land  two  words" && app.draft.text == ""
+    let _ = s.submit(mut app, line)
+    // The session has to exist first.
+    assert s.out.len() == 1 && s.out[0].contains("working-directory/get") && app.sent.len() == 0 && app.working()
+    hear(mut s, mut app, "{\"id\":12,\"result\":{\"cwd\":\"/w\"}}")
+    assert s.out[1].contains("live/command\"") && s.out[1].contains("\"command\":\"/land  two  words\"")
+    // A prompt waits for it, and another command comes back.
+    let _ = s.submit(mut app, "and then")
+    let _ = s.submit(mut app, "/land again")
+    assert app.waiting() == 1 && app.draft.text == "/land again" && s.out.len() == 2
+    s.stop(mut app)
+    assert s.out[2].contains("live/unshell") && app.shell.stopping
+    event(mut s, mut app, "command/done", "{\"kind\":\"error\",\"text\":\"aborted\"}")
+    assert last(app).kind == .Note
+    hear(mut s, mut app, "{\"method\":\"live/command-end\",\"params\":{\"sessionId\":\"s\",\"id\":\"11\"}}")
+    assert !app.shell.plugin && app.shell.running.is_none()
+    s.advance(mut app)
+    assert app.turn == .Sent && app.sent.len() == 1
+    // It runs during a turn too, where Esc stops the turn first.
+    app.turn = .Running
+    s.out = []
+    let _ = s.submit(mut app, "/land")
+    assert s.out.len() == 1 && app.sent.len() == 1 && app.shell.plugin
+    s.stop(mut app)
+    assert app.turn == .Stopping && !app.shell.stopping
+    s.stop(mut app)
+    assert app.shell.stopping
+}
+
+test "Enter runs what the command line left in the draft" {
+    for (first, does) in [("/Land now", "send /land now"), ("  /land", "send /land"), ("/Model", "send /model"), ("/clear foo", ""), ("!make", "run make")] {
+        let app = App.new("~")
+        let s = ready(mut app)
+        s.first = first.clone()
+        hear(mut s, mut app, "{\"method\":\"live/commands\",\"params\":{\"commands\":[{\"name\":\"land\"}]}}")
+        s.advance(mut app)
+        app.list.close()
+        app.toast = .None
+        let acts: Vec<Act> = []
+        app.key(terminal.KEY_ENTER, 0, SECOND_NS, mut acts)
+        let did = if acts.len() == 0 { "" } else { match acts[0] { .Send(text) => "send $text", .Shell(text) => "run $text", _ => "?" } }
+        assert did == does
+        if does == "" { assert app.draft.text == first && app.toast is .Some(t) && t.text == "Usage: /clear" }
+    }
+}
+
+test "a plugin's command that is stopped before its session exists comes back, and one that has none says why" {
+    for (draft, answer) in [("", "\"result\":{\"cwd\":\"/w\"}"), ("newer", "\"result\":{\"cwd\":\"/w\"}"), ("", "\"error\":{\"message\":\"no folder\"}")] {
+        let app = App.new("~")
+        let s = ready(mut app)
+        app.commands = menu([Choice.command("/land", "Lands")])
+        let _ = s.submit(mut app, "/land it")
+        let stops = answer.contains("result")
+        if stops { s.stop(mut app) }
+        app.draft.insert(draft)
+        let items = app.log.items.len()
+        let .Some((request, _, _)) = s.touching else { assert false; return }
+        hear(mut s, mut app, "{\"id\":$request,$answer}")
+        assert app.shell.running.is_none() && !app.shell.plugin
+        if stops { assert app.log.items.len() == items && app.draft.text == (if draft == "" { "/land it" } else { draft }) }
+        else { assert last(app).kind == .Error && last(app).text.contains("no folder") }
+        for line in s.out { assert !line.contains("live/command\"") }
+    }
+}
+
+test "a plugin's command that runs keeps its session" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.commands = menu([Choice.command("/land", "Lands")])
+    let _ = s.submit(mut app, "/land")
+    let _ = s.submit(mut app, "/new")
+    assert s.id == "s" && app.draft.text == "/new" && app.shell.running.is_some()
+    let _ = s.submit(mut app, "/resume other")
+    assert app.turn == .Idle && s.id == "s"
+}
+
+test "a slip that is sent on purpose steers the running turn, and a skill goes to Harness" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.commands = menu([])
+    app.commands_known = true
+    app.found_skills([Choice.command("/pdf", "")])
+    app.turn = .Running
+    app.steers = true
+    let _ = s.submit(mut app, "/modle x")
+    assert s.out[0].contains("live/steer")
+    let _ = s.submit(mut app, "/pdf x")
+    assert s.out[1].contains("session/query")
+}
+
+test "a prompt of the command line comes back if Harness goes, and does not wait for commands that cannot be listed" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    s.first = "/tmp/x is full"
+    hear(mut s, mut app, "{\"method\":\"live/error\",\"params\":{\"about\":\"live/commands\",\"message\":\"no\"}}")
+    s.advance(mut app)
+    assert s.first == "" && app.sent.len() == 1
+    let other = App.new("~")
+    let t = ready(mut other)
+    t.first = "/land it"
+    t.closed(mut other, "gone")
+    assert other.draft.text == "/land it"
+}
+
+test "commands that arrive open the menu for what is typed" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.commands = menu([])
+    app.draft.insert("/lan")
+    app.sync_menu()
+    assert app.list.kind == .Closed
+    hear(mut s, mut app, "{\"method\":\"live/commands\",\"params\":{\"commands\":[{\"name\":\"land\"}]}}")
+    assert app.list.kind == .Menu && app.list.chosen() == .Some("/land")
+}
+
+test "a command that cannot run as typed stays in the draft" {
+    let app = App.new("~")
+    app.commands = menu([])
+    for (typed, sent) in [("/feedback great", ""), ("/export", ""), ("/clear all", ""), ("/CLEAR", "/clear"), (" /model a/b", "/model a/b"), ("/theme dark", "/theme dark")] {
+        app.draft.replace(typed)
+        let got = entered(mut app)
+        assert got == sent && app.draft.text == (if sent.len() > 0 { "" } else { typed })
+    }
+}
+
+test "a folder that is changing holds commands and a new session" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.commands = menu([Choice.command("/compact", "Harness")])
+    let _ = s.submit(mut app, "/cd /x")
+    let _ = s.submit(mut app, "/new")
+    let _ = s.submit(mut app, "/review this")
+    assert s.id == "s" && app.waiting() == 1 && s.out.len() == 1
+    let _ = s.submit(mut app, "/compact")
+    assert app.draft.text == "/compact" && s.out.len() == 1
+}
+
+test "facts that Harness does not have are not zeros" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    hear(mut s, mut app, facts_line("\"context\":{\"used\":5,\"window\":10},\"usage\":{\"fresh\":0,\"read\":0,\"written\":0,\"output\":0}"))
+    assert app.facts.parts.is_none() && app.facts.usage.is_none() && app.facts.used == .Some(5)
+    hear(mut s, mut app, facts_line("\"context\":{\"used\":5,\"window\":10,\"system\":2},\"usage\":{\"output\":1}"))
+    assert app.facts.parts.is_some() && app.facts.usage.is_some()
+}
+
+test "shift with an arrow scrolls one row, and pages jump when asked to" {
+    let v = Viewport.new()
+    let _ = v.frame(80, 10, 100, 0)
+    v.line_by(false)
+    assert v.frame(80, 10, 100, 0) == 89 && !v.moving()
+    v.line_by(true)
+    assert v.follows()
+    let app = App.new("~")
+    app.view = Viewport.new()
+    let _ = app.view.frame(80, 10, 100, 0)
+    let acts: Vec<Act> = []
+    app.key(terminal.KEY_UP, terminal.MOD_SHIFT, 0, mut acts)
+    assert app.view.frame(80, 10, 100, 0) == 89 && !app.history.browsing.is_some()
+    v.jumps = true
+    v.page_by(false, 0)
+    assert !v.moving() && v.frame(80, 10, 100, 0) == 81
+}
+
+test "an approval writes out what the screen would hide" {
+    let app = App.new("~")
+    app.asks.push(Ask.new(Request { id: "1", call: "c", tool: "bash", reason: "a\x1b[8mb", session: "s" }, .Some("{\"command\":\"ls \\u202etxt\\u001b[8m; rm x\"}"), false))
+    let g = terminal.new_grid(100, 24)
+    app.draw(mut g, 0)
+    assert on_screen(g).contains("ls \\u{202e}txt\\x1b[8m; rm x") && on_screen(g).contains("a\\x1b[8mb")
+}
+
+test "a held key never counts as the second press" {
+    let app = App.new("~")
+    let ctrl = terminal.MOD_CTRL
+    assert app.once(terminal.KEY_ESCAPE, 0) && app.once('c', ctrl) && app.once('z', ctrl) && app.once('d', ctrl)
+    assert app.once(terminal.KEY_ENTER, 0) && !app.once('x', 0) && !app.once(terminal.KEY_BACKSPACE, 0)
+    // With text, Ctrl+D deletes and may go on.
+    app.draft.insert("xx")
+    assert !app.once('d', ctrl) && !app.once('x', 0) && !app.once(terminal.KEY_ENTER, terminal.MOD_SHIFT)
+    app.crew.focused = true
+    assert app.once('x', 0)
+    app.crew.focused = false
+    // A paste being edited takes line breaks for as long as Enter is held.
+    assert app.draft.paste("1\n2\n3\n4") && app.open_paste()
+    assert !app.once(terminal.KEY_ENTER, 0) && app.once('c', ctrl)
+}
+
+test "in a low window an approval has the screen, so the call and both answers show" {
+    let app = App.new("~")
+    app.asks.push(Ask.new(Request { id: "r", call: "c", tool: "ba\x1bsh", reason: "", session: "s" }, .Some("{\"command\":\"rm -r x\"}"), false))
+    for rows in 6..12 {
+        let g = terminal.new_grid(60, rows)
+        app.draw(mut g, 0)
+        let all = on_screen(g)
+        assert all.contains("Allow ba\\x1bsh?") && all.contains("rm -r x") && all.contains("▌ Yes") && all.contains("  No") && all.contains("╰")
+        assert all.contains("esc cancel") && !all.contains("Working")
+    }
+}
+
+test "in a low window a question has the screen, so the choices show" {
+    let app = App.new("~")
+    let ask = "{\"requestId\":\"r\",\"sessionId\":\"s\",\"questions\":[{\"id\":\"a\",\"question\":\"Go there?\",\"options\":[{\"label\":\"Yes\",\"description\":\"${repeat("long ", 30)}\"},{\"label\":\"No\"}]}]}"
+    if Inquiry.read("q", std.json.Cursor.new(std.bytes.of_str(ask)))? is .Some(q) { app.inquiries.push(q) }
+    for rows in 6..12 {
+        let g = terminal.new_grid(60, rows)
+        app.draw(mut g, 0)
+        let all = on_screen(g)
+        assert all.contains("▌ 1. Yes — long") && all.contains("esc dismiss") && all.contains("1/1") && !all.contains("……")
+        assert rows < 7 || all.contains("2. No")
+    }
+    // A label that takes the whole row is not followed by the start of a description.
+    let thin = terminal.new_grid(15, 12)
+    app.draw(mut thin, 0)
+    assert on_screen(thin).contains("1. Yes") && !on_screen(thin).contains("—")
+}
+
+test "in a low window a call that is cut short starts on No" {
+    let app = App.new("~")
+    app.asks.push(Ask.new(Request { id: "r", call: "c", tool: "bash", reason: "", session: "s" }, .Some("{\"command\":\"one\\ntwo\\nthree\\nrm -r x\"}"), false))
+    let g = terminal.new_grid(60, 24)
+    app.draw(mut g, 0)
+    assert app.asks[0].yes
+    // So it is wherever a row is out of sight, even with most of them on screen.
+    let sizes: [u64; 3] = [6, 9, 13]
+    for rows in sizes {
+        app.asks[0].yes = true
+        app.asks[0].cramped = false
+        let g = terminal.new_grid(60, rows)
+        app.draw(mut g, 0)
+        assert !app.asks[0].yes && !on_screen(g).contains("rm -r x")
+    }
+    let low = terminal.new_grid(60, 7)
+    app.draw(mut low, 1)
+    let late: u64 = 9_000_000_000
+    app.draw(mut low, late)
+    assert app.asks[0].key(terminal.KEY_ENTER, late) == .Reject
+    // Yes can be chosen, and stays.
+    let _ = app.asks[0].key(terminal.KEY_UP, late)
+    app.draw(mut low, late)
+    assert app.asks[0].key(terminal.KEY_ENTER, late) == .Allow
+}
+
+test "a switch that fails leaves a newer one alone" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.gone = "mock/big/v2"
+    let _ = s.submit(mut app, "/model lab/b")
+    s.out = []
+    let b = s.pending[0].id
+    hear(mut s, mut app, "{\"id\":$b,\"result\":{}}")
+    let told = b + 1
+    assert s.out[s.out.len() - 1].contains("\"id\":\"$told\"") && app.gone == ""
+    let _ = s.submit(mut app, "/model lab/c")
+    let c = s.pending[0].id
+    // An error of some other request takes nothing back.
+    hear(mut s, mut app, "{\"method\":\"live/error\",\"params\":{\"about\":\"live/model\",\"id\":\"1\",\"message\":\"no\"}}")
+    assert app.route.model == "lab/b"
+    hear(mut s, mut app, "{\"method\":\"live/error\",\"params\":{\"about\":\"live/model\",\"id\":\"$told\",\"message\":\"no\"}}")
+    assert app.route.model == "mock/big/v2" && app.gone == "mock/big/v2" && s.pending.len() == 1
+    hear(mut s, mut app, "{\"id\":$c,\"error\":{\"message\":\"no\"}}")
+    // Only now Harness has to go back.
+    assert s.pending.len() == 1 && s.pending[0].route.model == "mock/big/v2" && app.gone == "mock/big/v2"
+}
+
+test "an overtaken answer or a new session does not keep Harness on a route that failed" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    let _ = s.submit(mut app, "/model lab/a")
+    let _ = s.submit(mut app, "/model lab/b")
+    let (a, b) = (s.pending[0].id, s.pending[1].id)
+    hear(mut s, mut app, "{\"id\":$b,\"result\":{}}")
+    let told = if s.undo is .Some(u) { u.id } else { 0 }
+    let _ = s.submit(mut app, "/model lab/c")
+    let c = s.pending[1].id
+    hear(mut s, mut app, "{\"method\":\"live/error\",\"params\":{\"about\":\"live/model\",\"id\":\"$told\",\"message\":\"no\"}}")
+    hear(mut s, mut app, "{\"id\":$a,\"result\":{}}")
+    assert s.behind && app.route.model == "mock/big/v2"
+    let _ = s.submit(mut app, "/new")
+    hear(mut s, mut app, "{\"id\":$c,\"error\":{\"message\":\"no\"}}")
+    assert !s.behind && s.pending.len() == 1 && s.pending[0].route.model == "mock/big/v2"
+}
+
+test "/queue does not get past the limit of images" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    for i in 0..21 { app.attached.staged.push(Staged { name: "$i", size: "", block: "{}", file: false }) }
+    s.out = []
+    let _ = s.submit(mut app, "/queue look")
+    assert s.out.len() == 0 && app.draft.text == "look" && app.attached.staged.len() == 21
+}
+
+test "another session is not opened while the directory changes" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    s.moving = 9
+    s.open(mut app, "other")
+    assert app.turn == .Idle && s.wanted == ""
+}
+
+test "waiting prompts are asked back only once Harness has named them all" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    event(mut s, mut app, "turn/start", "{}")
+    let _ = s.submit(mut app, "/queue one")
+    let _ = s.submit(mut app, "/queue two")
+    s.out = []
+    let _ = s.submit(mut app, "/queue clear")
+    assert s.out.len() == 0
+    hear(mut s, mut app, "{\"id\":11,\"result\":{\"kind\":\"prompt\",\"messageId\":\"m1\"}}")
+    assert s.out.len() == 0
+    hear(mut s, mut app, "{\"id\":12,\"result\":{\"kind\":\"prompt\",\"messageId\":\"m2\"}}")
+    assert s.out.len() == 1 && s.out[0].contains("live/recall") && s.out[0].contains("[\"m1\",\"m2\"],\"why\":\"cancel\"")
+    hear(mut s, mut app, "{\"method\":\"live/returned\",\"params\":{\"sessionId\":\"s\",\"why\":\"cancel\",\"ids\":[\"m1\",\"m2\"],\"others\":1}}")
+    assert app.sent.len() == 0 && app.draft.text == ""
+    assert app.toast is .Some(t) && t.text == "Cleared 3 queued prompts"
+}
+
+test "/queue clear drops what waits for a command, and history keeps the commands" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    s.shell(mut app, "sleep 1")
+    s.shell(mut app, "date")
+    let _ = s.submit(mut app, "and then?")
+    s.out = []
+    let _ = s.submit(mut app, "/queue clear")
+    assert app.waiting() == 0 && app.shell.running.is_some()
+    assert s.out.len() == 1 && s.out[0].contains("\"cleared\":2") && s.recalling.is_none()
+    assert app.history.all[app.history.all.len() - 1].text == "!date"
+}
+
+test "/enter chooses between steering and queueing" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    let _ = s.submit(mut app, "/enter queue")
+    assert !app.steers
+    let _ = s.submit(mut app, "/enter steer")
+    assert app.steers
+}
+
+priv fn files_answer(id: u64, path: str) -> str { "{\"method\":\"live/files\",\"params\":{\"id\":\"$id\",\"files\":[{\"path\":\"$path\"}]}}" }
+
+test "only the answer to the last question about files counts" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.draft.insert("@a")
+    assert app.want_files().is_some()
+    s.files(app, "a")
+    let first = s.finding
+    // Another session began meanwhile, and asked the same.
+    app.files = Files.new()
+    s.finding = 0
+    hear(mut s, mut app, files_answer(first, "abc"))
+    assert app.files.answered.is_none() && app.files.found.len() == 0
+    assert app.want_files().is_some()
+    s.files(app, "a")
+    hear(mut s, mut app, files_answer(first, "abc"))
+    assert app.files.pending.is_some() && app.files.found.len() == 0
+    hear(mut s, mut app, files_answer(s.finding, "abd"))
+    assert app.files.pending.is_none() && app.files.found[0].path == "abd"
+    // One that cannot be read does not end the search for good.
+    app.draft.insert("b")
+    assert app.want_files().is_some()
+    s.files(app, "ab")
+    hear(mut s, mut app, "{\"method\":\"live/files\",\"params\":{\"id\":\"${s.finding}\",\"files\":[{\"path\":7}]}}")
+    assert app.files.pending.is_none() && app.files.warned
+}
+
+test "a list of models takes only the answer to its own question" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.list.open(.Models, [], "Loading…")
+    app.list.about = "groq"
+    hear(mut s, mut app, "{\"method\":\"live/models\",\"params\":{\"models\":[{\"route\":\"mock/big\",\"name\":\"Big\"}]}}")
+    assert app.list.items.len() == 0
+    app.list.search("b")
+    hear(mut s, mut app, "{\"method\":\"live/models\",\"params\":{\"of\":\"groq\",\"models\":[{\"route\":\"groq/big\",\"name\":\"Big\"}]}}")
+    assert app.list.items.len() == 1 && app.list.query == "b" && app.list.about == "groq"
+    // Nothing can be told about it after all.
+    hear(mut s, mut app, "{\"method\":\"live/providers\",\"params\":{\"id\":\"groq\",\"gone\":true}}")
+    assert app.list.kind == .Closed
+}
+
+test "an action in /work that Harness never answers does not hold up the next" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    app.open_board()
+    app.board.asked = true
+    hear(mut s, mut app, "{\"method\":\"live/error\",\"params\":{\"about\":\"live/act\",\"message\":\"no\"}}")
+    assert !app.board.asked && app.board.notice is .Some(t) && t.text.contains("no")
+}
+
+test "a failed start shows the error, not what Node prints after it" {
+    assert telling("Error: something bad\n    at main (x.js:1:2)\n\nNode.js v24.1.0\n") == "Error: something bad"
+    assert telling("env: dsh: No such file or directory\n") == "env: dsh: No such file or directory" && telling("\n") == ""
+    let app = App.new("~")
+    let s = Session.new("s", "", Folders { cwd: "/w", home: "/h" })
+    app.phase = .Starting
+    s.closed(mut app, "env: dsh: No such file or directory")
+    assert last(app).text.contains("Is DeepSeek Harness installed?")
+}
+
+test "a turn without a key says where to add one, and absurd counts do no harm" {
+    let app = App.new("~")
+    let s = ready(mut app)
+    event(mut s, mut app, "assistant/message", "{\"message\":{\"content\":[]},\"usage\":{\"inputTokens\":9223372036854775807,\"outputTokens\":9223372036854775807}}")
+    event(mut s, mut app, "turn/end", "{\"reason\":{\"kind\":\"error\",\"error\":{\"message\":\"no API key for provider route x\"}}}")
+    assert last(app).text.contains("/providers")
+    let g = terminal.new_grid(100, 20)
+    app.draw(mut g, 0)
+}

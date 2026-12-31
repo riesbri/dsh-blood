@@ -1,0 +1,242 @@
+/// The panel in which a collapsed paste is read and edited (Ctrl+P).
+namespace dshblood
+
+/// The panel's widest, and the longest text it edits.
+priv const PASTE_COLS: u64 = 100
+priv const EDITABLE: u64 = 512 * 1024
+priv const READ_ONLY: str = "Read-only · ctrl+g edit in your editor · esc close"
+
+pub struct PasteBox {
+    /// The fold it shows, and its text when the panel opened.
+    id: u64
+    original: str
+    draft: Composer
+    /// Why the text can only be read, and then how it is drawn.
+    locked: str
+    drawn: str
+    rows: Vec<(u64, u64)>
+    wrapped: u64
+    top: u64
+    page: u64
+    /// The wheel or the pointer moved the text, so it does not follow the cursor until a key is pressed.
+    free: bool
+    /// Where the text is on the screen.
+    win: Window
+    cols: u64
+    notice: str
+    /// Ctrl+C again discards the changes.
+    armed: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum PasteStep { Stay, Save, Discard, Edit }
+
+pub fn PasteBox.new(id: u64, text: str) -> PasteBox {
+    let b = PasteBox {
+        id, original: text.clone(), draft: Composer.new(), locked: "", drawn: "", rows: [], wrapped: 0,
+        top: 0, page: 1, free: false, win: Window.none(), cols: PASTE_COLS, notice: "", armed: false,
+    }
+    b.hold(text)
+    b.draft.cursor = 0
+    b
+}
+
+/// Shows `text`, as something to edit if it can be.
+priv fn PasteBox.hold(mut b: PasteBox, text: str) {
+    let ok = text.len() <= EDITABLE && displayable(text)
+    b.locked = if ok { "" } else if text.len() > EDITABLE { "Read-only: too large to edit here, or to show beyond its start" } else { "Read-only: it has characters the prompt cannot show" }
+    b.wrapped = 0
+    if ok && b.draft.text.len() > 0 { b.draft.replace_edited(text); return }
+    b.draft = Composer.restored(text, [], true)
+    if ok { return }
+    b.drawn = ""
+    let at: u64 = 0
+    while at < text.len() {
+        if at >= EDITABLE { b.drawn.push("…"); break }
+        let end = std.text.next_grapheme(text, at)
+        let one = text[at..end]
+        if one == "\n" || one == "\r\n" { b.drawn.push("\n") }
+        else if one == "\t" { b.drawn.push("    ") }
+        else if displayable(one) { b.drawn.push(one) }
+        else { b.drawn.push("\u{fffd}") }
+        at = end
+    }
+}
+
+pub fn PasteBox.changed(b: PasteBox) -> bool { b.draft.text != b.original }
+
+pub fn PasteBox.paste(mut b: PasteBox, text: str) {
+    b.armed = false
+    b.notice = if b.locked.len() > 0 { READ_ONLY }
+        else if b.draft.text.len() + text.len() > EDITABLE { "Not inserted: too large to edit here · ctrl+g edit" }
+        else if !displayable(text) { "Not pasted: it has characters that cannot be shown here · ctrl+g edit" }
+        else { "" }
+    if b.notice.len() == 0 { b.draft.insert(text) }
+}
+
+/// The text an editor gave back.
+pub fn PasteBox.edited(mut b: PasteBox, text: str) {
+    b.armed = false
+    b.notice = ""
+    if text != b.draft.text { b.hold(text) }
+}
+
+pub fn PasteBox.key(mut b: PasteBox, mut kills: KillRing, code: u32, mods: u8) -> PasteStep {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let armed = b.armed
+    b.armed = false
+    b.free = false
+    b.notice = ""
+    if code == terminal.KEY_ESCAPE { return .Save }
+    if ctrl && code == 'c' {
+        if armed || !b.changed() { return .Discard }
+        b.armed = true
+        b.notice = "Press ctrl+c again to discard your changes · esc save"
+        return .Stay
+    }
+    if ctrl && code == 'g' { return .Edit }
+    let up = code == terminal.KEY_PAGE_UP
+    let paged = up || code == terminal.KEY_PAGE_DOWN
+    if b.locked.len() > 0 {
+        if paged { b.scroll(!up, b.page) }
+        else if code == terminal.KEY_UP || code == terminal.KEY_DOWN { b.scroll(code == terminal.KEY_DOWN, 1) }
+        else if code == terminal.KEY_HOME { b.top = 0 }
+        else if code == terminal.KEY_END { b.scroll(true, b.rows.len()) }
+        else if typed(code).is_some() || code == terminal.KEY_ENTER || code == terminal.KEY_BACKSPACE { b.notice = READ_ONLY }
+        return .Stay
+    }
+    if paged {
+        for _ in 0..b.page { let _ = b.draft.key(mut kills, if up { terminal.KEY_UP } else { terminal.KEY_DOWN }, 0, b.cols) }
+        return .Stay
+    }
+    if ctrl && code == terminal.KEY_HOME { b.draft.cursor = 0; return .Stay }
+    if ctrl && code == terminal.KEY_END { b.draft.cursor = b.draft.text.len(); return .Stay }
+    if code == terminal.KEY_TAB { b.paste("\t"); return .Stay }
+    if b.draft.text.len() >= EDITABLE && (typed(code).is_some() || code == terminal.KEY_ENTER) && !ctrl {
+        b.notice = "Not inserted: too large to edit here · ctrl+g edit"
+        return .Stay
+    }
+    match b.draft.key(mut kills, code, mods, b.cols) {
+        .Done | .Ignored => (),
+        .Refused => b.notice = "Not pasted: too large to edit here",
+        // The ends of the text are the ends here.
+        .Above => b.draft.cursor = 0,
+        .Below => b.draft.cursor = b.draft.text.len(),
+        .Undo => if !b.draft.undo_edit() { b.notice = "Nothing to undo" },
+        .Redo => if !b.draft.redo_edit() { b.notice = "Nothing to redo" },
+    }
+    .Stay
+}
+
+pub fn PasteBox.scroll(mut b: PasteBox, down: bool, by: u64) {
+    let rows = if b.locked.len() > 0 { b.rows.len() } else { b.win.total }
+    b.hold_at(if down { std.num.min<u64>(b.top + by, less(rows, b.page)) } else { less(b.top, by) })
+}
+
+/// Shows row `top` first, wherever the cursor is.
+pub fn PasteBox.hold_at(mut b: PasteBox, top: u64) { b.top = top; b.win.top = top; b.free = true }
+
+/// Puts the cursor where the text was clicked.
+pub fn PasteBox.place(mut b: PasteBox, at: Cell) {
+    if b.locked.len() > 0 { return }
+    b.draft.cursor = b.draft.at_cell(b.cols, at)
+    b.free = true
+}
+
+/// The text as it is drawn.
+pub fn PasteBox.sheet(b: PasteBox) -> DraftRows {
+    if b.locked.len() == 0 { return b.draft.rows(b.cols) }
+    DraftRows { text: b.drawn.clone(), rows: b.rows.clone(), row: 0, col: 0 }
+}
+
+pub fn PasteBox.span(b: PasteBox, from: Cell, to: Cell) -> Option<Span> {
+    if b.locked.len() == 0 { b.draft.span(b.cols, from, to) } else { b.sheet().span(from, to) }
+}
+
+/// The selected text, for the clipboard.
+pub fn PasteBox.copied(b: PasteBox, from: Cell, to: Cell) -> str {
+    let .Some(s) = b.span(from, to) else { return "" }
+    if b.locked.len() == 0 { b.draft.text[s.real..s.real_to].clone() } else { b.drawn[s.from..s.to].clone() }
+}
+
+pub fn PasteBox.draw(mut b: PasteBox, mut g: terminal.Grid, mut spots: Spots) {
+    let w = std.num.min<u64>(g.cols - 2, PASTE_COLS)
+    let h = std.num.max<u64>(less(g.rows, 2), 4)
+    let (x, y) = ((g.cols - w) / 2, (g.rows - h) / 2)
+    let keys: Vec<(str, str)> = if b.notice.len() > 0 { [("", b.notice.clone())] }
+        else if b.locked.len() > 0 { [("↑↓", " scroll"), ("ctrl+g", " editor"), ("esc", " close")] }
+        else { [("ctrl+g", " editor"), ("ctrl+c", " discard"), ("esc", " save")] }
+    veil(mut g)
+    draw_frame(mut g, mut spots, area_of(x, y, w, h), "Pasted text ${b.id}", if b.changed() { "edited" } else { "" }, keys)
+    // The pointer selects the paste itself here, not what the screen shows of it.
+    spots.texts.clear()
+    let width = less(w, 4)
+    let page = h - 2
+    if width == 0 || page == 0 { terminal.hide_cursor(mut g); return }
+    b.cols = width
+    if b.locked.len() > 0 {
+        let banner: u64 = if page > 1 { 1 } else { 0 }
+        if banner > 0 { let _ = terminal.put_str_clipped(mut g, x + 2, y + 1, width, b.locked, fg(WARN)) }
+        b.page = page - banner
+        if b.wrapped != width { b.rows = wrapped_rows(b.drawn, width); b.wrapped = width }
+        b.top = std.num.min<u64>(b.top, less(b.rows.len(), b.page))
+        b.win = Window { x: x + 2, y: y + 1 + banner, cols: width, page: b.page, top: b.top, total: b.rows.len() }
+        for i in 0..b.page {
+            if b.top + i >= b.rows.len() { break }
+            let (from, to) = b.rows[b.top + i]
+            let _ = terminal.put_str_range(mut g, x + 2, y + 1 + banner + i, width, b.drawn, from, to, fg(TEXT))
+        }
+        terminal.hide_cursor(mut g)
+        return
+    }
+    let d = b.draft.rows(width)
+    b.page = page
+    // It scrolls only as far as the cursor needs.
+    if !b.free { b.top = std.num.min<u64>(std.num.max<u64>(b.top, less(d.row + 1, page)), d.row) }
+    b.top = std.num.min<u64>(b.top, less(d.rows.len(), page))
+    b.win = Window { x: x + 2, y: y + 1, cols: width, page, top: b.top, total: d.rows.len() }
+    for i in 0..page {
+        if b.top + i >= d.rows.len() { break }
+        let (from, to) = d.rows[b.top + i]
+        let _ = terminal.put_str_range(mut g, x + 2, y + 1 + i, width, d.text, from, to, fg(TEXT))
+    }
+    if d.row < b.top || d.row >= b.top + page { terminal.hide_cursor(mut g); return }
+    terminal.set_cursor(mut g, x + 2 + d.col, y + 1 + d.row - b.top, true)
+}
+
+/// Opens the fold nearest the cursor; false without one.
+pub fn App.open_paste(mut app: App) -> bool {
+    let .Some(f) = app.draft.nearest_fold() else { return false }
+    app.pastes.push(PasteBox.new(f.id, app.draft.text[f.from..f.to].clone()))
+    true
+}
+
+/// Closes the panel, with its changes if `keep`.
+pub fn App.close_paste(mut app: App, keep: bool) {
+    let n = app.pastes.len()
+    if n == 0 { return }
+    if keep && app.pastes[0].changed() {
+        let text = app.pastes[0].draft.text.clone()
+        if app.draft.fold_text(app.pastes[0].id) != app.pastes[0].original {
+            // The draft changed behind the panel, so the text goes to history.
+            app.keep_paste(text)
+        } else if !app.draft.refold(app.pastes[0].id, text) {
+            app.pastes[0].notice = "Not saved: the prompt would exceed its limit · shorten the text"
+            return
+        }
+    }
+    app.pastes = []
+}
+
+/// Ctrl+G: the text for the editor. In the panel it is that paste alone.
+pub fn App.editable(app: App) -> str { if app.pastes.len() > 0 { app.pastes[0].draft.text.clone() } else { app.draft.text.clone() } }
+
+/// What the editor gave back, or why it did not.
+pub fn App.edited(mut app: App, result: Result<str, str>) {
+    match result {
+        .Ok(text) => if app.pastes.len() > 0 { app.pastes[0].edited(text) } else if !app.draft.replace_edited(text) {
+            app.say("The edited prompt exceeds the composer limit · draft unchanged", WARN)
+        },
+        .Err(why) => app.say("$why · draft unchanged", WARN),
+    }
+}

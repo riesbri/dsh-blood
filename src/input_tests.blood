@@ -1,0 +1,60 @@
+namespace dshblood
+
+test "pages overlap by one row and the last page follows the tail" {
+    let v = Viewport.new()
+    assert v.frame(80, 10, 100, 0) == 90
+    v.page_by(false, 0)
+    assert v.moving()
+    assert v.frame(80, 10, 100, 200_000_000) == 81
+    assert !v.moving() && v.below() == 9
+    v.page_by(true, 200_000_000)
+    assert v.frame(80, 10, 100, 400_000_000) == 90
+    // New output keeps the tail in view.
+    assert v.frame(80, 10, 120, 400_000_000) == 110
+}
+
+test "new output does not move a reader" {
+    let v = Viewport.new()
+    let _ = v.frame(80, 10, 100, 0)
+    v.wheel(false, 1, 0)
+    assert v.frame(80, 10, 100, 0) == 89
+    assert v.frame(80, 10, 500, 0) == 89
+    v.follow()
+    assert v.frame(80, 10, 500, 0) == 490
+}
+
+test "scrolling stops at both ends, also in a short transcript" {
+    let v = Viewport.new()
+    assert v.frame(80, 10, 3, 0) == 0
+    v.wheel(false, 1, 0)
+    v.page_by(true, 0)
+    assert v.frame(80, 10, 3, 1_000_000_000) == 0
+    assert v.frame(80, 10, 100, 1_000_000_000) == 90
+    v.to_top(1_000_000_000)
+    assert v.frame(80, 10, 100, 2_000_000_000) == 0
+    v.wheel(false, 1, 2_000_000_000)
+    assert v.frame(80, 10, 100, 2_000_000_000) == 0
+}
+
+test "token counts shorten like dshrs" {
+    assert compact(999) == "999"
+    assert compact(1234) == "1.2k"
+    assert compact(999_999) == "1000.0k"
+    assert compact(1_234_567) == "1.2M"
+}
+
+test "every small size draws without a trap" {
+    let app = App.new("~/x")
+    app.log.user("hello there")
+    app.log.reply("# Title\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n1. x\n   - y\n\n```rs\nlet a = 1;\n```")
+    app.log.call("1", "bash", "{\"command\": \"ls\"}")
+    app.log.result("1", "no", true, .None)
+    app.draft.insert("a draft that wraps\nand has lines\n\n\n\n\n\n\n\n")
+    for cols in 1..40 {
+        for rows in 1..26 {
+            let g = terminal.new_grid(cols, rows)
+            app.draw(mut g, 0)
+            assert g.cols == cols && g.rows == rows
+        }
+    }
+}

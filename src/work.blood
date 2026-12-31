@@ -1,0 +1,594 @@
+/// `/work`: everything that Harness runs beside the main agent, has finished or will run, with the
+/// details of the selected one beside the list. The plugin says what the rows are; this shows them.
+namespace dshblood
+
+/// How a time or a number is shown. `Still` has none.
+@derive(Copy, Eq, Show)
+priv enum Clock { Still, Up, Ago, In, Took, Count }
+
+priv struct Fact { key: str, text: str, clock: Clock, at: u64 }
+
+/// A job, a subagent, a workflow or a schedule.
+priv struct WorkRow {
+    key: str
+    kind: str
+    name: str
+    doing: str
+    state: str
+    /// Running, finished or scheduled, and how deep it is under what started it.
+    section: u64
+    depth: u64
+    counted: bool
+    clock: Clock
+    at: u64
+    word: str
+    facts: Vec<Fact>
+    /// Headings and what is under them.
+    texts: Vec<(str, str)>
+    /// The step, the state and the name of a workflow's agents.
+    agents: Vec<(str, str, str)>
+    note: str
+    /// The subagent whose conversation Enter opens.
+    open: str
+    /// What Enter does to a workflow's agents, and what `p` does to a schedule.
+    fold: str
+    change: str
+    /// What `x` does, or why it cannot.
+    stop: str
+    why: str
+    /// What the schedule was when it was read, as JSON.
+    revision: str
+    job: bool
+    tokens: u64
+}
+
+pub struct Board {
+    up: bool
+    since: u64
+    /// The rows have arrived.
+    known: bool
+    rows: Vec<WorkRow>
+    slots: (u64, u64)
+    at: str
+    /// The selected row went, so the next key may be meant for it.
+    moved: bool
+    top: u64
+    /// The details: whether they have the narrow screen, their first row, and whether they stay at the end.
+    reading: bool
+    wide: bool
+    detail_top: u64
+    detail_rows: u64
+    detail_page: u64
+    follow: bool
+    split: u64
+    tallest: u64
+    notice: Option<Toast>
+    armed: Option<(str, u64, u64)>
+    /// An action is on its way.
+    asked: bool
+    /// The end of the selected job's output, by channel, and whether its beginning is gone.
+    output: Vec<(str, str)>
+    heard: bool
+    cut: bool
+}
+
+pub fn Board.new() -> Board {
+    Board {
+        up: false, since: 0, known: false, rows: [], slots: (0, 0), at: "", moved: false, top: 0, reading: false, wide: true, detail_top: 0,
+        detail_rows: 0, detail_page: 1, follow: true, split: 0, tallest: 0, notice: .None, armed: .None, asked: false, output: [], heard: false, cut: false,
+    }
+}
+
+pub const TINY_COLS: u64 = 40
+priv const TINY_ROWS: u64 = 9
+/// From here on the details fit beside the list.
+priv const WIDE_COLS: u64 = 96
+priv const WORK_COLS: u64 = 160
+priv const MESSAGE_COLS: u64 = 84
+priv const SECTIONS: [str; 3] = ["Running", "Finished", "Scheduled"]
+
+priv fn clock_named(name: str) -> Clock {
+    match name { "up" => .Up, "ago" => .Ago, "in" => .In, "took" => .Took, "count" => .Count, _ => .Still }
+}
+
+priv fn Clock.say(c: Clock, at: u64, now: u64) -> str {
+    match c {
+        .Still => "",
+        .Up => duration(less(now, at) / SECOND_NS),
+        .Ago => "${duration(less(now, at) / SECOND_NS)} ago",
+        .In => if at < now + SECOND_NS { "due" } else { "in ${duration((at - now) / SECOND_NS)}" },
+        .Took => duration(at / SECOND_NS),
+        .Count => compact(at),
+    }
+}
+
+/// A moment of Harness's clock on this one's. Lengths and counts stay what they are.
+priv fn moment(c: std.json.Cursor, then: u64, now: u64) -> (Clock, u64) fails { std.json.Bad } {
+    let clock = clock_named(c.str_or("clock", "")?)
+    let at = c.u64_or("at", 0)?
+    let here = match clock {
+        .Still | .Count => at,
+        .Took => at * MS,
+        .Up | .Ago | .In => if at >= then { now + (at - then) * MS } else { less(now, (then - at) * MS) },
+    }
+    (clock, here)
+}
+
+priv fn flat(text: str) -> str { text.replace("\n", " ") }
+
+priv fn WorkRow.read(one: std.json.Cursor, then: u64, now: u64) -> WorkRow fails { std.json.Bad } {
+    let (clock, at) = moment(one, then, now)?
+    let facts: Vec<Fact> = []
+    if one.get_field("facts")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(f) {
+            let (how, when) = moment(f, then, now)?
+            facts.push(Fact { key: f.str_or("k", "")?, text: flat(f.str_or("v", "")?), clock: how, at: when })
+        }
+    }
+    let agents: Vec<(str, str, str)> = []
+    if one.get_field("agents")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(a) { agents.push((a.str_or("step", "")?, a.str_or("state", "")?, flat(a.str_or("name", "")?))) }
+    }
+    let revision = if one.opt_str("revision")? is .Some(said) { quoted(said) } else { "null" }
+    WorkRow {
+        key: one.str_or("key", "")?, kind: one.str_or("kind", "")?, name: flat(one.str_or("name", "")?), doing: flat(one.str_or("doing", "")?),
+        state: one.str_or("state", "")?, section: std.num.min<u64>(one.u64_or("section", 0)?, 2), depth: std.num.min<u64>(one.u64_or("depth", 0)?, 4),
+        counted: one.bool_or("counted", false)?, clock, at, word: one.str_or("word", "")?, facts: move facts, texts: pairs(one, "texts")?,
+        agents: move agents, note: one.str_or("note", "")?, open: one.str_or("open", "")?, fold: one.str_or("fold", "")?,
+        change: one.str_or("change", "")?, stop: one.str_or("stop", "")?, why: one.str_or("why", "")?, revision,
+        job: one.bool_or("job", false)?, tokens: sane(one.u64_or("tokens", 0)?),
+    }
+}
+
+/// A list of pairs of texts.
+priv fn pairs(c: std.json.Cursor, name: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let .Some(found) = c.get_field(name)? else { return out }
+    let all = found
+    while all.next_elem()? is .Some(one) {
+        let pair = one
+        let first = if pair.next_elem()? is .Some(a) { a.as_str()? } else { "" }
+        let second = if pair.next_elem()? is .Some(b) { b.as_str()? } else { "" }
+        out.push((first, second))
+    }
+    out
+}
+
+priv fn Board.index(b: Board) -> Option<u64> {
+    for i in 0..b.rows.len() { if b.rows[i].key == b.at { return .Some(i) } }
+    .None
+}
+
+priv fn Board.tell(mut b: Board, text: str, color: terminal.Color) {
+    b.notice = .Some(Toast { text: flat(text), color, until: std.perf.now_ns() + TOAST_NS })
+}
+
+/// Asks the plugin for something when the screen has been handled.
+priv fn App.ask_for(mut app: App, method: str, more: str) { app.post.push((method.clone(), more.clone())) }
+
+/// Tells the plugin what is on screen: the board, and the job whose output is read.
+priv fn App.tell_board(mut app: App) {
+    let show = if app.board.index() is .Some(i) && app.board.up && app.board.rows[i].job { app.board.at.clone() } else { "" }
+    let up = app.board.up
+    app.ask_for("work", ",\"open\":$up,\"show\":${quoted(show)}")
+}
+
+pub fn App.open_board(mut app: App) {
+    app.board = Board { up: true, since: std.perf.now_ns(), ..Board.new() }
+    app.tell_board()
+}
+
+pub fn App.close_board(mut app: App) {
+    if !app.board.up { return }
+    app.board = Board.new()
+    app.tell_board()
+}
+
+/// The plugin's list. The selection stays on its row, or on its place if that is gone.
+pub fn App.read_board(mut app: App, params: std.json.Cursor, now: u64) fails { std.json.Bad } {
+    if !app.board.up { return }
+    let then = params.u64_or("now", 0)?
+    let place = app.board.index() ?? 0
+    let before = app.board.at.clone()
+    let rows: Vec<WorkRow> = []
+    if params.get_field("rows")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(one) { rows.push(WorkRow.read(one, then, now)?) }
+    }
+    app.board.rows = move rows
+    app.board.known = true
+    app.board.slots = (params.u64_or("running", 0)?, params.u64_or("limit", 0)?)
+    if app.board.index().is_some() { return }
+    let n = app.board.rows.len()
+    app.pick(if n == 0 { 0 } else { std.num.min<u64>(place, n - 1) })
+    app.board.moved = before.len() > 0
+}
+
+/// The end of the output of the job `id`.
+pub fn App.read_output(mut app: App, params: std.json.Cursor) fails { std.json.Bad } {
+    if params.str_or("id", "")? != app.board.at { return }
+    app.board.output = pairs(params, "parts")?
+    app.board.cut = params.bool_or("cut", false)?
+    app.board.heard = true
+}
+
+/// What became of an action.
+pub fn App.acted(mut app: App, text: str, bad: bool) {
+    app.board.asked = false
+    if app.board.up { app.board.tell(text, if bad { WARN } else { ACCENT }) } else { app.say(text, if bad { WARN } else { ACCENT }) }
+}
+
+/// Selects row `i`.
+priv fn App.pick(mut app: App, i: u64) {
+    let key = if i < app.board.rows.len() { app.board.rows[i].key.clone() } else { "" }
+    if key == app.board.at { return }
+    app.board.moved = false
+    app.board.at = key
+    app.board.armed = .None
+    app.board.detail_top = 0
+    app.board.follow = true
+    app.board.output = []
+    app.board.heard = false
+    app.tell_board()
+}
+
+priv fn App.step_board(mut app: App, down: bool, by: u64) {
+    let n = app.board.rows.len()
+    let i = app.board.index() ?? 0
+    if n > 0 { app.pick(if down { std.num.min<u64>(i + by, n - 1) } else { less(i, by) }) }
+}
+
+priv fn Board.scroll(mut b: Board, down: bool, by: u64) {
+    let last = less(b.detail_rows, b.detail_page)
+    b.detail_top = if down { std.num.min<u64>(b.detail_top + by, last) } else { less(b.detail_top, by) }
+    b.follow = b.detail_top == last
+}
+
+/// The wheel moves the selection, or the details if it is over them.
+pub fn App.wheel_board(mut app: App, down: bool, x: u64) {
+    if app.board.reading || (app.board.wide && x >= app.board.split) { app.board.scroll(down, 1) } else { app.step_board(down, 1) }
+}
+
+/// The first click selects a row, and the second opens it.
+pub fn App.click_board(mut app: App, i: u64, mut acts: Vec<Act>) {
+    if i >= app.board.rows.len() { return }
+    if app.board.rows[i].key == app.board.at { app.open_work(mut acts) } else { app.pick(i) }
+}
+
+pub fn App.board_key(mut app: App, code: u32, mods: u8, now: u64, mut acts: Vec<Act>) {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if code == terminal.KEY_ESCAPE || (ctrl && code == 'c') {
+        if app.board.reading { app.board.reading = false } else { app.close_board() }
+        return
+    }
+    if ctrl && code != 'n' && code != 'p' { return }
+    let all = std.u32.MAX.to_u64()
+    let reading = app.board.reading
+    let key = if ctrl { if code == 'n' { terminal.KEY_DOWN } else { terminal.KEY_UP } } else { code }
+    if key == terminal.KEY_UP { if reading { app.board.scroll(false, 1) } else { app.step_board(false, 1) } }
+    else if key == terminal.KEY_DOWN { if reading { app.board.scroll(true, 1) } else { app.step_board(true, 1) } }
+    else if key == terminal.KEY_HOME { if reading { app.board.scroll(false, all) } else { app.step_board(false, all) } }
+    else if key == terminal.KEY_END { if reading { app.board.scroll(true, all) } else { app.step_board(true, all) } }
+    else if key == terminal.KEY_PAGE_UP { app.board.scroll(false, 10) }
+    else if key == terminal.KEY_PAGE_DOWN { app.board.scroll(true, 10) }
+    else if key == terminal.KEY_LEFT { app.board.reading = false }
+    else if key == terminal.KEY_RIGHT || key == 'i' { app.board.reading = !app.board.wide && app.board.rows.len() > 0 }
+    else if key == terminal.KEY_ENTER { app.open_work(mut acts) }
+    else if key == 'm' { if app.board.index() is .Some(i) && app.board.rows[i].open.len() > 0 { app.open_work(mut acts) } }
+    else if key == 'x' { app.stop_work(now) }
+    else if key == 'p' { app.change_work() }
+}
+
+/// Enter: a subagent's conversation, a workflow's agents, or the details if they are not on screen.
+priv fn App.open_work(mut app: App, mut acts: Vec<Act>) {
+    let .Some(i) = app.board.index() else { return }
+    if app.board.swapped() { return }
+    let (id, name) = (app.board.rows[i].open.clone(), app.board.rows[i].name.clone())
+    if id.len() > 0 {
+        app.close_board()
+        if app.viewed() == id { return }
+        app.open_kid(id, name)
+        acts.push(.Watch(id))
+    } else if app.board.rows[i].fold.len() > 0 {
+        let key = quoted(app.board.at)
+        app.ask_for("fold", ",\"key\":$key")
+    } else if app.board.rows[i].kind.ends_with("agent") {
+        app.board.tell("It runs outside Harness, without a conversation.", ACCENT)
+    } else { app.board.reading = !app.board.wide }
+}
+
+/// Whether the selected row took the place of one that went, which is said once.
+priv fn Board.swapped(mut b: Board) -> bool {
+    if !b.moved { return false }
+    b.moved = false
+    b.tell("The selection changed; review the row before acting.", WARN)
+    true
+}
+
+/// Whether something else has to be read before the selected row may be changed.
+priv fn Board.holds(mut b: Board, i: u64) -> bool {
+    if b.asked { b.tell("Waiting for Harness to answer the last control…", WARN); return true }
+    if b.swapped() { return true }
+    let why = b.rows[i].why.clone()
+    if why.len() > 0 { b.tell(why, WARN) }
+    why.len() > 0
+}
+
+priv fn App.act_on(mut app: App, i: u64, what: str) {
+    app.board.asked = true
+    let (key, revision) = (quoted(app.board.rows[i].key), app.board.rows[i].revision.clone())
+    app.ask_for("act", ",\"key\":$key,\"act\":\"$what\",\"revision\":$revision")
+}
+
+/// `x`: the second one stops the selected row, or deletes a schedule.
+priv fn App.stop_work(mut app: App, now: u64) {
+    let .Some(i) = app.board.index() else { return }
+    if app.board.holds(i) { return }
+    let what = app.board.rows[i].stop.clone()
+    // What was changed meanwhile has to be looked at again.
+    let mark = "${app.board.at} ${app.board.rows[i].revision}"
+    if app.board.armed is .Some((which, from, last)) && which == mark && now < from + TOAST_NS {
+        if now < last + AGAIN_NS { app.board.armed = .Some((mark, from, now)); app.board.tell("Release x, then press it again to $what", ACCENT); return }
+        app.board.armed = .None
+        app.act_on(i, what)
+        return
+    }
+    app.board.armed = .Some((mark, now, now))
+    app.board.tell("Press x again to $what", ACCENT)
+}
+
+/// `p` pauses a schedule or resumes it.
+priv fn App.change_work(mut app: App) {
+    let .Some(i) = app.board.index() else { return }
+    let what = app.board.rows[i].change.clone()
+    if what.len() > 0 && !app.board.holds(i) { app.act_on(i, what) }
+}
+
+/// When the board changes by itself.
+pub fn Board.tick(b: Board, now: u64) -> u64 {
+    if !b.up { return 0 }
+    let due = next_step(b.since, now, if b.known { SECOND_NS } else { SPIN_NS })
+    if b.notice is .Some(t) { if t.until > now { earlier(due, t.until) } else { due } } else { due }
+}
+
+priv fn work_sign(state: str, flow: bool) -> (str, terminal.Color) {
+    match state {
+        "busy" => (if flow { "◆" } else { "●" }, ACCENT),
+        "resting" => (if flow { "◆" } else { "●" }, MUTED),
+        "waiting" => (if flow { "◇" } else { "○" }, MUTED),
+        "unknown" => ("○", MUTED),
+        "done" | "job-completed" => ("✓", GOOD),
+        "stopped" | "job-stopped" => ("⊘", WARN),
+        "job-running" => ("•", ACCENT),
+        "job-stopping" => ("◐", WARN),
+        "due" => ("○", ACCENT),
+        "now" => ("●", ACCENT),
+        "paused" => ("‖", MUTED),
+        _ => ("✕", BAD),
+    }
+}
+
+/// `3 running · 1 failed · 3 of 8 slots · 41k tokens`.
+priv fn Board.totals(b: Board) -> str {
+    let running: u64 = 0
+    let failed: u64 = 0
+    let used: u64 = 0
+    for r in b.rows {
+        if r.section == 0 && r.counted { running += 1 }
+        if work_sign(r.state, false).0 == "✕" { failed += 1 }
+        used += r.tokens
+    }
+    let out: Vec<str> = []
+    if running > 0 { out.push("$running running") }
+    if failed > 0 { out.push("$failed failed") }
+    if b.slots.0 > 0 { out.push("${b.slots.0} of ${b.slots.1} slots") }
+    if used > 0 { out.push("${compact(used)} tokens") }
+    std.text.join(out, " · ")
+}
+
+/// A row of the list in `width` columns: what it is, what it does, and at the right for how long.
+priv fn WorkRow.line(r: WorkRow, here: bool, width: u64, names: u64, now: u64) -> Ink {
+    let back = if here { on(plain(), BAND) } else { plain() }
+    let quiet = terminal.Style { fg: if here { SUBDUED } else { MUTED }, ..back }
+    let (sign, color) = work_sign(r.state, r.fold.len() > 0)
+    let ink = pointer(here)
+    ink.push(spaces(r.depth * 2), back)
+    ink.push("$sign ", terminal.Style { fg: color, ..back })
+    let time = if r.clock == .Still { r.word.clone() } else { r.clock.say(r.at, now) }
+    let room = less(width, ink.width())
+    let time_cols = std.text.str_width(time) + 1
+    if room > time_cols + 12 { room -= time_cols } else { time = "" }
+    let title = truncate(r.name, if r.doing.len() == 0 { room } else { std.num.min<u64>(room, std.num.max<u64>(room * 3 / 5, 12)) })
+    let name = terminal.Style { fg: TEXT, ..back }
+    ink.push(title, if here { bold(name) } else { name })
+    let gap = 2 + less(less(names, r.depth * 2), std.text.str_width(title))
+    let rest = less(room, std.text.str_width(title) + gap)
+    if rest >= 6 && r.doing.len() > 0 {
+        ink.push(spaces(gap), back)
+        ink.push(truncate(r.doing, rest), quiet)
+    }
+    ink.push(spaces(less(width, ink.width() + std.text.str_width(time))), back)
+    ink.push(time, quiet)
+    ink
+}
+
+/// The rows of the list under their headings, each with the entry it is.
+priv fn Board.lines(b: Board, width: u64, now: u64) -> Vec<(Option<u64>, Ink)> {
+    let names: u64 = 0
+    for r in b.rows { names = std.num.max<u64>(names, r.depth * 2 + std.text.str_width(r.name)) }
+    names = std.num.min<u64>(names, width * 2 / 5)
+    let out: Vec<(Option<u64>, Ink)> = []
+    let section: u64 = 9
+    for i in 0..b.rows.len() {
+        let r = b.rows[i]
+        if r.section != section {
+            if section != 9 { out.push((Option<u64>.None, Ink.new())) }
+            section = r.section
+            let count: u64 = 0
+            for other in b.rows { if other.section == section && other.counted { count += 1 } }
+            let head = Ink.of(SECTIONS[section], bold(fg(SUBDUED)))
+            head.push(" $count", fg(MUTED))
+            out.push((Option<u64>.None, move head))
+        }
+        out.push((.Some(i), r.line(r.key == b.at, width, names, now)))
+    }
+    out
+}
+
+priv fn section_head(mut out: Block, text: str) {
+    out.end_row()
+    out.put(text, bold(fg(SUBDUED)))
+    out.end_row()
+}
+
+/// What there is to say of the selected row.
+priv fn Board.details(b: Board, r: WorkRow, width: u64, now: u64) -> Block {
+    let out = Block.new()
+    let none = Ink.new()
+    let title = Ink.of(r.name, bold(fg(TEXT)))
+    title.push("  ${r.kind}", fg(MUTED))
+    let _ = wrap(mut out, title, width, none, none)
+    out.end_row()
+    let column = std.num.min<u64>(10, width / 2)
+    for f in r.facts {
+        let time = f.clock.say(f.at, now)
+        let value = if f.text.len() == 0 { time } else if time.len() == 0 { f.text.clone() } else { "${f.text} ($time)" }
+        out.put("${f.key}${spaces(less(column, std.text.str_width(f.key)))} ", fg(MUTED))
+        out.put(truncate(value, less(width, column + 1)), fg(SUBDUED))
+        out.end_row()
+    }
+    if r.note.len() > 0 {
+        if r.facts.len() > 0 { out.end_row() }
+        let _ = wrap(mut out, Ink.of(r.note, fg(if r.facts.len() > 0 { WARN } else { MUTED })), width, none, none)
+    }
+    for (heading, text) in r.texts {
+        section_head(mut out, heading)
+        for line in text.trim().split("\n") { let _ = wrap(mut out, Ink.of(line, fg(SUBDUED)), width, none, none) }
+    }
+    let step = ""
+    for i in 0..r.agents.len() {
+        let (part, state, name) = r.agents[i]
+        if i == 0 || part != step { section_head(mut out, part); step = part.clone() }
+        let (sign, color) = work_sign(state, false)
+        out.put("$sign ", fg(color))
+        out.put(truncate(name, less(width, 2)), fg(SUBDUED))
+        out.end_row()
+    }
+    if r.job && b.heard { b.printed(mut out, r.section > 0, width) }
+    out
+}
+
+/// The end of a job's output, a row for each line.
+priv fn Board.printed(b: Board, mut out: Block, ended: bool, width: u64) {
+    section_head(mut out, "Output")
+    if b.output.len() == 0 {
+        out.put(if ended { "It printed nothing." } else { "No output yet." }, fg(MUTED))
+        out.end_row()
+        return
+    }
+    if b.cut { out.put(truncate("… earlier output not shown …", width), fg(MUTED)); out.end_row() }
+    for (channel, text) in b.output {
+        let style = fg(if channel == "stderr" { BAD } else if channel == "log" { MUTED } else { SUBDUED })
+        for line in text.trim_end().split("\n") {
+            out.put(truncate(line.replace("\t", "    "), width), style)
+            out.end_row()
+        }
+    }
+}
+
+/// Draws the board over the dimmed screen.
+pub fn App.draw_board(mut app: App, mut g: terminal.Grid, mut spots: Spots, now: u64) {
+    if !app.board.up { return }
+    let b = std.mem.replace(mut app.board, Board.new())
+    if b.notice is .Some(t) && t.until <= now { b.notice = .None }
+    terminal.hide_cursor(mut g)
+    if g.cols < TINY_COLS || g.rows < TINY_ROWS {
+        terminal.clear(mut g)
+        spots.clear()
+        let said = if b.notice is .Some(t) { t.text.clone() } else if !b.known { "Reading Harness work…" } else { b.totals() }
+        let _ = terminal.put_str_clipped(mut g, 0, 0, g.cols, if said.len() > 0 { said } else { "No active work" }, fg(SUBDUED))
+        let _ = terminal.put_str_clipped(mut g, 0, 1, g.cols, "esc close", fg(MUTED))
+        app.board = move b
+        return
+    }
+    veil(mut g)
+    if b.rows.len() == 0 { b.draw_message(mut g, mut spots, now) } else { b.draw_rows(mut g, mut spots, now) }
+    app.board = move b
+}
+
+/// With nothing to list, a small dialog says so.
+priv fn Board.draw_message(b: Board, mut g: terminal.Grid, mut spots: Spots, now: u64) {
+    let w = std.num.min<u64>(g.cols - 2, MESSAGE_COLS)
+    let out = Block.new()
+    let none = Ink.new()
+    if b.notice is .Some(t) { let _ = wrap(mut out, Ink.of(t.text, fg(t.color)), w - 6, none, none) }
+    let said = if b.known { "No subagents, workflows, jobs or schedules yet." } else { "${spinner(b.since, now)}  Reading Harness work…" }
+    let _ = wrap(mut out, Ink.of(said, fg(MUTED)), w - 6, none, none)
+    let h = std.num.min<u64>(out.height() + 2, g.rows)
+    let (x, y) = ((g.cols - w) / 2, (g.rows - h) / 3)
+    draw_frame(mut g, mut spots, area_of(x, y, w, h), "Work", "", [("esc", " close")][0..1])
+    for i in 0..h - 2 { out.draw_in(mut g, mut spots, i, Window { x: x + 3, y: y + 1 + i, cols: w - 6, page: 1, top: 0, total: 1 }) }
+}
+
+priv fn Board.draw_rows(mut b: Board, mut g: terminal.Grid, mut spots: Spots, now: u64) {
+    let i = b.index() ?? 0
+    let w = std.num.min<u64>(g.cols - 2, WORK_COLS)
+    b.wide = g.cols >= WIDE_COLS
+    if b.wide { b.reading = false }
+    let inside = w - 6
+    let list_cols = if b.wide { inside * 11 / 20 } else if b.reading { 0 } else { inside }
+    let detail_cols = if b.wide { inside - list_cols - 3 } else if b.reading { inside } else { 0 }
+    let lines: Vec<(Option<u64>, Ink)> = if list_cols > 0 { b.lines(list_cols, now) } else { [] }
+    let details = if detail_cols > 0 { b.details(b.rows[i], detail_cols, now) } else { Block.new() }
+    // As tall as what it shows, but it never shrinks, so moving the selection does not move it.
+    b.tallest = std.num.max<u64>(b.tallest, std.num.max<u64>(lines.len(), details.height()))
+    let h = std.num.min<u64>(b.tallest + 3, g.rows)
+    let (x, y) = ((g.cols - w) / 2, (g.rows - h) / 3)
+    let page = h - 3
+    b.detail_rows = details.height()
+    b.detail_page = page
+    draw_frame(mut g, mut spots, area_of(x, y, w, h), "Work", b.totals(), b.keys(b.rows[i], now))
+    // It has a row of its own, so that it moves nothing.
+    if b.notice is .Some(t) { let _ = terminal.put_str_clipped(mut g, x + 3, y + 1, inside, truncate(t.text, inside), fg(t.color)) }
+    if list_cols > 0 {
+        let at: u64 = 0
+        for k in 0..lines.len() { if lines[k].0 is .Some(of) && of == i { at = k } }
+        // The first entry brings its heading into view.
+        let first = if at == 1 { 0 } else { at }
+        b.top = std.num.min<u64>(std.num.max<u64>(std.num.min<u64>(b.top, first), less(at + 1, page)), less(lines.len(), page))
+        for k in 0..std.num.min<u64>(page, lines.len() - b.top) {
+            let (entry, line) = lines[b.top + k]
+            draw_ink(mut g, x + 3, y + 2 + k, list_cols, line)
+            if entry is .Some(of) { spots.add(x + 3, y + 2 + k, list_cols, .Row(of), mark(b.rows[of].key)) }
+        }
+    }
+    if detail_cols == 0 { return }
+    let left = x + w - 3 - detail_cols
+    b.split = left - 2
+    if b.wide { for k in 0..page { let _ = terminal.put_str(mut g, left - 2, y + 2 + k, "│", fg(CHROME)) } }
+    let last = less(b.detail_rows, page)
+    // Only output grows at its end; everything else is read from the top.
+    b.detail_top = if b.rows[i].job && b.follow { last } else { std.num.min<u64>(b.detail_top, last) }
+    for k in 0..std.num.min<u64>(page, b.detail_rows - b.detail_top) {
+        details.draw_in(mut g, mut spots, b.detail_top + k, Window { x: left, y: y + 2 + k, cols: detail_cols, page: 1, top: 0, total: 1 })
+    }
+}
+
+/// The keys that do something now.
+priv fn Board.keys(b: Board, r: WorkRow, now: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("↑↓", if b.reading { " scroll" } else { " select" })]
+    if r.fold == "open" { out.push(("enter", " all agents")) }
+    else if r.fold.len() > 0 { out.push(("enter", " fold")) }
+    else if r.open.len() > 0 { out.push(("enter", " open")) }
+    if !b.wide && !b.reading { out.push(("i", " details")) }
+    if r.why.len() == 0 {
+        if r.change.len() > 0 { out.push(("p", " ${r.change}")) }
+        let sure = if b.armed is .Some((which, from, _)) { which == "${r.key} ${r.revision}" && now < from + TOAST_NS } else { false }
+        out.push(("x", if sure { " confirm ${r.stop}" } else { " ${r.stop}" }))
+    }
+    if b.wide && b.detail_rows > b.detail_page { out.push(("pgup/pgdn", " page")) }
+    out.push(("esc", if b.reading { " back" } else { " close" }))
+    out
+}

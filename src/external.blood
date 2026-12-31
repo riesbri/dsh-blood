@@ -1,0 +1,117 @@
+/// The user's own editor, which borrows the terminal.
+namespace dshblood
+
+/// Job control, which Blood's library does not have.
+@target(os: "macos", os: "linux")
+pub extern service JobSys {
+    fn getpgrp() -> i32 = "getpgrp";
+    fn tcsetpgrp(fd: i32, group: i32) -> i32 = "tcsetpgrp";
+    fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn signal(sig: i32, handler: u64) -> u64 = "signal";
+    fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn raise(sig: i32) -> i32 = "raise";
+}
+
+priv const SIGTTOU: i32 = 22
+priv const IGNORED: u64 = 1
+/// Do not wait, and tell of a stop too.
+priv const WNOHANG_WUNTRACED: i32 = 3
+
+/// The editor while it is open: its process, our own group, and the folder with the text.
+pub struct Editor { pid: i32, group: i32, dir: str, text: str }
+
+/// Makes `group` the one the keyboard talks to; false if it cannot be. We may be in the background then,
+/// which must not stop us.
+priv fn give_terminal(group: i32) -> bool needs { JobSys } {
+    let before = JobSys.signal(SIGTTOU, IGNORED)
+    let done = JobSys.tcsetpgrp(0, group) == 0
+    let _ = JobSys.signal(SIGTTOU, before)
+    done
+}
+
+/// Stops only this process, so Harness goes on. Returns when the shell brings it back; false if it could
+/// not stop.
+pub fn suspend() -> bool needs { JobSys } { JobSys.raise(std.os.SIGTSTP) == 0 }
+
+priv const SCRATCH: str = "dshblood-edit-"
+priv const WEEK_NS: i64 = 7 * 86_400_000_000_000
+
+/// Removes the prompts that a crash left in the temporary folder `temp`. Another window's editor may be
+/// open, so only what is a week older than `dir` goes.
+priv fn sweep(temp: str, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now = std.sys.Fs.stat(dir)?.modified
+    for one in std.sys.Fs.list(temp)? {
+        if !one.name.starts_with(SCRATCH) { continue }
+        let path = "$temp/${one.name}"
+        let there: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+        if there is .Ok(s) && s.kind is .Dir && s.modified.ns + WEEK_NS < now.ns { std.sys.Fs.remove_tree(path) ?? () }
+    }
+}
+
+/// Opens `text` in `$VISUAL`, `$EDITOR` or `vi`. The terminal must have been given up first. The editor
+/// has a process group of its own, so Ctrl+C in it reaches neither dshblood nor Harness.
+pub fn Editor.open(text: str, id: str) -> Editor needs { std.sys.Fs, std.sys.Env, std.sys.Process, JobSys } fails { std.sys.IoError } {
+    let dir = "${std.sys.temp_dir()}/$SCRATCH$id"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    errdefer std.sys.Fs.remove_tree(dir) ?? ()
+    sweep(std.sys.temp_dir(), dir) ?? ()
+    std.sys.Fs.write("$dir/prompt.md", std.bytes.of_str(text))?
+    let command = std.sys.Env.var("VISUAL") ?? ""
+    if command.trim().len() == 0 { command = std.sys.Env.var("EDITOR") ?? "" }
+    if command.trim().len() == 0 { command = "vi" }
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "$command \"$$1\"", "sh", "$dir/prompt.md"] { std.sys.arg(mut cmd, a) }
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options)?
+    // It is waited for here, where a stop shows too.
+    let pid = match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => pid.to_i32(),
+        .Err(e) => { let std.sys.IoDetachError { child, error } = move e; std.sys.IoChild.abort(move child); fail error },
+    }
+    let group = JobSys.getpgrp()
+    // Without the terminal it stops when it reads, which `ended` sees.
+    let _ = give_terminal(pid)
+    // It may have asked for the terminal before it was given.
+    let _ = JobSys.kill(-pid, std.os.SIGCONT)
+    Editor { pid, group, dir, text: text.clone() }
+}
+
+/// Whether the editor has ended, and then its exit code. There is no shell to bring a suspended one
+/// back, so it goes on.
+pub fn Editor.ended(e: Editor) -> Option<i32> needs { JobSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    let got: Result<i32, std.os.Errno> = try JobSys.waitpid(e.pid, mut status, WNOHANG_WUNTRACED)
+    if got is .Err(why) {
+        if why.code == std.os.EINTR { return .None }
+        // It is gone, and nobody can say how; what it saved still counts.
+        let _ = give_terminal(e.group)
+        return .Some(0)
+    }
+    if got is .Ok(pid) && pid != e.pid { return .None }
+    let bits = status.value
+    if (bits & 0xff) == 0x7f {
+        // One that cannot have the terminal would stop again for ever.
+        let _ = JobSys.kill(-e.pid, if give_terminal(e.pid) { std.os.SIGCONT } else { std.sys.SIGKILL })
+        return .None
+    }
+    let _ = give_terminal(e.group)
+    .Some(if (bits & 0x7f) == 0 { (bits >> 8) & 0xff } else { 128 + (bits & 0x7f) })
+}
+
+/// What was saved. Editors end a file with a line break the text did not have.
+pub fn Editor.close(move e: Editor, code: i32) -> Result<str, str> needs { std.sys.Fs } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("${e.dir}/prompt.md")
+    std.sys.Fs.remove_tree(e.dir) ?? ()
+    if code != 0 { return .Err("The editor failed (exit status $code)") }
+    let .Ok(bytes) = read else { return .Err("Could not read the edited prompt") }
+    let edited: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes)
+    let .Ok(text) = edited else { return .Err("The edited prompt is not UTF-8") }
+    .Ok(without_end(text, e.text))
+}
+
+pub fn without_end(text: str, before: str) -> str {
+    if before.ends_with("\n") || !text.ends_with("\n") { return text.clone() }
+    let end = text.len() - 1
+    if text.ends_with("\r\n") && !before.ends_with("\r") { end -= 1 }
+    text[0..end].clone()
+}

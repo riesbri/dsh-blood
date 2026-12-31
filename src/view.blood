@@ -1,0 +1,650 @@
+/// The state the screen shows, and how a frame is drawn from it.
+namespace dshblood
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Starting, Ready, Lost }
+
+/// `Sent`: a prompt is on its way and its turn has not begun. `Opening`: another session is loading.
+@derive(Copy, Eq, Show)
+pub enum Turn { Idle, Sent, Running, Stopping, Opening }
+
+/// `Shown`: already in the transcript. `Queued`: waits for the next turn. `Steer`: joins the running
+/// one. `Command`: starts with `/`, so it may turn out to be a prompt.
+@derive(Copy, Eq, Show)
+pub enum How { Shown, Queued, Steer, Command }
+
+/// The one surface that owns the keyboard and pointer for this frame.
+@derive(Copy, Eq, Show)
+pub enum Surface { Approval, Question, Paste, Help, Ask, Panel, Work, Setup, Review, List, Composer }
+
+/// What the mouse is used for. `Scroll` is only the wheel, and with `Off` the terminal keeps it.
+@derive(Copy, Eq, Show)
+pub enum Pointer { On, Scroll, Off }
+
+/// A message whose own event is still to come. `id` is empty until Harness has named it.
+pub struct Sent { request: u64, id: str, text: str, how: How, with: Vec<Staged> }
+
+pub struct App {
+    log: Transcript
+    view: Viewport
+    /// The row to keep at the top although others change, and a call to bring into view.
+    hold: Option<Held>
+    jump: Option<(u64, u16)>
+    mouse: Mouse
+    /// The messages and calls that had arrived when the end was last on screen.
+    seen: (u64, u64)
+    /// The view Ctrl+O goes back to.
+    display_before: Display
+    /// What the list of calls was made from.
+    listed: u64
+    draft: Composer
+    /// The width the draft is drawn at.
+    draft_cols: u64
+    /// Where the draft is on the screen, and its first row there if it does not follow the cursor.
+    draft_win: Window
+    draft_top: Option<u64>
+    kills: KillRing
+    history: History
+    /// The panel on a collapsed paste, if it is open.
+    pastes: Vec<PasteBox>
+    files: Files
+    shell: ShellQueue
+    /// A second Esc clears the draft, and a second Ctrl+C or Ctrl+D quits, until then.
+    clear_until: u64
+    quit_until: u64
+    /// Enter joins the running turn, rather than wait for the next.
+    steers: bool
+    route: Route
+    /// The reasoning levels the model has.
+    efforts: Vec<Choice>
+    cwd: str
+    tokens_in: u64
+    tokens_out: u64
+    phase: Phase
+    turn: Turn
+    help: bool
+    /// When the work the activity row shows began; 0 when there is none.
+    since: u64
+    act: Activity
+    toast: Option<Toast>
+    /// The composer lights up until then, to show that Shift+Tab changed the level.
+    flash_until: u64
+    cycling: bool
+    sent: Vec<Sent>
+    facts: Facts
+    /// The id of the session on screen.
+    session: str
+    /// The context window of the chosen model; 0 if it is not known.
+    model_window: u64
+    show_context: bool
+    show_cache: bool
+    /// The theme that was chosen, and whether `NO_COLOR` hides it.
+    theme: u64
+    colourless: bool
+    /// Choices to keep for the next start.
+    saving: Vec<(str, str)>
+    panel: Option<Panel>
+    find: Option<Find>
+    compacting: bool
+    /// Alt+P waits for the presets, to take the next one.
+    next_permission: bool
+    /// `/update-catalog` was entered: update, rollback or check.
+    catalog_ask: Option<CatalogAction>
+    /// Approvals waiting for an answer.
+    asks: Vec<Ask>
+    /// Questions of Harness's waiting for an answer.
+    inquiries: Vec<Inquiry>
+    /// The open list, if any, and what fills it. Without commands there is no menu.
+    list: Picker
+    commands: Vec<Choice>
+    /// Harness has said which commands it and its plugins have.
+    commands_known: bool
+    /// What `/name` runs besides commands, once it was asked for.
+    skills: Vec<Choice>
+    skills_asked: bool
+    skills_are: Skills
+    /// The prompt that Enter kept, as it begins with a command nobody knows. The next Enter sends it.
+    doubted: str
+    sessions: Vec<Past>
+    /// Whose subagents the list of sessions was last asked for; empty for the sessions themselves.
+    listing: str
+    /// The session that was open before this one.
+    before: str
+    crew: Crew
+    board: Board
+    setup: Setup
+    asked: Option<Asked>
+    attached: Attachments
+    whale: Whale
+    review: Review
+    voice: Voice
+    /// The first row of the shortcuts on screen, where they do not all fit.
+    help_top: u64
+    help_rows: u64
+    /// A model that was removed while it was in use.
+    gone: str
+    pointer: Pointer
+    wheel_rows: u64
+    /// Subagents are listed below the composer.
+    lists_crew: bool
+    /// The jobs and schedules the footer counts.
+    jobs: u64
+    schedules: u64
+    /// What the plugin is still to be asked: the method, and its parameters after the session's id.
+    post: Vec<(str, str)>
+    /// The subagent that is open, and what was written to others.
+    kid: Option<KidView>
+    desks: Vec<Desk>
+}
+
+pub fn App.new(cwd: str) -> App {
+    App {
+        log: Transcript.new(cwd), view: Viewport.new(), hold: .None, jump: .None, mouse: Mouse.new(), seen: (0, 0), display_before: .Normal, listed: 0, draft: Composer.new(), draft_cols: 80, draft_win: Window.none(), draft_top: .None,
+        kills: KillRing.new(), history: History.new(), pastes: [], files: Files.new(), shell: ShellQueue.new(), clear_until: 0, quit_until: 0, steers: true, route: Route { model: "demo/scripted-model", effort: "" }, efforts: [],
+        cwd: cwd.clone(), tokens_in: 0, tokens_out: 0, phase: .Ready, turn: .Idle, help: false,
+        since: 0, act: Activity.new(), toast: .None, flash_until: 0, cycling: false, sent: [],
+        facts: Facts.new(), session: "", model_window: 0, show_context: true, show_cache: true, theme: 0, colourless: false, saving: [], panel: .None, find: .None, compacting: false, next_permission: false, catalog_ask: .None,
+        asks: [], inquiries: [], list: Picker.new(), commands: [], commands_known: false, skills: [], skills_asked: false, skills_are: .Unread, doubted: "", sessions: [], listing: "", before: "", crew: Crew.new(), board: Board.new(), setup: Setup.new(), asked: .None, attached: Attachments.new(), whale: Whale.new(), review: Review.new(), voice: Voice.new(), help_top: 0, help_rows: 0, gone: "", pointer: .On, wheel_rows: 1, lists_crew: true, jobs: 0, schedules: 0, post: [], kid: .None, desks: [],
+    }
+}
+
+/// A short message in the footer.
+pub struct Toast { text: str, color: terminal.Color, until: u64 }
+
+/// How long a message stays in the footer, and the composer lit.
+pub const TOAST_NS: u64 = 3 * SECOND_NS
+pub const FLASH_NS: u64 = SECOND_NS
+
+pub fn App.say(mut app: App, text: str, color: terminal.Color) {
+    app.toast = .Some(Toast { text: text.replace("\n", " "), color, until: std.perf.now_ns() + TOAST_NS })
+}
+
+/// A turn is running or about to.
+pub fn App.busy(app: App) -> bool { app.turn != .Idle && app.turn != .Opening }
+
+/// Where the message with this request number is, or else with this id.
+pub fn App.sent_as(app: App, request: u64, id: str) -> Option<u64> {
+    for i in 0..app.sent.len() {
+        if (request != 0 && app.sent[i].request == request) || (request == 0 && app.sent[i].id == id) { return .Some(i) }
+    }
+    .None
+}
+
+/// A question is on screen.
+pub fn App.asking(app: App) -> bool { app.asks.len() == 0 && app.inquiries.len() > 0 }
+
+/// Which surface is on top. Drawing and input both follow this order.
+pub fn App.surface(app: App) -> Surface {
+    if app.asks.len() > 0 { return .Approval }
+    if app.inquiries.len() > 0 { return .Question }
+    if app.pastes.len() > 0 { return .Paste }
+    if app.asked.is_some() { return .Ask }
+    if app.help { return .Help }
+    if app.panel.is_some() { return .Panel }
+    if app.board.up { return .Work }
+    if app.setup.up { return .Setup }
+    if app.reviews() { return .Review }
+    if app.list.kind != .Closed { return .List }
+    .Composer
+}
+
+/// Harness's own word on whether a turn runs.
+pub fn App.status(mut app: App, running: bool) {
+    if app.turn == .Opening { return }
+    if !running { app.turn = .Idle } else if app.turn != .Stopping { app.turn = .Running }
+}
+
+/// An empty transcript, at its end.
+pub fn App.clear(mut app: App) {
+    let look = app.log.look
+    app.log = Transcript.new(app.cwd)
+    app.log.look = look
+    app.mouse.sel = Selection.new()
+    app.seen = (0, 0)
+    app.hold = .None
+    app.jump = .None
+    app.find = .None
+    let jumps = app.view.jumps
+    app.view = Viewport.new()
+    app.view.jumps = jumps
+    app.act = Activity.new()
+}
+
+/// The messages with these ids were not delivered. Returns their text.
+pub fn App.untaken(mut app: App, ids: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let with: Vec<Staged> = []
+    for id in ids { if app.sent_as(0, id) is .Some(i) && app.sent.try_remove(i) is .Some(one) { for a in one.with { with.push(a.clone()) }; out.push(one.text.clone()) } }
+    app.restage(with)
+    out
+}
+
+/// How many messages wait for Harness to take them, or for a command to end.
+pub fn App.waiting(app: App) -> u64 {
+    let n = app.shell.waiting.len()
+    for one in app.sent { if one.how == .Queued || one.how == .Steer { n += 1 } }
+    n
+}
+
+/// The most rows the draft shows at once.
+priv const DRAFT_ROWS: u64 = 8
+/// Terminals at least this tall leave a blank row under the transcript.
+priv const GAP_HEIGHT: u64 = 20
+priv const QUEUE_ROWS: u64 = 3
+/// Rows of the transcript that the list of subagents leaves.
+priv const KEPT_ROWS: u64 = 5
+
+pub fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// In a window lower than this, an approval has the screen to itself.
+priv const ALONE_HEIGHT: u64 = 10
+
+/// Draws the whole screen into `g`.
+pub fn App.draw(mut app: App, mut g: terminal.Grid, now: u64) {
+    terminal.clear(mut g)
+    let held: Vec<str> = []
+    for ask in app.asks { held.push(ask.of.call.clone()) }
+    app.log.animate(now, app.asks.len() + app.inquiries.len() > 0 || bright(app.since, now), held)
+    // Waiting for the user is no work on the page that made way for the question either.
+    if held.len() > 0 && std.mem.take(mut app.kid) is .Some(open) { let k = move open; k.page.log.animate(now, k.page.log.bright, held); app.kid = .Some(move k) }
+    let cols = g.cols
+    let rows = g.rows
+    if cols < 15 || rows < 6 {
+        let _ = terminal.put_str_clipped(mut g, 0, 0, cols, "dsh-blood", fg(ACCENT))
+        terminal.hide_cursor(mut g)
+        return
+    }
+    // What covers the page ends a selection there.
+    let page_only = app.mouse.sel.zone == .Log || app.mouse.sel.zone == .Draft
+    if (page_only && app.surface() != .Composer) || (app.mouse.sel.zone == .Paste && app.pastes.len() == 0) { app.deselect() }
+    let spots = std.mem.replace(mut app.mouse.spots, Spots.new())
+    spots.clear()
+    // Below this the page would leave no room for what is asked about.
+    if app.asks.len() + app.inquiries.len() > 0 && rows < ALONE_HEIGHT {
+        if app.asks.len() > 0 {
+            app.asks[0].guard.shown(now)
+            app.asks[0].draw(mut g, mut spots, 0, rows)
+            app.mouse.ask(mark("${app.asks[0].of.id} ${app.asks[0].top}"), now)
+            terminal.hide_cursor(mut g)
+        } else {
+            app.inquiries[0].guard.shown(now)
+            app.inquiries[0].draw(mut g, mut spots, 0, rows)
+            app.mouse.ask(mark("${app.inquiries[0].name} ${app.inquiries[0].now}"), now)
+        }
+        app.mouse.spots = move spots
+        app.draw_mouse(mut g)
+        return
+    }
+    app.draft_cols = cols - 6
+    let draft = app.draft.rows(app.draft_cols)
+    let shown = std.num.min<u64>(std.num.min<u64>(draft.rows.len(), DRAFT_ROWS), rows - 5)
+    // The composer, or an approval in its place, with room for two rows of transcript.
+    let panel = if app.asks.len() > 0 { std.num.min<u64>(app.asks[0].height(cols), less(rows, 4)) }
+        else if app.inquiries.len() > 0 { std.num.min<u64>(app.inquiries[0].height(cols), less(rows, 4)) } else { shown + 2 }
+    // Below the transcript: a cue row, the panel and the footer.
+    let staged: u64 = if app.attached.staged.len() > 0 && !app.viewing() && rows > panel + 5 { 1 } else { 0 }
+    let spoken: u64 = if app.voice.shows() && rows > panel + 5 + staged { 1 } else { 0 }
+    let bar: u64 = staged + spoken + if app.find.is_some() && rows > panel + 4 { 1 } else { 0 }
+    let waiting = app.waiting()
+    let viewed = app.viewed()
+    app.crew.sync(viewed, now)
+    if !app.lists_crew { app.crew.rows = []; app.crew.focused = false }
+    let crew = app.crew.height(less(rows, panel + 2 + bar + std.num.min<u64>(waiting, QUEUE_ROWS) + KEPT_ROWS))
+    let area = rows - panel - 2 - bar - crew
+    let queue = std.num.min<u64>(std.num.min<u64>(waiting, QUEUE_ROWS), less(area, 2))
+    let above = area - queue
+    let page = if rows >= GAP_HEIGHT && above > 4 { above - 1 } else { above }
+    let width = cols - 3
+    let total = app.log.layout(width)
+    if app.find.is_some() {
+        app.sync_find()
+        // What was found may have opened a run.
+        total = app.log.layout(width)
+    }
+    app.settle_view()
+    app.place_find(page)
+    let top = app.view.frame(width, page, total, now)
+    app.log.draw(mut g, top, 1, 0, width, page)
+    mark_links(app.log, mut g, mut spots, top, page)
+    app.draw_whale(mut g, page, now)
+    let below = app.view.below()
+    if below == 0 { app.seen = app.log.arrived }
+    app.draw_queue(mut g, waiting, queue, above)
+    app.draw_activity(mut g, mut spots, area, now)
+    app.draw_crew(mut g, mut spots, rows - 1 - crew, crew, now)
+    app.draw_footer(mut g, mut spots, rows - 1)
+    if below > 0 {
+        draw_scrollbar(mut g, cols - 1, page, app.view.bottom(), top)
+    }
+    if app.asks.len() > 0 {
+        app.asks[0].guard.shown(now)
+        app.asks[0].draw(mut g, mut spots, area + bar + 1, panel)
+        app.mouse.ask(mark("${app.asks[0].of.id} ${app.asks[0].top} $area"), now)
+        terminal.hide_cursor(mut g)
+    } else if app.inquiries.len() > 0 {
+        app.inquiries[0].guard.shown(now)
+        app.inquiries[0].draw(mut g, mut spots, area + bar + 1, panel)
+        app.mouse.ask(mark("${app.inquiries[0].name} ${app.inquiries[0].now} $area"), now)
+    } else {
+        let last = less(draft.rows.len(), shown)
+        let from = if app.draft_top is .Some(at) { std.num.min<u64>(at, last) } else { less(draft.row + 1, shown) }
+        app.draft_win = Window { x: 4, y: area + bar + 2, cols: app.draft_cols, page: shown, top: from, total: draft.rows.len() }
+        app.draw_composer(mut g, mut spots, draft, now)
+        app.list.fits = app.list.room(area).0
+        app.list.draw(mut g, mut spots, area)
+        app.draw_panel(mut g, mut spots, area)
+    }
+    if staged > 0 { app.draw_staged(mut g, area + 1) }
+    if spoken > 0 { app.voice.draw(mut g, area + staged + 1) }
+    if bar > staged + spoken && app.find is .Some(f) { f.draw(mut g, mut spots, area + bar, app.surface() == .Composer) }
+    if app.asks.len() + app.inquiries.len() == 0 { app.draw_board(mut g, mut spots, now); app.draw_setup(mut g, mut spots, now); app.draw_review(mut g, mut spots); app.draw_asked(mut g, mut spots, now) }
+    if app.surface() == .Paste { app.pastes[0].draw(mut g, mut spots) }
+    // An approval or question is never hidden behind shortcuts.
+    if app.help && app.asks.len() == 0 && app.inquiries.len() == 0 { app.draw_help(mut g, mut spots) }
+    app.mouse.spots = move spots
+    app.draw_mouse(mut g)
+}
+
+/// `n / d` to the nearest whole number.
+pub fn rounded(n: u64, d: u64) -> u64 { (2 * n + d) / (2 * d) }
+
+/// Sized and placed like ratatui's scrollbar.
+priv fn draw_scrollbar(mut g: terminal.Grid, x: u64, page: u64, content: u64, top: u64) {
+    let last = content - 1
+    let at = std.num.min<u64>(top, last)
+    let span = last + page
+    let start = std.num.min<u64>(rounded(at * page, span), page - 1)
+    let end = std.num.min<u64>(rounded((at + page) * page, span), page)
+    let stop = if end > start { end } else { start + 1 }
+    for y in 0..page {
+        let thumb = y >= start && y < stop
+        let _ = terminal.put_str(mut g, x, y, if thumb { "┃" } else { "│" }, fg(if thumb { SUBDUED } else { CHROME }))
+    }
+}
+
+/// The messages that wait, `rows` of `total`.
+priv fn App.draw_queue(app: App, mut g: terminal.Grid, total: u64, rows: u64, y: u64) {
+    let i: u64 = 0
+    // Whether it steers, and the text.
+    let all: Vec<(bool, str)> = []
+    for one in app.sent { if one.how == .Queued || one.how == .Steer { all.push((one.how == .Steer, with_names(one.text, one.with))) } }
+    for one in app.shell.waiting { all.push((false, if one.command { "!${one.text}" } else { with_names(one.text, one.with) })) }
+    for (steers, text) in all {
+        if i == rows { return }
+        if i + 1 == rows && total > rows {
+            let _ = terminal.put_str_clipped(mut g, 0, y + i, g.cols, "    +${total - rows + 1} more waiting", fg(MUTED))
+            return
+        }
+        let line = if steers { Ink.of("  ↳ steer · pending  ", fg(MUTED)) } else {
+            let l = Ink.of("  ⏵ ", fg(ACCENT))
+            l.push("queued  ", fg(MUTED))
+            l
+        }
+        line.push(truncate(text.replace("\n", "; "), less(g.cols, line.width())), fg(SUBDUED))
+        draw_ink(mut g, 0, y + i, g.cols, line)
+        i += 1
+    }
+}
+
+/// Keys go to the draft.
+priv fn App.typing(app: App) -> bool { !app.crew.focused && !app.help && app.find.is_none() && app.pastes.len() == 0 && app.panel.is_none() && !app.board.up && !app.setup.up && (app.list.kind == .Closed || app.list.kind.completes()) }
+
+/// With this many columns and the mode's own, there is room for it in the composer's border.
+priv const LABEL_COLS: u64 = 19
+
+/// What an empty composer says.
+priv fn App.hint(app: App) -> str {
+    if app.viewing() && app.phase == .Ready { "Type a message" }
+    else if app.phase == .Starting { "Waiting for Harness…" }
+    else if app.phase == .Lost { "Harness is not running" }
+    else if app.turn == .Opening { "Reopening session…" }
+    else if app.turn == .Sent { "Sending…" }
+    else if app.waiting() > 0 { "Type a message · ↑ to edit queued" }
+    else if app.busy() { "Type a message" }
+    else { "Type a message · / menu" }
+}
+
+priv fn App.draw_composer(app: App, mut g: terminal.Grid, mut spots: Spots, draft: DraftRows, now: u64) {
+    let win = app.draft_win
+    let shown = win.page
+    let y = win.y - 1
+    let cols = g.cols
+    let lit = app.flash_until > now
+    // While reading back, the composer recedes.
+    let away = app.view.below() > 0
+    let active = app.phase == .Ready && (app.turn != .Opening || app.viewing()) && !away && app.typing()
+    let dim = if away { terminal.ATTR_DIM } else { terminal.ATTR_NONE }
+    let shell = app.shell_draft()
+    let edge = if lit { fg(ACCENT) } else if !active { with(fg(CHROME), dim) } else if shell { fg(BAD) } else if app.viewing() { fg(ACCENT) } else if app.facts.plan { fg(WARN) } else { fg(SUBDUED) }
+    let quiet = with(fg(MUTED), dim)
+    terminal.draw_box(mut g, area_of(0, y, cols, shown + 2), .Rounded, edge)
+    let title = Ink.of(" ${app.route.model}", if lit { bold(fg(ACCENT)) } else if active { fg(TEXT) } else { quiet })
+    if app.route.effort.len() > 0 {
+        title.push(" · ${app.route.effort}", if lit { bold(fg(ACCENT)) } else if active { fg(ACCENT) } else { quiet })
+    }
+    title.push(" ", plain())
+    let w = title.width()
+    if w + 2 <= cols {
+        let x = cols - 1 - w
+        draw_ink(mut g, x, y, w, title)
+        spots.text(x + 1, y, w - 2, 1)
+        let named = std.text.str_width(app.route.model)
+        spots.add(x + 1, y, named, .Open(.Model), 0)
+        if app.route.effort.len() > 0 { spots.add(x + 1 + named, y, w - 2 - named, .Open(.Reasoning), 0) }
+    }
+    let (label, color) = if shell { ("Shell", BAD) } else if app.facts.plan { ("Plan", WARN) } else { ("", WARN) }
+    if app.viewing() {
+        let name = app.kid_label(less(cols, 4))
+        // The way to the subagent matters more than the model.
+        if w + 4 + std.text.str_width(name) > cols { let _ = terminal.put_str(mut g, 1, y, repeat("─", cols - 2), edge) }
+        let _ = terminal.put_str_clipped(mut g, 1, y, cols - 2, " $name ", with(bold(fg(ACCENT)), dim))
+    }
+    else if label.len() > 0 && cols >= LABEL_COLS + label.len() { let _ = terminal.put_str_clipped(mut g, 1, y, less(cols, w + 2), " $label ", with(bold(fg(color)), dim)) }
+    let _ = terminal.put_str(mut g, 2, y + 1, "› ", if active { bold(fg(if shell { BAD } else { ACCENT })) } else { quiet })
+    let from = win.top
+    if app.draft.text.len() == 0 {
+        let _ = terminal.put_str_clipped(mut g, 4, y + 1, cols - 6, app.hint(), if active { fg(SUBDUED) } else { fg(MUTED) })
+    }
+    for i in 0..shown {
+        let (start, end) = draft.rows[from + i]
+        if from + i > 0 { let _ = terminal.put_str(mut g, 2, y + 1 + i, "  ", plain()) }
+        let _ = terminal.put_str_range(mut g, 4, y + 1 + i, cols - 6, draft.text, start, end, fg(TEXT))
+    }
+    if draft.row < from || draft.row >= from + shown { terminal.hide_cursor(mut g); return }
+    terminal.set_cursor(mut g, std.num.min<u64>(4 + draft.col, cols - 2), y + 1 + draft.row - from, app.typing())
+}
+
+/// `999`, `3.6k`, `1.2M`.
+pub fn compact(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let unit: u64 = if n < 1_000_000 { 100 } else { 100_000 }
+    let tenths = rounded(n, unit)
+    "${tenths / 10}.${tenths % 10}${if n < 1_000_000 { "k" } else { "M" }}"
+}
+
+priv fn App.draw_footer(app: App, mut g: terminal.Grid, mut spots: Spots, y: u64) {
+    let cols = g.cols
+    let left = Ink.of("  ", plain())
+    let (dot, sign, state) = if app.phase == .Lost { (BAD, "✕ ", "disconnected") }
+        else if app.phase == .Starting { (WARN, "○ ", "connecting") }
+        else if app.viewing() { (GOOD, "", "") }
+        else if app.turn == .Opening { (WARN, "", "reopening…") }
+        else if app.busy() || app.shell.running.is_some() { (GOOD, "", "") }
+        else { (GOOD, "● ", "ready") }
+    left.push(sign, fg(dot))
+    left.push(state, fg(SUBDUED))
+    if app.turn == .Sent && app.phase == .Ready { state = "sending…"; left.push(state, fg(ACCENT)) }
+    let gap = if state.len() > 0 { " • " } else { "" }
+    if app.facts.plan && !app.shell_draft() && cols < LABEL_COLS + 4 {
+        left.push(gap, fg(CHROME))
+        left.push("Plan", fg(WARN))
+        gap = " • "
+    }
+    // The list below names its subagents itself.
+    let doing: Vec<str> = []
+    if !app.lists_crew && app.crew.count().len() > 0 { doing.push(app.crew.count()) }
+    if app.jobs > 0 { doing.push("${app.jobs} ${if app.jobs == 1 { "job" } else { "jobs" }}") }
+    if app.schedules > 0 { doing.push("${app.schedules} ${if app.schedules == 1 { "schedule" } else { "schedules" }}") }
+    if doing.len() > 0 {
+        let from = left.width()
+        let chip = Ink.of(if gap.len() > 0 { " ◆ " } else { "◆ " }, fg(ACCENT))
+        chip.push(std.text.join(doing, " · "), bold(fg(ACCENT)))
+        if cols < 56 || from + chip.width() > cols {
+            chip = Ink.of(if gap.len() > 0 { " ◆ " } else { "◆ " }, fg(ACCENT))
+            chip.push("${app.jobs + app.schedules + (if app.lists_crew { 0 } else { app.crew.running() })}", bold(fg(ACCENT)))
+        } else if cols >= 78 && from + chip.width() + 8 <= cols { chip.push(" · /work", fg(SUBDUED)) }
+        if from + chip.width() <= cols {
+            left.push_ink(chip)
+            spots.add(from, y, chip.width(), .Open(.Work), 0)
+            gap = " • "
+        }
+    }
+    let used = left.width()
+    let enter = if app.list.kind == .Menu { " run" } else if app.list.kind == .Files { " insert" } else if app.shell_draft() { " run" } else if app.turn == .Running && app.steers { " steer" } else if app.busy() { " queue" } else { " send" }
+    if app.viewing() && !app.list.kind.completes() { enter = " send" }
+    let keys: Vec<(str, str)> = []
+    if app.crew.focused {
+        keys.push(("↑↓", " select"))
+        keys.push(("Enter", " open"))
+        let x = app.crew.x_hint()
+        if x.len() > 0 { keys.push(("x", x)) }
+        keys.push(("Esc", if app.viewing() { " main agent" } else { " prompt" }))
+    } else {
+        keys.push(("Enter", enter))
+        let count = app.crew.count()
+        if app.crew.rows.len() > 0 && count.len() > 0 && !app.list.kind.completes() { keys.push(("↓", " $count")) }
+        keys.push(("?", " shortcuts"))
+    }
+    if app.toast is .Some(t) {
+        left.push(gap, fg(CHROME))
+        // News is no alarm, so it is not in the accent's red.
+        left.push(truncate(t.text, less(cols, left.width())), fg(if t.color == ACCENT { TEXT } else { t.color }))
+        used = left.width()
+    }
+    for (key, action) in keys {
+        if app.asks.len() + app.inquiries.len() > 0 || app.toast.is_some() { continue }
+        if key == "Enter" && !app.viewing() && !app.crew.focused && (app.phase != .Ready || app.turn == .Sent || app.turn == .Opening) { continue }
+        let hint = Ink.of(gap, fg(CHROME))
+        hint.push(key, fg(SUBDUED))
+        hint.push(action, fg(MUTED))
+        if used + hint.width() > cols { continue }
+        if key == "?" { spots.add(used + std.text.str_width("$gap$key"), y, std.text.str_width(action), .Open(.Shortcuts), 0) }
+        used += hint.width()
+        left.push_ink(hint)
+        gap = "  "
+    }
+    draw_ink(mut g, 0, y, cols, left)
+    let right = app.footer_facts(cols, less(cols, used + 4))
+    spots.text(2, y, less(used, 2), 1)
+    if right.width() == 0 { return }
+    let at = cols - 2 - right.width()
+    draw_ink(mut g, at, y, right.width(), right)
+    spots.text(at, y, right.width(), 1)
+    // The meter comes last, the tokens before it.
+    let parts = right.text.split(" • ")
+    let meter = app.show_context && app.facts.meters(cols).contains(parts[parts.len() - 1])
+    for i in 0..parts.len() {
+        let w = std.text.str_width(parts[i])
+        let chip: Option<Chip> = if parts[i] == app.facts.permission { .Some(.Permissions) }
+            else if meter && i + 1 == parts.len() { .Some(.Context) }
+            else if parts[i].starts_with("CH") { .Some(.Cache) }
+            else if parts[i].starts_with("↑") { .Some(.Usage) }
+            else { .None }
+        if chip is .Some(c) { spots.add(at, y, w, .Open(c), 0) }
+        at += w + 3
+    }
+}
+
+/// The right of the footer in at most `room` columns. The permission goes first when there is too
+/// little room, then the folder, the cache rate and the tokens; a shorter meter goes before any of them.
+pub fn App.footer_facts(app: App, cols: u64, room: u64) -> Ink {
+    let count = if app.tokens_in + app.tokens_out == 0 { "" } else {
+        "↑${compact(app.tokens_in)} ↓${if app.tokens_out < 1_000_000 { "${app.tokens_out}" } else { compact(app.tokens_out) }}"
+    }
+    let rate = if app.show_cache && app.facts.usage is .Some(u) && u.rate() is .Some(share) { "CH$share" } else { "" }
+    let parts = [
+        (app.facts.permission.clone(), if app.facts.permission.contains("full-access") { WARN } else { MUTED }), (app.cwd.clone(), MUTED), (rate, SUBDUED), (count, SUBDUED),
+    ]
+    let forms: Vec<str> = if app.show_context { app.facts.meters(cols) } else { [] }
+    if forms.len() == 0 { forms.push("") }
+    for dropped in 0..parts.len + 1 {
+        for form in forms {
+            let line = Ink.new()
+            for i in dropped..parts.len + 1 {
+                let (text, color) = if i < parts.len { (parts[i].0.clone(), parts[i].1) } else { (form.clone(), app.facts.strain()) }
+                if text.len() == 0 { continue }
+                if line.text.len() > 0 { line.push(" • ", fg(CHROME)) }
+                line.push(text, fg(color))
+            }
+            if line.width() <= room { return line }
+        }
+    }
+    Ink.new()
+}
+
+pub fn draw_ink(mut g: terminal.Grid, x: u64, y: u64, cols: u64, ink: Ink) {
+    let at = x
+    let from: u64 = 0
+    for run in ink.runs {
+        if at >= x + cols { return }
+        at = terminal.put_str_range(mut g, at, y, x + cols - at, ink.text, from, run.end, run.style)
+        from = run.end
+    }
+}
+
+pub fn area_of(x: u64, y: u64, w: u64, h: u64) -> ui.tokens.Area {
+    ui.tokens.Area { x: x.to_u16(), y: y.to_u16(), w: w.to_u16(), h: h.to_u16() }
+}
+
+priv const KEYS: [(str, str); 22] = [
+    ("Enter", "send; in a running turn steer it, or queue (/enter)"),
+    ("/", "commands; /queue waits for the next turn"),
+    ("Shift+Tab", "next reasoning level"),
+    ("!", "run a command yourself, unsandboxed; Tab completes"),
+    ("Alt+G / Alt+P", "plan mode / next permission preset"),
+    ("Alt+Enter", "new line"),
+    ("↑ / ↓", "waiting and earlier prompts / subagents below"),
+    ("@ / Ctrl+V", "name a file / paste text or an image"),
+    ("Ctrl+G", "edit the prompt in your editor"),
+    ("Ctrl+P", "edit a collapsed paste"),
+    ("Ctrl+F", "find in the transcript"),
+    ("Ctrl+R", "search earlier prompts"),
+    ("Ctrl+S", "put the draft aside, or bring it back"),
+    ("Ctrl+_ / Alt+/", "undo / redo"),
+    ("PgUp / PgDn", "scroll one page"),
+    ("Shift+↑↓ / Wheel", "scroll one row"),
+    ("Ctrl+Home / End", "first and latest row"),
+    ("Click", "open a run (●), a call, a thought (✻), a link"),
+    ("Drag", "select and copy; double-click copies a word"),
+    ("Ctrl+O / Ctrl+T", "detailed view / choose a call to open"),
+    ("Esc", "back to the latest, stop; twice clears"),
+    ("Ctrl+C", "stop, clear the draft; twice quits"),
+]
+
+/// A key while the shortcuts are open: it moves them if they do not all fit, and otherwise closes them.
+pub fn App.help_key(mut app: App, code: u32, rows: u64) {
+    let hidden = less(KEYS.len + 2, rows)
+    let by: u64 = if code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN { less(rows, 3) } else { 1 }
+    if hidden > 0 && (code == terminal.KEY_DOWN || code == terminal.KEY_PAGE_DOWN) { app.help_top = std.num.min<u64>(app.help_top + by, hidden) }
+    else if hidden > 0 && (code == terminal.KEY_UP || code == terminal.KEY_PAGE_UP) { app.help_top = less(app.help_top, by) }
+    else { app.help = false; app.help_top = 0 }
+}
+
+priv fn App.draw_help(mut app: App, mut g: terminal.Grid, mut spots: Spots) {
+    let w = std.num.min<u64>(76, g.cols)
+    let h = std.num.min<u64>(KEYS.len + 2, g.rows)
+    let page = h - 2
+    app.help_top = std.num.min<u64>(app.help_top, KEYS.len - page)
+    app.help_rows = g.rows
+    let x = (g.cols - w) / 2
+    let y = (g.rows - h) / 2
+    let keys: [(str, str); 2] = [("↑↓", " scroll"), ("esc", " close")]
+    veil(mut g)
+    terminal.hide_cursor(mut g)
+    draw_frame(mut g, mut spots, area_of(x, y, w, h), "Shortcuts", "", keys[(if page < KEYS.len { 0 } else { 1 })..2])
+    for i in 0..page {
+        let (key, what) = KEYS[app.help_top + i]
+        let _ = terminal.put_str_clipped(mut g, x + 3, y + 1 + i, less(w, 4), key, fg(TEXT))
+        if w > 24 { let _ = terminal.put_str(mut g, x + 20, y + 1 + i, truncate(what, w - 22), fg(SUBDUED)) }
+    }
+}

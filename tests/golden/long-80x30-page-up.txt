@@ -1,0 +1,30 @@
+                                                                               │
+ ● Step 395. steps it the keeps next value steps it the keeps next value steps │
+   it the keeps next value steps it the keeps and field_394 stays unchanged.   │
+                                                                               │
+ ● Step 396. it reading unit value can guessing keeps to later it reading unit │
+   value can guessing keeps to later it reading unit value can and field_395   │
+   stays unchanged.                                                            │
+                                                                               │
+ ● • keep unit_395 with its value                                              │
+   • convert once, at the edge                                                 │
+   • 日本語 and 🎉 stay aligned                                                │
+                                                                               │
+ ● Step 397. the reading parser keeps each unit next to its value so later     │
+   steps can convert it without guessing the reading parser keeps each unit    │
+   and field_396 stays unchanged.                                              │
+                                                                               │
+ ◇ Read 1 file                                                                 │
+                                                                               │
+ ● python                                                                      │
+   │ def parse_temperature(value):                                             │
+   │     """Turn a reading such as "21.5C" into degrees Celsius."""            │
+   │     number = float(value[:-1])                                            │
+   │     if value.endswith("F"):                                               │
+   │         return (number - 32) * 5 / 9                                      ┃
+
+                                              ↓ 23 more lines · Esc to latest
+╭───────────────────────────────────────────────────────── demo/scripted-model ╮
+│ › Type a message · / menu                                                    │
+╰──────────────────────────────────────────────────────────────────────────────╯
+  ● ready • Enter send  ? shortcuts                 ~/weather • ↑620.4k ↓31020

@@ -1,0 +1,66 @@
+/// The one palette: Tide with its blues turned to Blood's red. Quiet text (`MUTED`) keeps a contrast of
+/// 4.5 on every dark ground it stands on.
+namespace dshblood
+
+pub const TEXT: terminal.Color = terminal.Color.Rgb { r: 250, g: 242, b: 240 }
+/// The brand colour: the title, prompts, replies' dots, headings and what is selected. Elsewhere red would read as an alarm.
+pub const ACCENT: terminal.Color = terminal.Color.Rgb { r: 255, g: 82, b: 100 }
+/// Inline code, and numbers in code.
+pub const CODE: terminal.Color = terminal.Color.Rgb { r: 255, g: 180, b: 192 }
+/// The far end of the title's gradient, and keywords.
+pub const TOOL: terminal.Color = terminal.Color.Rgb { r: 255, g: 147, b: 174 }
+pub const GOOD: terminal.Color = terminal.Color.Rgb { r: 111, g: 220, b: 174 }
+/// Errors are orange so they never read as the accent; each also has a sign or a word.
+pub const BAD: terminal.Color = terminal.Color.Rgb { r: 255, g: 140, b: 66 }
+pub const WARN: terminal.Color = terminal.Color.Rgb { r: 255, g: 214, b: 128 }
+/// Lines, and the page behind a dialog, which is meant to step back.
+pub const CHROME: terminal.Color = terminal.Color.Rgb { r: 126, g: 94, b: 100 }
+pub const MUTED: terminal.Color = terminal.Color.Rgb { r: 172, g: 146, b: 150 }
+pub const SUBDUED: terminal.Color = terminal.Color.Rgb { r: 208, g: 184, b: 187 }
+pub const LINK: terminal.Color = terminal.Color.Rgb { r: 255, g: 134, b: 160 }
+/// Backgrounds: the prompt band and the diff tints. Teal, as green and red look the same to many.
+pub const BAND: terminal.Color = terminal.Color.Rgb { r: 62, g: 28, b: 36 }
+pub const ADDED: terminal.Color = terminal.Color.Rgb { r: 14, g: 62, b: 66 }
+pub const REMOVED: terminal.Color = terminal.Color.Rgb { r: 88, g: 28, b: 24 }
+
+pub fn plain() -> terminal.Style { fg(terminal.Color.Default) }
+
+pub fn fg(color: terminal.Color) -> terminal.Style {
+    terminal.Style { fg: color, bg: terminal.Color.Default, attr: terminal.ATTR_NONE }
+}
+
+pub fn on(style: terminal.Style, back: terminal.Color) -> terminal.Style {
+    terminal.Style { bg: back, ..style }
+}
+
+pub fn with(style: terminal.Style, attr: terminal.Attr) -> terminal.Style {
+    terminal.Style { attr: terminal.Attr { bits: style.attr.bits | attr.bits }, ..style }
+}
+
+pub fn bold(style: terminal.Style) -> terminal.Style { with(style, terminal.ATTR_BOLD) }
+
+/// `style` in another colour, keeping its attributes.
+pub fn tint(style: terminal.Style, color: terminal.Color) -> terminal.Style {
+    terminal.Style { fg: color, ..style }
+}
+
+pub fn diff_line(added: bool) -> terminal.Style {
+    on(fg(TEXT), if added { ADDED } else { REMOVED })
+}
+
+pub fn diff_marker(added: bool) -> terminal.Style {
+    bold(tint(diff_line(added), if added { GOOD } else { BAD }))
+}
+
+priv fn mix(a: u8, b: u8, at: u64, of: u64) -> u8 {
+    ((a.to_u64() * (of - at) + b.to_u64() * at) / of).to_u8()
+}
+
+/// Step `at` of `of` from `a` to `b`.
+pub fn blend(a: terminal.Color, b: terminal.Color, at: u64, of: u64) -> terminal.Color {
+    match (a, b) {
+        (.Rgb { r: r1, g: g1, b: b1 }, .Rgb { r: r2, g: g2, b: b2 }) =>
+            terminal.Color.Rgb { r: mix(r1, r2, at, of), g: mix(g1, g2, at, of), b: mix(b1, b2, at, of) },
+        _ => a,
+    }
+}
