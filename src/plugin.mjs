@@ -418,16 +418,48 @@ function serve(ctx, ownFolder) {
 
   const textOf = content => (content ?? []).filter(({ type }) => type === 'text').map(({ text }) => text).join('\n').trim()
 
-  // Only the catalog knows how a subagent was called.
-  const name = async id => {
+  // Only the catalog knows how a subagent was called. One lookup at a time per root: a burst of
+  // starts or catalog events shares it, and an event that arrives while it runs asks for another
+  // lookup after it, so no name is missed.
+  const lookups = new Map()
+  const name = id => {
     const root = rootOf(id)
-    for (const { id: child, label, name: short, mode } of await ctx.get('subagents')?.listDescendants(root) ?? []) {
-      const kid = kids.get(child)
-      if (!kid) continue
-      kid.mode = mode
-      if (label || short) kid.name = label || short
+    let state = lookups.get(root)
+    if (state === undefined) {
+      state = { wanted: false, running: false }
+      lookups.set(root, state)
     }
-    changed(id)
+    state.wanted = true
+    if (state.running) return
+    state.running = true
+    void (async () => {
+      try {
+        while (state.wanted) {
+          state.wanted = false
+          let found
+          try {
+            found = await ctx.get('subagents')?.listDescendants(root) ?? []
+          } catch {
+            // Retry only when another event asked for a lookup while this one failed.
+            if (state.wanted) continue
+            break
+          }
+          let touched = false
+          for (const { id: child, label, name: short, mode } of found) {
+            const kid = kids.get(child)
+            if (!kid) continue
+            const called = label || short
+            if (kid.mode !== mode || (called && kid.name !== called)) touched = true
+            kid.mode = mode
+            if (called) kid.name = called
+          }
+          if (touched) changed(root)
+        }
+      } finally {
+        state.running = false
+        if (!state.wanted) lookups.delete(root)
+      }
+    })()
   }
   ctx.on('subagent/start', ({ runId, id, parentSessionId, local }) => {
     const child = String(id)
@@ -435,7 +467,7 @@ function serve(ctx, ownFolder) {
       began: Date.now(), ended: undefined, outside: !local, phase: 'Waiting', calls: new Map() })
     if (kids.size > CREW) for (const [old, kid] of kids) if (kid.ended !== undefined && old !== watched) { kids.delete(old); break }
     changed(child)
-    name(child).catch(() => {})
+    name(child)
   })
   ctx.on('subagent/end', ({ id, runId, stopReason, lastAssistantMessage }) => {
     const kid = kids.get(String(id))
@@ -455,7 +487,7 @@ function serve(ctx, ownFolder) {
     // No event tells that a command went to the background, but its call ends then.
     if (id === main && type === 'tool/result') setTimeout(() => tellCounts(id, false), CREW_MS)
     if (type === 'job/registered' || type === 'job/settled') return setTimeout(() => tellCounts(id, false), CREW_MS)
-    if (type === 'subagent/catalog') return name(id).catch(() => {})
+    if (type === 'subagent/catalog') return name(id)
     const kid = kids.get(id)
     if (!kid) return
     if (type === 'user/message' && !kid.task && ['user', 'agent-message'].includes(data.source?.kind)) kid.task = taskOf(data)

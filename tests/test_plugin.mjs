@@ -472,6 +472,33 @@ test('only what belongs to the session is stopped, and /work is read only while 
   assert.equal(socket.said.some(one => one.method === 'live/board'), false)
 })
 
+test('a burst of starts shares one name lookup per root, and a start during it asks again', async () => {
+  let calls = 0
+  let release
+  const gate = new Promise(done => { release = done })
+  const all = Array.from({ length: 100 }, (_, index) => ({ id: `kid-${index}`, label: `agent-${index}`, mode: 'continuable' }))
+  const subagents = {
+    listDescendants: async () => {
+      calls += 1
+      if (calls === 1) {
+        await gate
+        return all.slice(0, 50)
+      }
+      return all
+    },
+    capacityOf: () => ({ running: 0, limit: 8 }),
+  }
+  const { events, next } = start({ services: { subagents } })
+  for (let index = 0; index < 100; index += 1) {
+    events.emit('subagent/start', { runId: `r${index}`, id: `kid-${index}`, parentSessionId: 's', local: true })
+  }
+  assert.equal(calls, 1)
+  release()
+  const { rows } = await next('crew', params => params.rows.length === 100 && params.rows.every(row => row.name.startsWith('agent-')))
+  assert.equal(calls, 2)
+  assert.deepEqual(rows.map(row => row.name).sort(), all.map(row => row.label).sort())
+})
+
 test('a subagent shows what it writes, and the first byte of a job is kept', async () => {
   let text = ''
   const jobs = {
