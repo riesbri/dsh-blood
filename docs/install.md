@@ -25,6 +25,8 @@ command -v dsh
 
 If both are installed, Desktop wins. To choose the CLI explicitly, run `dshblood --dsh "$(command -v dsh)"`. The full lookup order is `--dsh`, `DSHRS_DSH`, `DSHRS_DESKTOP_APP`, the two Applications folders, then `dsh` on `PATH`.
 
+If that Harness is not the tested version, dsh-blood says so when it starts and goes on. Some features may not work with it.
+
 ## Install for your user
 
 To run outside the checkout without keeping the build directory on your `PATH`, copy the executable from the repository root:

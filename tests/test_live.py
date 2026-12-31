@@ -62,7 +62,8 @@ def conversation(start):
         term.wait("ready", 20)
         term.settle()
         assert words(term) == 40 and term.text().count("early bird") == 1, term.text()
-        assert "↑1.2k ↓40" in term.text(), term.text()
+        # The note about an untested Harness covers it for a moment.
+        term.wait("↑1.2k ↓40")
         [harness] = live.harness()
         term.send("\x03\x03")
         term.child.expect(pexpect.EOF, timeout=5)

@@ -13,10 +13,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
 
 export const name = 'dsh-blood-link'
-export const inject = ['agents', 'sdkSessionActivation']
 
 const EVENTS = 5000           // looked at for a resumed session
 const ROWS = 1000             // sent of those
+const LATE_MS = 5000          // before a Harness that lacks something is reported
 const TOOL_MS = 100           // between two sizes of a call that is being written
 const FACTS_MS = 20           // for events that come together
 const FILES = 50              // offered for one `@`
@@ -97,7 +97,22 @@ const shellMessage = (command, { output, exitCode, signal, stopped, truncated, s
   })
 }
 
+// All of Harness's packages carry its version. Without it nothing is said about it.
+const versionOf = () => {
+  try { return createRequire(realpathSync(process.argv[1]))('@deepseek-ai/dsh-sdk-jsonrpc-server/package.json').version } catch {}
+}
+
+// A Harness without these services would leave dshblood waiting without a word, so after a while it is told.
 export function apply(ctx, ownFolder) {
+  const late = setTimeout(() => {
+    const params = { harness: versionOf() }
+    process.dshBloodLink?.write(JSON.stringify({ jsonrpc: '2.0', method: 'live/waiting', params }) + '\n')
+  }, LATE_MS)
+  ctx.effect(() => () => clearTimeout(late), 'dsh-blood-link.late')
+  ctx.inject(['agents', 'sdkSessionActivation'], scope => { clearTimeout(late); serve(scope, ownFolder) })
+}
+
+function serve(ctx, ownFolder) {
   const socket = process.dshBloodLink
   const send = (method, params) => {
     if (!socket.destroyed) socket.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n')
@@ -2272,9 +2287,9 @@ export function apply(ctx, ownFolder) {
     if (workspace && page.length) {
       // What a turn changed is announced after it, and a later announcement goes before an earlier one.
       const waiting = new Map(page.map(one => [one.turn, one]))
-      for (let seq = Math.min(asOfSeq, session.seq - 1); seq >= page[0].seq && waiting.size > 0; seq--) {
-        const event = session.eventAt(seq)
-        const one = event?.type === 'workspace/changes' ? waiting.get(event.data.turn) : undefined
+      const events = await session.readEvents(page[0].seq, Math.min(asOfSeq + 1, session.seq))
+      for (const { type, data, seq } of events.toReversed()) {
+        const one = type === 'workspace/changes' ? waiting.get(data.turn) : undefined
         if (!one) continue
         waiting.delete(one.turn)
         Object.assign(one, { changed: seq, changes: workspace.summary(id, seq) })
@@ -2296,8 +2311,12 @@ export function apply(ctx, ownFolder) {
         first = agent.session.inheritedEventCount ?? 0
         const from = Math.max(first, end - EVENTS)
         events = end > from ? [...await agent.session.readEvents(from, end)] : []
-        // What came meanwhile. From here on nothing waits, so the live events follow without a gap.
-        for (let seq = end; seq < agent.session.seq; seq += 1) events.push(agent.session.eventAt(seq))
+        // What came meanwhile, until nothing did. From here on nothing waits, so the live events follow without a gap.
+        for (let seq = end; seq < agent.session.seq;) {
+          const to = agent.session.seq
+          events.push(...await agent.session.readEvents(seq, to))
+          seq = to
+        }
       } else {
         let read
         try {
@@ -2817,5 +2836,5 @@ export function apply(ctx, ownFolder) {
     socket.destroySoon()
     rmSync(ownFolder, { recursive: true, force: true })
   }, 'dsh-blood-link.socket')
-  send('live/ready', ctx.get('agentDefaultModel')?.currentSelection() ?? {})
+  send('live/ready', { ...ctx.get('agentDefaultModel')?.currentSelection(), harness: versionOf() })
 }

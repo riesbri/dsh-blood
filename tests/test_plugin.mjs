@@ -2,6 +2,7 @@
 // Runs the plugin with a Harness that is only made up here. `node --test tests/test_plugin.mjs`
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
+import { readFileSync } from 'node:fs'
 import { after, test } from 'node:test'
 import { apply } from '../src/plugin.mjs'
 
@@ -67,7 +68,7 @@ const start = ({ inherited, providers = inherited ? undefined : {}, keys = {}, s
     ...services,
   }
   process.dshBloodLink = socket
-  apply({ agents, get: name => all[name], on: (name, does) => events.on(name, does), effect() {} }, '/nonexistent/dsh-blood-test')
+  apply({ agents, get: name => all[name], on: (name, does) => events.on(name, does), effect() {}, inject(names, does) { if (names.includes('agents')) does(this) } }, '/nonexistent/dsh-blood-test')
   const tell = (method, params) => socket.emit('data', Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', method: `live/${method}`, params: { sessionId: 's', ...params } })}\n`))
   // The next message of this kind.
   const next = async (method, fits = () => true) => {
@@ -507,6 +508,57 @@ test('a subagent that is opened while it writes shows each block, and stored tho
   await settle()
   assert.deepEqual(socket.said.filter(({ method }) => ['live/thought', 'live/text'].includes(method)).map(({ method, params }) => [method, params.block, params.text]),
     [['live/thought', 0, 'Hm'], ['live/text', 1, 'One'], ['live/thought', 2, 'So'], ['live/text', 3, 'Two']])
+})
+
+test('what a subagent does while its log is read is shown once, in order', async () => {
+  const say = seq => ({ seq, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: `${seq}` }] } })
+  const log = [say(0), say(1)]
+  let reads = 0
+  const session = {
+    id: 'kid', get seq() { return log.length },
+    readEvents: async (from, to) => {
+      const found = log.slice(from, to)
+      // Two more reads find that it went on.
+      if (reads++ < 2) { await flush(); log.push(say(log.length)) }
+      return found
+    },
+  }
+  const { tell, next, socket } = start({ agents: new Map([['kid', { status: 'running', model: { current: () => ({}) }, session }]]) })
+  tell('watch', { child: 'kid', id: '1' })
+  await next('watched')
+  assert.deepEqual(socket.said.filter(({ method }) => method === 'live/past').map(({ params }) => params.event.data.content[0].text), ['0', '1', '2', '3'])
+})
+
+test('a turn is shown with the last changes announced for it', async () => {
+  const changes = (seq, turn) => ({ seq, type: 'workspace/changes', data: { turn } })
+  const log = [{ seq: 0, type: 'turn/start', data: {} }, changes(1, 1), changes(2, 1), { seq: 3, type: 'turn/start', data: {} }, changes(4, 2), changes(5, 2)]
+  const session = { seq: log.length, readEvents: async (from, to) => log.slice(from, to) }
+  const asked = []
+  const services = {
+    // The outline is as of event 4: what came after it is not in it yet.
+    sessionProjections: { getProjections: () => ({ asOfSeq: 4, values: { turnOutline: [{ turn: 1, seq: 0, prompt: 'a' }, { turn: 2, seq: 3, prompt: 'b' }] } }) },
+    workspaceChanges: { summary: (id, seq) => { asked.push(seq); return { total: seq } } },
+  }
+  const { tell, socket } = start({ agents: new Map([['s', { session }]]), services })
+  tell('review', { n: 1, see: { page: 'turns' } })
+  await settle()
+  assert.deepEqual(asked, [4, 2])
+  assert.ok(JSON.stringify(socket.said).includes('Δ 2'))
+})
+
+test('a Harness that never offers its services is reported', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const said = []
+  process.dshBloodLink = { write: line => said.push(JSON.parse(line)) }
+  apply({ effect() {}, inject() {} }, '/nonexistent/dsh-blood-test')
+  t.mock.timers.tick(5000)
+  assert.deepEqual(said.map(({ method }) => method), ['live/waiting'])
+})
+
+test('the tested Harness is the one CI installs and the guide names', () => {
+  const [, tested] = /const HARNESS: str = "([^"]+)"/.exec(readFileSync(new URL('../src/session.blood', import.meta.url), 'utf8'))
+  assert.ok(readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8').includes(`HARNESS: ${tested} `))
+  assert.ok(readFileSync(new URL('../docs/install.md', import.meta.url), 'utf8').includes(`@deepseek-ai/dsh@${tested}`))
 })
 
 // `/settings` with the rows of a profile, of which the tool's cannot be saved.

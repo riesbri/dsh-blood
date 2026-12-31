@@ -32,6 +32,25 @@ test "a prompt written while Harness starts is sent once it is ready" {
     assert s.out[1].contains("\"text\":\"say \\\"hi\\\"\\n\"")
 }
 
+test "another Harness than the tested one is mentioned, and still used" {
+    for (version, told) in [("0.2.0-rc.1", true), ("0.3.0-rc.5", false), ("", false)] {
+        let app = App.new("~")
+        let s = Session.new("s", "", Folders { cwd: "/w", home: "/h" })
+        app.phase = .Starting
+        hear(mut s, mut app, "{\"method\":\"live/ready\",\"params\":{\"provider\":\"p\",\"model\":\"m\",\"harness\":\"$version\"}}")
+        assert app.toast.is_some() == told
+        assert s.out.len() == 1 && s.out[0].contains("initialize")
+    }
+}
+
+test "a Harness that lacks what is needed is named while it is waited for" {
+    let app = App.new("~")
+    let s = Session.new("s", "", Folders { cwd: "/w", home: "/h" })
+    app.phase = .Starting
+    hear(mut s, mut app, "{\"method\":\"live/waiting\",\"params\":{\"harness\":\"0.2.0-rc.1\"}}")
+    assert last(app).kind == .Error && last(app).text.contains("0.2.0-rc.1") && app.phase == .Starting
+}
+
 /// The event for a message of the user's.
 priv fn said(id: str, text: str) -> str {
     "{\"id\":\"$id\",\"source\":{\"kind\":\"user\"},\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}"

@@ -101,6 +101,8 @@ pub fn quoted(text: str) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+/// The version CI runs the live tests on; `tests/test_plugin.mjs` checks that it is the same one.
+priv const HARNESS: str = "0.3.0-rc.5"
 /// Requests with fixed ids; prompts are numbered from `Session.count`.
 priv const INITIALIZE: str = "1"
 priv const RESUME: str = "2"
@@ -717,6 +719,10 @@ pub fn Session.closed(mut s: Session, mut app: App, words: str) {
 
 priv fn Session.initialize(mut s: Session, mut app: App, params: std.json.Cursor) fails { std.json.Bad } {
     s.fallback = Route.read(params)?
+    let harness = params.str_or("harness", "")?
+    if harness.len() > 0 && harness != HARNESS {
+        app.say("Harness $harness is not the tested $HARNESS · some features may not work", WARN)
+    }
     if s.route.model.len() == 0 { s.route = s.fallback.clone_of() }
     app.route = s.route.clone_of()
     let line = s.initialize_line(INITIALIZE, s.route)
@@ -1213,6 +1219,12 @@ priv fn Session.take_line(mut s: Session, mut app: App, line: [u8]) fails { std.
     let .Some(method) = frame.opt_str("method")? else { return s.reply(mut app, id, frame)? }
     let .Some(params) = frame.get_field("params")? else { return }
     if method == "live/ready" { return s.initialize(mut app, params)? }
+    if method == "live/waiting" {
+        let harness = params.str_or("harness", "")?
+        let which = if harness.len() > 0 { "Harness $harness" } else { "This Harness" }
+        app.log.error("$which has not started what dsh-blood needs. It is tested with $HARNESS; --dsh chooses another one.")
+        return
+    }
     if method == "approval/request" { return s.approval(mut app, id, params)? }
     if method == "user-question/ask" {
         if Inquiry.read(id, params)? is .Some(q) {
