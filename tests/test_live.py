@@ -890,8 +890,9 @@ def custom(start):
         term.send("\x13")
         term.wait("Save and send")
         term.send("\x1b[B\r")
-        until(term, lambda: "/other" in saved(), "not saved")
-        until(term, lambda: "Edit provider" not in term.text(), "still open")
+        # What is typed before the form has closed only goes to the prompt, Enter and all.
+        until(term, lambda: term.text().count("my-gate: provider saved") == 2, "still open")
+        assert "/other" in saved(), saved()
 
         # Changes are not thrown away without asking.
         term.send("/providers my-gate edit\r")
