@@ -1,0 +1,187 @@
+/// Finds the files and folders of a project for `@`. It reads folders in small slices between frames, so
+/// even a large project never holds up the keyboard. The rules and the order are those of Harness's own search,
+/// except that inside a folder only the name counts.
+namespace dshblood
+
+/// Folders that are never read: other people's code and what builds leave.
+priv const SKIPPED: [str; 15] = [
+    ".git", "node_modules", "dist", "build", "out", "coverage", "target", ".next", ".nuxt", ".turbo", ".venv",
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".gradle",
+]
+/// The most paths kept of a project, and offered for one `@`.
+priv const MOST_PATHS: u64 = 50000
+priv const OFFERED: u64 = 20
+/// How long it reads before the screen gets its turn.
+priv const SLICE_NS: u64 = 4_000_000
+
+/// A path under the root, also in lower case.
+priv struct Known { path: str, low: str, folder: bool }
+
+pub struct Finder {
+    root: str
+    /// What is to be answered.
+    query: Option<str>
+    known: Vec<Known>
+    /// The folders found so far; those from `at` on are still to be read.
+    folders: Vec<str>
+    at: u64
+}
+
+pub struct FoundFiles { query: str, files: Vec<FileMatch>, problem: str }
+
+pub fn Finder.new() -> Finder { Finder { root: "", query: .None, known: [], folders: [], at: 0 } }
+
+/// Whether it still owes an answer.
+pub fn Finder.busy(f: Finder) -> bool { f.query.is_some() }
+
+/// Asks for what matches `query`. With `again` the project is read anew, as it may have changed.
+pub fn Finder.ask(mut f: Finder, root: str, query: str, again: bool) {
+    if again || f.root != root { f = Finder { root: root.clone(), query: .None, known: [], folders: [""], at: 0 } }
+    f.query = .Some(query.clone())
+}
+
+/// Forgets the project, once no `@` needs it.
+pub fn Finder.rest(mut f: Finder) { if f.query.is_none() && f.root.len() > 0 { f = Finder.new() } }
+
+/// Goes on reading for a moment. The answer comes once all is read.
+pub fn Finder.step(mut f: Finder) -> Option<FoundFiles> needs { std.sys.Fs } {
+    let .Some(query) = f.query.clone() else { return .None }
+    let search = query.replace("\\", "/")
+    let slash = last_slash(search)
+    if search.len() == 0 || slash.is_some() {
+        f.query = .None
+        let start = if slash is .Some(i) { i + 1 } else { 0 }
+        return .Some(FoundFiles { query: query.clone(), files: f.inside(search[0..start], search[start..search.len()]), problem: "" })
+    }
+    let until = std.perf.now_ns() + SLICE_NS
+    while f.at < f.folders.len() && f.known.len() < MOST_PATHS {
+        let folder = f.folders[f.at].clone()
+        f.at += 1
+        let listed = try std.sys.Fs.list("${f.root}/$folder")
+        match listed {
+            .Ok(entries) => {
+                for one in entries {
+                    let is_folder = one.kind is .Dir
+                    if (!is_folder && !(one.kind is .File)) || (is_folder && one_of(one.name, SKIPPED)) { continue }
+                    let path = "$folder${one.name}"
+                    if is_folder { f.folders.push("$path/") }
+                    f.known.push(Known { path: path.clone(), low: path.lower(), folder: is_folder })
+                    if f.known.len() == MOST_PATHS { break }
+                }
+            },
+            .Err(e) => {
+                // One that cannot be read is left out, but not the project itself.
+                if folder.len() == 0 {
+                    f = Finder.new()
+                    return .Some(FoundFiles { query: query.clone(), files: [], problem: "${e.kind.message()}" })
+                }
+            },
+        }
+        if std.perf.now_ns() >= until { return .None }
+    }
+    f.query = .None
+    let hidden = search.starts_with(".")
+    let best = Best { files: [] }
+    let want = search.lower()
+    for one in f.known {
+        if !hidden && (one.path.starts_with(".") || one.path.contains("/.")) { continue }
+        if score(one.low, want, one.folder) is .Some(points) { best.add(one.path, one.folder, points) }
+    }
+    .Some(FoundFiles { query: query.clone(), files: best.matches(), problem: "" })
+}
+
+/// What is in `folder`, which is empty or ends with a slash, and matches `part`. Nothing outside the project,
+/// and no way through a link.
+priv fn Finder.inside(f: Finder, folder: str, part: str) -> Vec<FileMatch> needs { std.sys.Fs } {
+    let top = path_names(f.root)
+    let all = path_names(if folder.starts_with("/") { folder.clone() } else { "${f.root}/$folder" })
+    if all.len() < top.len() { return [] }
+    for i in 0..top.len() { if all[i] != top[i] { return [] } }
+    let path = f.root.clone()
+    for i in top.len()..all.len() {
+        let name = all[i].clone()
+        if one_of(name, SKIPPED) { return [] }
+        path = "$path/$name"
+        let there: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+        if !(there is .Ok(s) && s.kind is .Dir) { return [] }
+    }
+    let best = Best { files: [] }
+    let want = part.lower()
+    for one in std.sys.Fs.list(path) ?? [] {
+        let is_folder = one.kind is .Dir
+        if (!is_folder && !(one.kind is .File)) || (is_folder && one_of(one.name, SKIPPED)) { continue }
+        if one.name.starts_with(".") && !part.starts_with(".") { continue }
+        // Harness scores the folder too, so there `src/s` offers all of `src`.
+        if score(one.name.lower(), want, is_folder) is .Some(points) { best.add("$folder${one.name}", is_folder, points) }
+    }
+    best.matches()
+}
+
+/// The names of a path after `.` and `..` are resolved.
+priv fn path_names(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in path.split("/") {
+        if name.len() == 0 || name == "." { continue }
+        if name == ".." {
+            if out.len() > 0 { out.truncate(out.len() - 1) }
+            continue
+        }
+        out.push(name.clone())
+    }
+    out
+}
+
+/// The best matches so far, the best first.
+priv struct Best { files: Vec<(u64, FileMatch)> }
+
+priv fn Best.add(mut b: Best, path: str, folder: bool, points: u64) {
+    let i = b.files.len()
+    while i > 0 {
+        let (other, file) = b.files[i - 1]
+        let before = if points != other { points > other }
+            else if folder != file.folder { folder }
+            else if points > 0 && path.len() != file.path.len() { path.len() < file.path.len() }
+            else { path < file.path }
+        if !before { break }
+        i -= 1
+    }
+    if i >= OFFERED { return }
+    b.files.push((points, FileMatch { path: path.clone(), folder }))
+    let last = b.files.len() - 1
+    while last > i { b.files.swap(last, last - 1); last -= 1 }
+    b.files.truncate(OFFERED)
+}
+
+priv fn Best.matches(b: Best) -> Vec<FileMatch> {
+    let out: Vec<FileMatch> = []
+    for (_, file) in b.files { out.push(FileMatch { path: file.path.clone(), folder: file.folder }) }
+    out
+}
+
+priv fn last_slash(text: str) -> Option<u64> {
+    let i = text.len()
+    while i > 0 { i -= 1; if text.byte(i) == 47 { return .Some(i) } }
+    .None
+}
+
+/// How well a path answers what was typed, both in lower case: by its name, then anywhere, then by letters
+/// in the same order, the closer the better.
+priv fn score(path: str, want: str, folder: bool) -> Option<u64> {
+    if want.len() == 0 { return .Some(0) }
+    let extra: u64 = if folder { 25 } else { 0 }
+    let name = if last_slash(path) is .Some(i) { path[i + 1..path.len()] } else { path[0..path.len()] }
+    if name == want { return .Some(1000 + extra) }
+    if name.starts_with(want) { return .Some(900 + extra) }
+    if name.contains(want) { return .Some(700 + extra) }
+    if path.contains(want) { return .Some(500 + extra) }
+    let at: u64 = 0
+    let gap: u64 = 0
+    for i in 0..want.len() {
+        let from = at
+        while at < path.len() && path.byte(at) != want.byte(i) { at += 1 }
+        if at == path.len() { return .None }
+        gap += at - from
+        at += 1
+    }
+    .Some(300 + less(100, gap) + extra)
+}

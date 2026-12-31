@@ -241,6 +241,6 @@ test "a Harness that says nothing for long is asked about its version" {
         app.draw(mut g, now)
         let out = ""
         for y in 0..g.rows { for x in 0..g.cols { if terminal.cell_width(g, x, y) > 0 { out.push(terminal.cell_text(g, x, y)) } } }
-        assert out.contains("0.3.0-rc.5 or newer?") == asked
+        assert out.contains("$HARNESS or newer?") == asked
     }
 }

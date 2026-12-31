@@ -24,7 +24,6 @@ test('the wrapper loads the plugin', async () => {
     const packed = await import(pathToFileURL(join(folder, 'link.mjs')))
     const plain = await import(pathToFileURL(join(root, 'src/plugin.mjs')))
     assert.equal(packed.name, plain.name)
-    assert.deepEqual(packed.inject, plain.inject)
     // An error names the file it is in.
     await assert.rejects(async () => packed.apply({}), error => /dshblood\/src\/plugin\.mjs:\d+/.test(error.stack))
   } finally {

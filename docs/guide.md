@@ -58,7 +58,7 @@ Type `!git status --short` to run a command yourself in the session directory. `
 
 Running subagents appear below the prompt. Press `↓` to focus the list and `Enter` to open a conversation. While it’s open, messages go to that subagent. Press `Esc` to return to the main conversation.
 
-Open `/work` to inspect subagents, workflows, background job output and schedules, including completed work. Press `x` twice to stop the selected task or delete a schedule. Use `p` to pause or resume a schedule. Hiding the list below the prompt in `/settings` doesn’t hide work from `/work`.
+Open `/work` to inspect subagents, background job output and schedules, including completed work. Press `x` twice to stop the selected task or delete a schedule. Use `p` to pause or resume a schedule. Hiding the list below the prompt in `/settings` doesn’t hide work from `/work`.
 
 ## Return to a conversation
 

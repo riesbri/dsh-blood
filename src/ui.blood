@@ -15,7 +15,7 @@ pub fn Ui.new(host: terminal.Host) -> Ui needs { std.sys.Env, terminal.HostSys, 
 }
 
 /// What the user asks for beyond the screen itself.
-pub enum Act { Nothing, Quit, Send(str), Shell(str), Open(str), Stop, Recall, Edit, Suspend, Files(str), Watch(str), Halt(str), Copy(str), Browse(str), Answer { id: str, result: str } }
+pub enum Act { Nothing, Quit, Send(str), Shell(str), Open(str), Stop, Recall, Edit, Suspend, Watch(str), Halt(str), Copy(str), Browse(str), Answer { id: str, result: str } }
 
 /// The character a key types, if any.
 pub fn typed(code: u32) -> Option<str> {
@@ -229,7 +229,8 @@ pub fn App.after_edit(mut app: App, mut acts: Vec<Act>) {
     // The draft waits while find has the keys.
     if app.find.is_some() { return }
     app.sync_menu()
-    if app.want_files() is .Some(query) { acts.push(.Files(query)) }
+    // The main loop sees what is wanted, and searches between frames.
+    let _ = app.want_files()
 }
 
 /// One turn of the wheel, for what is under the pointer.

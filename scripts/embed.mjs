@@ -11,7 +11,7 @@ namespace dshblood
 pub const PLUGIN: str = r#"import { brotliDecompressSync } from 'node:zlib'
 const code = brotliDecompressSync(Buffer.from('${payload}', 'base64')) + '\\n//# sourceURL=dshblood/src/plugin.mjs'
 const plugin = await import(\`data:text/javascript;base64,\${Buffer.from(code).toString('base64')}\`)
-export const { name, inject } = plugin
+export const { name } = plugin
 export const apply = ctx => plugin.apply(ctx, import.meta.dirname)
 "#
 `

@@ -102,8 +102,9 @@ test "work draws at every small size" {
 
 test "enter does not open the row that took the place of another" {
     let (app, _) = boarded(120)?
-    let flow = "{\"key\":\"f\",\"name\":\"audit\",\"state\":\"busy\",\"fold\":\"open\"}"
-    hear_board(mut app, flow)?
+    let kid = "{\"key\":\"k\",\"kind\":\"subagent\",\"name\":\"audit\",\"state\":\"busy\",\"open\":\"k\"}"
+    hear_board(mut app, kid)?
     assert tap(mut app, terminal.KEY_ENTER, NOW) == "" && app.board.notice.is_some()
-    assert tap(mut app, terminal.KEY_ENTER, NOW) == "fold,\"key\":\"f\""
+    let _ = tap(mut app, terminal.KEY_ENTER, NOW)
+    assert app.kid is .Some(k) && k.id == "k"
 }

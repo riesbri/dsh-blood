@@ -1,0 +1,54 @@
+/// The search for `@`, on real folders.
+namespace dshblood
+
+/// Asks, and reads until the answer comes.
+priv fn seek(mut f: Finder, root: str, query: str, again: bool) -> str needs { std.sys.Fs } {
+    f.ask(root, query, again)
+    for _ in 0..1000 {
+        if f.step() is .Some(found) {
+            if found.problem.len() > 0 { return "problem" }
+            assert found.query == query
+            let names: Vec<str> = []
+            for one in found.files { names.push(if one.folder { "${one.path}/" } else { one.path.clone() }) }
+            return std.text.join(names, " ")
+        }
+    }
+    "never"
+}
+
+test "files are found by name first, and folders before files" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = std.test.TempDir.with_prefix("dshblood-search")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        for folder in ["src/ui", "node_modules/notes", ".hidden", "docs"] { std.sys.Fs.make_dir_all("$root/$folder")? }
+        for file in ["notes.md", "src/ui/note.blood", "src/main.blood", "node_modules/notes/x", ".hidden/note", "docs/a.md", ".env.sample", "Notable"] {
+            std.sys.Fs.write("$root/$file", std.bytes.of_str("x"))?
+        }
+        let f = Finder.new()
+        assert seek(mut f, root, "note", true) == "notes.md src/ui/note.blood Notable"
+        assert seek(mut f, root, "NOT", false) == "Notable notes.md src/ui/note.blood"
+        assert seek(mut f, root, "main.blood", false) == "src/main.blood"
+        // Letters in the same order are enough.
+        assert seek(mut f, root, "smb", false) == "src/main.blood"
+        assert seek(mut f, root, "zzz", false) == ""
+        // Hidden ones only when asked for, and nothing at all from what is skipped.
+        assert seek(mut f, root, ".env", false) == ".env.sample"
+        assert seek(mut f, root, "", false) == "docs/ src/ Notable notes.md"
+        assert seek(mut f, root, "src/", false) == "src/ui/ src/main.blood"
+        assert seek(mut f, root, "src/m", false) == "src/main.blood"
+        assert seek(mut f, root, "src/s", false) == ""
+        assert seek(mut f, root, "node_modules/", false) == "" && seek(mut f, root, "../", false) == "" && seek(mut f, root, "/", false) == ""
+        // Backslashes, absolute paths inside the project, and `..` that stays inside.
+        assert seek(mut f, root, "src\\main", false) == "src/main.blood"
+        assert seek(mut f, root, "$root/src/main", false) == "$root/src/main.blood"
+        assert seek(mut f, root, "src/../src/main", false) == "src/../src/main.blood"
+        assert seek(mut f, root, "src/../../", false) == ""
+        // A new file is seen by the next `@`.
+        std.sys.Fs.write("$root/zzz", std.bytes.of_str("x"))?
+        assert seek(mut f, root, "zzz", false) == "" && seek(mut f, root, "zzz", true) == "zzz"
+        f.rest()
+        assert f.known.len() == 0 && !f.busy()
+        assert seek(mut f, "$root/none", "a", true) == "problem"
+    }
+}
