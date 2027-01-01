@@ -62,7 +62,7 @@ Open `/work` to inspect subagents, background job output and schedules, includin
 
 ## MCP servers
 
-`/mcp` lists the servers Harness’s MCP manager runs, with each one’s status, tool count and last error. The selected server’s full error and controls are shown below the list. Press `Enter` or `Space` to turn it on or off, `t` to test the connection, `r` to restart it, `x` to remove it, and `Esc` to close the panel.
+`/mcp` lists the servers Harness’s MCP manager runs, with each one’s status, tool count and last error. The selected server’s full error and controls are shown below the list. Press `Enter` or `Space` to turn it on or off, `t` to test the connection, `r` to restart it, `x` to remove it, and `Esc` to close the panel. `PgUp` and `PgDn` scroll a long error.
 
 Add a server with the part after `claude mcp add`:
 
@@ -73,7 +73,7 @@ Add a server with the part after `claude mcp add`:
 /mcp add --transport http --header "Authorization: Bearer ${credential:GITHUB_TOKEN}" github https://api.githubcopilot.com/mcp/
 ```
 
-stdio servers run a local program with your permissions. dsh-blood shows the exact command, or the URL, and asks before it writes the entry or starts anything. After adding, it reports `Connected · 2 tools`, or why the server could not connect; a missing program is still saved and shown as reconnecting with its error.
+stdio servers run a local program with your permissions. dsh-blood shows the exact command, or the URL, and asks before it writes the entry or starts anything. If that does not fit, `PgUp` and `PgDn` scroll it, and you can only agree once all of it was on screen. After adding, it reports `Connected · 2 tools`, or why the server could not connect; a missing program is still saved and shown as reconnecting with its error.
 
 Options before `--` follow `claude mcp add`: `--transport stdio|http`, `--env KEY=value` / `-e`, `--header "Name: value"` / `-H`, and `--scope user` / `-s user` (other scopes are refused because dsh-blood writes the shared Harness profile). A command or argument beginning with `~/` is expanded to your home directory. One `-e` can take several `KEY=value` pairs. `--header Name` or `-e KEY` without a value asks for the value in a masked prompt, so it never appears in the command line. Literal values given on the command line are stored in Harness’s credential store, and the profile keeps only a `${credential:MCP_…}` reference; a value already written as `${credential:REF}` (or `Bearer ${credential:REF}` for a header) is kept as that reference. dsh-blood masks inline values as `••••` in its local prompt history, and recalling such a command asks for the value again. Avoid secrets in URL query parameters; pass them with `--header`.
 

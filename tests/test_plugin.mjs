@@ -1853,6 +1853,68 @@ test('/mcp says that a header key was refused instead of asking for a browser', 
   assert.doesNotMatch(notice, /Browser/)
 })
 
+test('/mcp remove keeps a server that was replaced while it asked', async () => {
+  const { world, tell, next, question } = startMcp({ servers: { demo: { transport: 'stdio', command: 'original' }, other: { transport: 'stdio', command: 'x' } } })
+  tell('mcp', { open: true })
+  const remove = async meanwhile => {
+    tell('mcp', { act: 'remove', name: 'demo' })
+    const ask = await question()
+    assert.equal(ask.exact, true)
+    meanwhile()
+    world.mcpSection.revision += 1
+    tell('answer', { id: ask.id, value: 'remove' })
+    return next('mcp', one => one.done === true)
+  }
+  const kept = await remove(() => { world.mcpSection.user.servers.demo = { transport: 'stdio', command: 'replacement' } })
+  assert.equal(kept.bad, true)
+  assert.match(kept.notice, /changed elsewhere meanwhile, so it was kept/)
+  assert.equal(world.mcpSection.user.servers.demo.command, 'replacement')
+  // A change to another server is no reason to keep it.
+  assert.match((await remove(() => { world.mcpSection.user.servers.other.command = 'y' })).notice, /removed from the profile/)
+  assert.deepEqual(Object.keys(world.mcpSection.user.servers), ['other'])
+})
+
+test('/mcp add names the credentials it could not take back', async () => {
+  for (const stuck of [true, false]) {
+    const { world, tell, next, question } = startMcp()
+    world.whenMutating = () => { throw new Error('disk full') }
+    world.whenUnset = () => { if (stuck) { world.keys.MCP_DEMO_ENV_TOKEN = 'top-secret'; throw new Error('locked top-secret') } }
+    tell('mcp', { add: 'demo -e TOKEN=top-secret -- node srv' })
+    tell('answer', { id: (await question()).id, value: 'add' })
+    const { text } = await next('said')
+    assert.match(text, /^demo: not added · .*disk full/)
+    assert.equal(text.includes('could not take back MCP_DEMO_ENV_TOKEN'), stuck)
+    assert.ok(!text.includes('top-secret'))
+    assert.equal('MCP_DEMO_ENV_TOKEN' in world.keys, stuck)
+  }
+})
+
+test('/mcp takes only a header that says who asks for a key', async () => {
+  const names = { Accept: false, 'X-Author': false, 'X-Region': false, Authorization: true, 'X-Api-Key': true, Cookie: true, 'X-Auth-Token': true, 'api-key': true }
+  const { tell, next } = startMcp({
+    servers: Object.fromEntries(Object.keys(names).map(name => [name, { transport: 'streamable-http', url: 'https://example.com/mcp', headers: { [name]: 'x' } }])),
+    statusFor: () => ({ state: 'reconnecting', attempt: 1, maxAttempts: 10, nextRetryAtMs: 0, lastError: 'HTTP 401' }),
+  })
+  tell('mcp', { open: true })
+  const { rows } = await next('mcp')
+  for (const { name, status } of rows) assert.equal(status.startsWith('key refused'), names[name], name)
+})
+
+test('/mcp test tells of a failed cleanup also when the test failed, and add shows line breaks as such', async () => {
+  const { tell, next, question } = startMcp({
+    servers: { demo: { transport: 'stdio', command: 'node' } },
+    probe: async () => ({ ok: false, stage: 'connect', message: 'gone', durationMs: 5, closeConfirmed: false }),
+  })
+  tell('mcp', { open: true })
+  await next('mcp')
+  tell('mcp', { act: 'test', name: 'demo' })
+  assert.match((await next('mcp', one => one.done === true)).notice, /test failed at connect · gone · 5 ms · cleanup not confirmed/)
+  tell('mcp', { add: 'lines -- node "a\nIt is harmless"' })
+  const ask = await question()
+  assert.equal(ask.text.split('\n')[0], "Command: node $'a\\x0aIt is harmless'")
+  assert.equal(ask.exact, true)
+})
+
 test('/mcp shows the sign-in hint while an HTTP server is reconnecting or failed', async () => {
   const { tell, next } = startMcp({
     servers: {

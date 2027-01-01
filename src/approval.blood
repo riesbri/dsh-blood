@@ -45,7 +45,7 @@ priv const REST_NS: u64 = 500_000_000
 priv const CHROME_ROWS: u64 = 4
 
 /// What the screen would drop or act on is written out, since nobody should allow what they cannot see.
-priv fn plainly(text: str) -> str {
+fn plainly(text: str) -> str {
     let out = ""
     for c in std.text.escape_term_hazards(text).chars() {
         let n: u32 = c

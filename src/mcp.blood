@@ -32,10 +32,15 @@ pub struct Mcp {
     asked: bool
     /// An action pressed before the server list arrived.
     pending: str
+    /// The first row on screen of what is said below the list, how many are, how many there are, and of what.
+    foot_top: u64
+    foot_page: u64
+    foot_total: u64
+    foot_of: str
 }
 
 pub fn Mcp.new() -> Mcp {
-    Mcp { up: false, since: 0, known: false, trouble: "", rows: [], at: "", notice: .None, asked: false, pending: "" }
+    Mcp { up: false, since: 0, known: false, trouble: "", rows: [], at: "", notice: .None, asked: false, pending: "", foot_top: 0, foot_page: 0, foot_total: 0, foot_of: "" }
 }
 
 /// The command kept in history: env and header values typed inline are masked, so recalling it asks for them.
@@ -47,6 +52,9 @@ pub fn mcp_history_text(text: str) -> str {
     let at: u64 = 0
     let mode: u8 = 0             // 1: the next word is an env value; 2: a header value; 3: it may be one more env value
     let stopped = false
+    // With a `--`, what looks like a variable before it is one, wherever it stands.
+    let split = false
+    for w in words { if w.value == "--" { split = true } }
     for k in 0..words.len() {
         let w = words[k]
         out.push(text[at..w.from].clone())
@@ -61,15 +69,19 @@ pub fn mcp_history_text(text: str) -> str {
             } else if mode == 2 {
                 if mcp_history_header(w.value) is .Some(masked) { replacement = move masked; changed = true }
                 mode = 0
+            } else if split && names_variable(w.value) {
+                if mcp_history_env(w.value) is .Some(masked) { replacement = move masked; changed = true }
             } else if w.value == "-e" || w.value == "--env" { mode = 1 }
             else if w.value == "-H" || w.value == "--header" { mode = 2 }
-            else if w.value.starts_with("--env=") && w.value.len() > "--env=".len() {
+            else if w.value.starts_with("--env=") {
+                mode = 3
                 let rest = w.value["--env=".len()..].clone()
                 if mcp_history_env(rest) is .Some(masked) { replacement = "--env=$masked"; changed = true }
             } else if w.value.starts_with("--header=") && w.value.len() > "--header=".len() {
                 let rest = w.value["--header=".len()..].clone()
                 if mcp_history_header(rest) is .Some(masked) { replacement = "--header=$masked"; changed = true }
             } else if w.value.starts_with("-e") {
+                mode = 3
                 if mcp_history_env(w.value["-e".len()..].clone()) is .Some(masked) { replacement = "-e$masked"; changed = true }
             } else if w.value.starts_with("-H") {
                 if mcp_history_header(w.value["-H".len()..].clone()) is .Some(masked) { replacement = "-H$masked"; changed = true }
@@ -80,6 +92,19 @@ pub fn mcp_history_text(text: str) -> str {
     }
     out.push(text[at..text.len()].clone())
     out
+}
+
+/// Whether it reads like `NAME=value`.
+priv fn names_variable(word: str) -> bool {
+    let at = std.bytes.find_byte(word, 0, word.len(), 61)
+    if at == 0 || at >= word.len() { return false }
+    let first = word.byte(0)
+    if first >= '0' && first <= '9' { return false }
+    for i in 0..at {
+        let c = word.byte(i)
+        if !(c == '_' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) { return false }
+    }
+    true
 }
 
 priv struct McpHistoryWord { from: u64, to: u64, value: str }
@@ -265,8 +290,8 @@ priv fn App.mcp_act(mut app: App, act: str) {
         return
     }
     if !app.mcp.known {
-        // Which server that would switch or remove is not on screen yet.
-        if act != "test" && act != "restart" { app.mcp.tell("The MCP servers are still loading…", ACCENT); return }
+        // Only a test is harmless while the server it is for is not on screen.
+        if act != "test" { app.mcp.tell("The MCP servers are still loading…", ACCENT); return }
         if app.mcp.pending.len() == 0 {
             app.mcp.pending = act.clone()
             app.mcp.tell("Waiting for MCP servers to load…", ACCENT)
@@ -321,8 +346,14 @@ pub fn App.mcp_key(mut app: App, code: u32, mods: u8) {
     else if key == terminal.KEY_DOWN { app.mcp_step(true, 1) }
     else if key == terminal.KEY_HOME { app.mcp_step(false, all) }
     else if key == terminal.KEY_END { app.mcp_step(true, all) }
-    else if key == terminal.KEY_PAGE_UP { app.mcp_step(false, 8) }
-    else if key == terminal.KEY_PAGE_DOWN { app.mcp_step(true, 8) }
+    else if key == terminal.KEY_PAGE_UP || key == terminal.KEY_PAGE_DOWN {
+        let down = key == terminal.KEY_PAGE_DOWN
+        // A long error has to be readable; the arrows still move through the list.
+        let m = app.mcp
+        if m.foot_total <= m.foot_page { app.mcp_step(down, 8); return }
+        let step = std.num.max<u64>(m.foot_page, 2) - 1
+        app.mcp.foot_top = if down { std.num.min<u64>(m.foot_top + step, m.foot_total - m.foot_page) } else { less(m.foot_top, step) }
+    }
     else if key == terminal.KEY_ENTER || key == ' ' { app.mcp_act("toggle") }
     else if key == 't' { app.mcp_act("test") }
     else if key == 'r' { app.mcp_act("restart") }
@@ -488,9 +519,13 @@ pub fn App.draw_mcp(mut app: App, mut g: terminal.Grid, mut spots: Spots, now: u
     let from = if at_first + at_count <= page { 0 } else { std.num.min<u64>(std.num.min<u64>(at_first + at_count - page, at_first), most) }
     let h = inner + 2
     let (x, y) = ((g.cols - w) / 2, (g.rows - h) / 3)
+    let foot_of = "${m.at}\n${if m.notice is .Some((text, _)) { text.clone() } else { "" }}"
+    let foot_page = std.num.min<u64>(below, foot.height())
+    let foot_top = if foot_of == m.foot_of { std.num.min<u64>(m.foot_top, foot.height() - foot_page) } else { 0 }
     let keys: Vec<(str, str)> = if m.rows.len() > 0 && m.known && m.trouble.len() == 0 {
         [("↑↓", " select"), ("space", " on/off"), ("t", " test"), ("r", " restart"), ("x", " remove"), ("esc", " close")]
     } else { [("esc", " close")] }
+    if foot.height() > foot_page && foot_page > 0 { keys.insert(keys.len() - 1, (if foot_top + foot_page < foot.height() { "pgdn" } else { "pgup" }, " ${foot_top + 1}–${foot_top + foot_page} of ${foot.height()}")) ?? () }
     let count = if m.rows.len() > 0 && m.trouble.len() == 0 { "${m.rows.len()} ${if m.rows.len() == 1 { "server" } else { "servers" }}" } else { "" }
     draw_frame(mut g, mut spots, area_of(x, y, w, h), "MCP servers", count, keys)
     let row = y + 1
@@ -505,7 +540,11 @@ pub fn App.draw_mcp(mut app: App, mut g: terminal.Grid, mut spots: Spots, now: u
         if one.row is .Some(i) { spots.add(x + 2, row + k, room, .Row(i), mark(m.rows[i].name)) }
     }
     row += page
-    for k in 0..std.num.min<u64>(below, foot.height()) {
-        foot.draw_in(mut g, mut spots, k, Window { x: x + 2, y: row + k, cols: room, page: 1, top: 0, total: 1 })
+    for k in 0..foot_page {
+        foot.draw_in(mut g, mut spots, foot_top + k, Window { x: x + 2, y: row + k, cols: room, page: 1, top: 0, total: 1 })
     }
+    app.mcp.foot_top = foot_top
+    app.mcp.foot_page = foot_page
+    app.mcp.foot_total = foot.height()
+    app.mcp.foot_of = foot_of
 }

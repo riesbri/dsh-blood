@@ -197,8 +197,8 @@ test "t before the list arrives waits for it, then tests the selected server" {
     assert app.mcp.pending.len() == 0 && app.post.len() == 1
     assert app.post[0].0 == "mcp" && app.post[0].1 == ",\"act\":\"test\",\"name\":\"demo\""
     assert app.mcp.asked && app.mcp.notice is .Some((text, _)) && text.contains("Testing demo")
-    // Switching or removing a server that is not on screen yet does nothing.
-    let changes: Vec<u32> = [' ', 'x']
+    // Switching, restarting or removing a server that is not on screen yet does nothing.
+    let changes: Vec<u32> = [' ', 'x', 'r']
     for key in changes {
         let early = App.new("~")
         early.open_mcp()
@@ -228,6 +228,8 @@ test "mcp command history masks inline env and header values" {
     for typed in [
         "/mcp claude mcp add x -e API_KEY=secret -- node srv", "/mcp add x -eAPI_KEY=secret -- node srv", "/mcp add x -e A=secret B=secret -- node srv",
         "/mcp add x \"-HX-Key: secret\" https://example.com/mcp", "/mcp add x -e \"API_KEY=secret", "/mcp -e API_KEY=secret",
+        "/mcp add x --env=A=secret B=secret -- node srv", "/mcp add x -eA=secret B=secret -- node srv", "/mcp add x --env= B=secret -- node srv",
+        "/mcp add x B=secret -- node srv", "/mcp add x -eA=secret B=secret C=secret https://example.com/mcp",
     ] { assert !mcp_history_text(typed).contains("secret") && mcp_history_text(typed).contains("••••") }
     assert mcp_history_text("/mcp add x -e A=1 node") == "/mcp add x -e \"A=••••\" node"
     // A reference to a stored credential is no secret.
@@ -251,4 +253,33 @@ test "mcp command history masks inline env and header values" {
     assert !kept.contains("top-secret")
     assert app.history.unsaved[app.history.unsaved.len() - 1].contains("API_KEY=••••")
     assert !app.history.unsaved[app.history.unsaved.len() - 1].contains("top-secret")
+}
+
+test "no value of a joined option reaches the history file" {
+    for typed in ["/mcp add demo --env=A=first-secret B=second-secret -- node srv", "/mcp add demo -eA=first-secret B=second-secret -- node srv"] {
+        let app = App.new("~")
+        app.send_command(typed)
+        assert app.history.unsaved.len() == 1
+        let line = app.history.unsaved[0].clone()
+        assert !line.contains("first-secret") && !line.contains("second-secret") && line.contains("A=••••") && line.contains("B=••••") && line.contains("node srv")
+    }
+}
+
+test "all of a long error can be read below a full list" {
+    let app = App.new("~")
+    app.open_mcp()
+    let rows: Vec<str> = []
+    for i in 0..12 { rows.push("{\"name\":\"s$i\",\"state\":\"failed\",\"status\":\"failed\",\"error\":\"starts here ${repeat("and goes on ", 20)}ENDS\",\"canToggle\":true}") }
+    mcp_heard(mut app, std.text.join(rows, ","))?
+    let g = terminal.new_grid(60, 16)
+    app.draw(mut g, 0)
+    assert mcp_screen(g).contains("Last error: starts here") && mcp_screen(g).contains("pgdn 1–") && !mcp_screen(g).contains("ENDS")
+    let _ = mcp_tap(mut app, terminal.KEY_PAGE_DOWN)
+    for _ in 0..12 { app.draw(mut g, 0); let _ = mcp_tap(mut app, terminal.KEY_PAGE_DOWN) }
+    app.draw(mut g, 0)
+    assert mcp_screen(g).contains("ENDS") && app.mcp.at == "s0"
+    // Another server's starts at its beginning.
+    let _ = mcp_tap(mut app, terminal.KEY_DOWN)
+    app.draw(mut g, 0)
+    assert app.mcp.at == "s1" && mcp_screen(g).contains("Last error: starts here")
 }

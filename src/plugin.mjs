@@ -9,7 +9,7 @@ import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
-import { stripVTControlCharacters } from 'node:util'
+import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util'
 
 export const name = 'dsh-blood-link'
 
@@ -1963,10 +1963,12 @@ function serve(ctx, ownFolder) {
       }
     } catch { return undefined }
   }
+  // Headers that say who is asking. Any other, such as `Accept`, is no key that could be refused.
+  const MCP_KEY_HEADER = /authoriz|authentic|cookie|token|secret|credential|password|(?:^|[-_])(?:auth|key|apikey|session|signature)(?:$|[-_])/iu
   // What to say when a server wants authorization: whoever gave it a key needs another key, not a browser.
   const mcpSignIn = (entry, error, waits = false) => {
     if (!waits && (entry?.transport === 'stdio' || !/oauth|unauthori[sz]ed|\b40[13]\b/iu.test(error))) return
-    return !waits && !entry?.oauth && Object.keys(entry?.headers ?? {}).length > 0
+    return !waits && !entry?.oauth && Object.keys(entry?.headers ?? {}).some(header => MCP_KEY_HEADER.test(header))
       ? { state: 'waiting-credentials', status: 'key refused', hint: MCP_KEY_HINT }
       : { state: 'waiting-authorization', status: 'needs browser sign-in', hint: MCP_OAUTH_HINT }
   }
@@ -2055,7 +2057,10 @@ function serve(ctx, ownFolder) {
   ctx.on('mcp-manager/status', () => mcpChanged())
   ctx.on('settings/document-updated', ns => { if (ns === undefined || ns === MCP_NS) mcpChanged() })
   const mcpToolWord = n => `${n} ${n === 1 ? 'tool' : 'tools'}`
-  const mcpQuote = text => /^[A-Za-z0-9_@%+=:,./-]+$/u.test(text) ? text : `'${text.replace(/'/gu, "'\\''")}'`
+  const mcpQuote = text => /^[A-Za-z0-9_@%+=:,./-]+$/u.test(text) ? text
+    // A line break would let an argument pass for a line of the dialog.
+    : /[\u0000-\u001f\u007f]/u.test(text) ? `$'${text.replace(/[\\']/gu, '\\$&').replace(/[\u0000-\u001f\u007f]/gu, one => `\\x${one.charCodeAt(0).toString(16).padStart(2, '0')}`)}'`
+      : `'${text.replace(/'/gu, "'\\''")}'`
   const mcpCommandLine = (command, args) => [command, ...args].map(mcpQuote).join(' ')
   const mcpAllocate = async (base, taken) => {
     const credentials = ctx.get('credentials')
@@ -2140,6 +2145,15 @@ function serve(ctx, ownFolder) {
   const mcpWhy = error => error?.code === 'SETTINGS_CONFLICT' || String(error?.message ?? error).includes('changed since')
     ? 'settings changed elsewhere; try again'
     : mcpClip(short(error), 240)
+  // Removes what was stored for a server that was not added. Returns the references that may still be there.
+  const mcpTakeBack = async refs => {
+    const left = []
+    for (const ref of refs) {
+      try { await ctx.get('credentials').unset(ref) } catch {}
+      try { if ((await ctx.get('credentials').describe(ref)).configured) left.push(ref) } catch { left.push(ref) }
+    }
+    return left
+  }
   const mcpAdd = async raw => {
     if (!raw || !raw.trim()) return announce('Usage: /mcp add [--env KEY[=value]] [--header "Name[: value]"] <name> <command-or-url> [args...]')
     let spec
@@ -2176,7 +2190,7 @@ function serve(ctx, ownFolder) {
     }
     const question = ask({
       title: `Add MCP server · ${spec.name}`, text: lines.join('\n'),
-      options: [{ id: '', label: 'Cancel' }, { id: 'add', label: 'Add and connect' }], more: true,
+      options: [{ id: '', label: 'Cancel' }, { id: 'add', label: 'Add and connect' }], more: true, exact: true,
     })
     let answer
     try { answer = await question } catch {
@@ -2216,18 +2230,18 @@ function serve(ctx, ownFolder) {
         if (info?.configured) throw new Error(`Credential ${one.ref} changed meanwhile; try /mcp add again.`)
       }
       for (const one of credentials.plan) {
-        await store.set(one.ref, one.value)
         created.push(one.ref)
+        await store.set(one.ref, one.value)
       }
       await ctx.get('settings').mutate(MCP_NS, [{ op: 'set', path: ['servers', spec.name], value: entry }], now.section.revision)
       written = true
       announce(mcpAddResult(spec.name, await mcpWait(spec.name)))
     } catch (error) {
-      if (!written) for (const ref of created) await ctx.get('credentials')?.unset(ref).catch(() => {})
+      const left = written ? [] : await mcpTakeBack(created)
       const why = error?.code === 'SETTINGS_CONFLICT' || String(error?.message ?? error).includes('changed since')
         ? 'Settings changed elsewhere meanwhile; try /mcp add again.'
         : scrub(error, ...credentials.plan.map(one => one.value))
-      announce(`${spec.name}: ${written ? 'added, but' : 'not added'} · ${mcpClip(short(why), 240)}`)
+      announce(`${spec.name}: ${written ? 'added, but' : 'not added'} · ${mcpClip(short(why), 240)}${left.length ? ` · could not take back ${left.join(', ')}, which may still be in Harness's credential store` : ''}`)
     } finally {
       send('live/ask', { id: question.questionId, gone: true })
     }
@@ -2250,7 +2264,7 @@ function serve(ctx, ownFolder) {
       const cleanup = !result.closeConfirmed ? ' · cleanup not confirmed' : result.cleanupError ? ` · cleanup: ${mcpClip(result.cleanupError, 200)}` : ''
       if (!result.ok) {
         const signIn = mcpSignIn(settings?.servers[name], result.message)
-        return mcpDone(`${name}: test failed at ${result.stage} · ${mcpClip(result.message, 500)} · ${result.durationMs} ms${signIn ? ` · ${signIn.hint}` : ''}`, true)
+        return mcpDone(`${name}: test failed at ${result.stage} · ${mcpClip(result.message, 500)} · ${result.durationMs} ms${cleanup}${signIn ? ` · ${signIn.hint}` : ''}`, true)
       }
       const count = result.toolNames.length + (result.truncated ? '+' : '')
       const label = `${count} ${result.toolNames.length === 1 && !result.truncated ? 'tool' : 'tools'}`
@@ -2274,7 +2288,8 @@ function serve(ctx, ownFolder) {
       const { row, settings } = mcpFind(name)
       if (!row.canRemove) return mcpDone(`${name}: ${row.why || 'cannot be removed here'}`, true)
       if (!settings) return mcpDone(`${name}: Harness settings are unavailable.`, true)
-      const refs = [...new Set(mcpRefsIn(settings.servers[name]))]
+      const agreed = structuredClone(settings.servers[name])
+      const refs = [...new Set(mcpRefsIn(agreed))]
       let keptCount = 0
       const store = ctx.get('credentials')
       if (store) {
@@ -2288,7 +2303,7 @@ function serve(ctx, ownFolder) {
       question = ask({
         title: `Remove MCP server · ${name}`,
         text: `Remove ${name} from Harness's profile?${keptCount ? ` Its ${keptCount} stored credential${keptCount === 1 ? '' : 's'} will stay in Harness's store.` : ''}`,
-        options: [{ id: '', label: 'Keep' }, { id: 'remove', label: 'Remove' }], more: true,
+        options: [{ id: '', label: 'Keep' }, { id: 'remove', label: 'Remove' }], more: true, exact: true,
       })
       let answer
       try { answer = await question } catch { return mcpDone(`${name}: kept`, false) }
@@ -2299,6 +2314,8 @@ function serve(ctx, ownFolder) {
       const now = mcpFind(name)
       if (!now.row.canRemove) return mcpDone(`${name}: ${now.row.why || 'cannot be removed here'}`, true)
       if (!now.settings) throw new Error('Harness settings are unavailable.')
+      // Another client may have put a different server there meanwhile, which nobody agreed to remove.
+      if (!isDeepStrictEqual(now.settings.servers[name], agreed)) return mcpDone(`${name}: changed elsewhere meanwhile, so it was kept · press x to look again`, true)
       await ctx.get('settings').mutate(MCP_NS, [{ op: 'unset', path: ['servers', name] }], now.settings.section.revision)
       mcpDone(`${name}: removed from the profile${kept}`, false)
     } catch (error) {

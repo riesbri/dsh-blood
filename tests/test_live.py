@@ -1077,7 +1077,7 @@ def mcp(start):
             term.send("/mcp add bad/name -- node x\r")
             term.wait("Server names use letters, digits")
 
-            term.send(f"/mcp add inline -e API_KEY=inline-secret -- node {fixture}\r")
+            term.send(f"/mcp add inline --env=API_KEY=inline-secret OTHER=inline-secret-2 -- node {fixture}\r")
             term.wait("Add MCP server · inline")
             term.send("\x1b[B\r")
             term.wait("inline: Connected · 3 tools")
@@ -1093,7 +1093,7 @@ def mcp(start):
 
             until(term, lambda: "API_KEY=••••" in history_text(), "masked MCP command not in prompt history")
             history = history_text()
-            assert "API_KEY=••••" in history and "inline-secret" not in history, history
+            assert "API_KEY=••••" in history and "OTHER=••••" in history and "inline-secret" not in history, history
             holding = [path.name for path in home.rglob("*") if path.is_file() and b"inline-secret" in path.read_bytes()]
             assert holding == [".credentials.yaml"], holding
 
