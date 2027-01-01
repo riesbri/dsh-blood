@@ -88,6 +88,13 @@ pub fn Transcript.set_folder(mut t: Transcript, cwd: str) {
     t.touch(0)
 }
 
+/// The name at the top of a subagent's conversation.
+pub fn Transcript.rename_agent(mut t: Transcript, name: str) {
+    if t.items.len() == 0 || t.items[0].kind != .Agent { return }
+    t.items[0].text = name.clone()
+    t.touch(0)
+}
+
 pub fn Transcript.push(mut t: Transcript, kind: ItemKind, text: str) {
     // A run that was last loses its live row.
     t.drop_pending()

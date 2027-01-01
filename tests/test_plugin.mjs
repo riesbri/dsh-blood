@@ -70,24 +70,26 @@ const start = ({ inherited, providers = inherited ? undefined : {}, keys = {}, s
     },
     ...services,
   }
+  const undoing = []
   process.dshBloodLink = socket
   apply({
     agents, get: name => all[name], on: (name, does) => events.on(name, does),
-    effect(execute) { return execute() },
+    effect(execute) { const undo = execute(); undoing.push(undo); return undo },
     inject(names, does) { if (names.every(one => one === 'agents' || one in all)) does(this) },
   }, '/nonexistent/dsh-blood-test')
   const tell = (method, params) => socket.emit('data', Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', method: `live/${method}`, params: { sessionId: 's', ...params } })}\n`))
   // The next message of this kind.
-  const next = async (method, fits = () => true) => {
+  const next = async (method, fits = () => true, wait = 2000) => {
     for (;;) {
       const at = socket.said.findIndex(one => one.method === `live/${method}` && fits(one.params))
       if (at >= 0) return socket.said.splice(at, 1)[0].params
-      await once(socket, 'said', { signal: AbortSignal.timeout(2000) })
+      await once(socket, 'said', { signal: AbortSignal.timeout(wait) })
     }
   }
   const question = () => next('ask', one => !one.gone)
   const form = (id, act, fields = {}) => tell('answer', { id, value: JSON.stringify({ act, fields }) })
-  return { socket, events, world, tell, next, question, form }
+  const unload = () => { for (const undo of undoing.splice(0).reverse()) undo?.() }
+  return { socket, events, world, tell, next, question, form, unload }
 }
 const gate = more => ({ gate: { api: 'openai-completions', baseURL: 'https://old.example', models: [{ id: 'big' }], ...more } })
 
@@ -470,6 +472,86 @@ test('only what belongs to the session is stopped, and /work is read only while 
   events.emit('subagent/start', { runId: 'q', id: 'mine', parentSessionId: 's', local: true })
   await new Promise(done => setTimeout(done, 400))
   assert.equal(socket.said.some(one => one.method === 'live/board'), false)
+})
+
+test('starts 20 ms apart share delayed name lookups and stay far below one lookup each', async () => {
+  let calls = 0
+  const all = Array.from({ length: 100 }, (_, index) => ({ id: `kid-${index}`, label: `agent-${index}`, mode: 'continuable' }))
+  const subagents = {
+    listDescendants: async () => {
+      calls += 1
+      await new Promise(done => setTimeout(done, 5))
+      return all
+    },
+    capacityOf: () => ({ running: 0, limit: 8 }),
+  }
+  const { events, next } = start({ services: { subagents } })
+  for (let index = 0; index < 100; index += 1) {
+    events.emit('subagent/start', { runId: `r${index}`, id: `kid-${index}`, parentSessionId: 's', local: true })
+    if (index < 99) await new Promise(done => setTimeout(done, 20))
+  }
+  const { rows } = await next('crew', params => params.rows.length === 100 && params.rows.every(row => row.name.startsWith('agent-')), 5000)
+  assert.ok(calls < 30, `expected far fewer than 100 lookups, got ${calls}`)
+  assert.deepEqual(rows.map(row => row.name).sort(), all.map(one => one.label).sort())
+})
+
+test('a start during a name lookup asks for another lookup afterwards', async () => {
+  let calls = 0
+  let release
+  const gate = new Promise(done => { release = done })
+  const all = Array.from({ length: 2 }, (_, index) => ({ id: `kid-${index}`, label: `agent-${index}`, mode: 'continuable' }))
+  const subagents = {
+    listDescendants: async () => {
+      calls += 1
+      if (calls === 1) {
+        await gate
+        return all.slice(0, 1)
+      }
+      return all
+    },
+    capacityOf: () => ({ running: 0, limit: 8 }),
+  }
+  const { events, next } = start({ services: { subagents } })
+  events.emit('subagent/start', { runId: 'r0', id: 'kid-0', parentSessionId: 's', local: true })
+  while (calls < 1) await new Promise(done => setTimeout(done, 5))
+  events.emit('subagent/start', { runId: 'r1', id: 'kid-1', parentSessionId: 's', local: true })
+  assert.equal(calls, 1)
+  release()
+  const { rows } = await next('crew', params => params.rows.length === 2 && params.rows.every(row => row.name.startsWith('agent-')))
+  assert.equal(calls, 2)
+  assert.deepEqual(rows.map(row => row.name).sort(), all.map(row => row.label).sort())
+})
+
+test('unloading the plugin gives up the name lookups and reports that wait', async () => {
+  let calls = 0
+  let release
+  const gate = new Promise(done => { release = done })
+  const named = [{ id: 'kid', label: 'scout', mode: 'continuable' }]
+  const launch = () => {
+    const world = start({ services: { subagents: { listDescendants: async () => { calls += 1; await gate; return named }, capacityOf: () => ({ running: 0, limit: 8 }) } } })
+    world.socket.destroySoon = () => { world.socket.destroyed = true }
+    return world
+  }
+  const begin = ({ events }, id) => events.emit('subagent/start', { runId: id, id, parentSessionId: 's', local: true })
+  const crews = ({ socket }) => socket.said.filter(one => one.method === 'live/crew').length
+
+  // One that waits for its turn.
+  const waiting = launch()
+  begin(waiting, 'kid')
+  waiting.unload()
+  await new Promise(done => setTimeout(done, 250))
+  assert.deepEqual([calls, crews(waiting)], [0, 0])
+
+  // One that runs, and was asked for again meanwhile.
+  const running = launch()
+  begin(running, 'kid')
+  while (calls < 1) await new Promise(done => setTimeout(done, 5))
+  begin(running, 'other')
+  running.unload()
+  const before = crews(running)
+  release()
+  await new Promise(done => setTimeout(done, 250))
+  assert.deepEqual([calls, crews(running)], [1, before])
 })
 
 test('a subagent shows what it writes, and the first byte of a job is kept', async () => {

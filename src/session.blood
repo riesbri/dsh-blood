@@ -1295,7 +1295,7 @@ priv fn Session.take_line(mut s: Session, mut app: App, line: [u8]) fails { std.
         if app.find.is_none() { app.sync_menu() }
         return
     }
-    if method == "live/crew" { if params.str_or("sessionId", "")? == s.id { app.crew.read(params, std.perf.now_ns())? }; return }
+    if method == "live/crew" { if params.str_or("sessionId", "")? == s.id { app.crew.read(params, std.perf.now_ns())?; app.rename_kid() }; return }
     if method == "live/skills" {
         // Those of another session or folder are of no use here.
         if params.str_or("sessionId", s.id)? != s.id || params.str_or("cwd", s.folder)? != s.folder { return }
