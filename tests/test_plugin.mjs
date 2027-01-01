@@ -543,6 +543,20 @@ test('only the selected row carries long texts, and selecting another row sends 
   assert.deepEqual(texts(board.rows).j, [['Command', 'sleep 9']])
 })
 
+test('only the selected schedule carries its prompt', async () => {
+  const plan = id => ({ id, title: id, prompt: `do ${id}`, status: 'active', scheduledAt: '2030-01-01T00:00:00Z', kind: 'at', target: { kind: 'session', sessionId: 's' }, involvedSessionIds: ['s'] })
+  const { events, tell, next } = start({ services: { schedule: { catalog: async () => [plan('one'), plan('two')] } } })
+  events.emit('schedule/changed')
+  await flush()
+  const prompts = async at => {
+    tell('work', { open: true, show: '', at })
+    return Object.fromEntries((await next('board')).rows.map(row => [row.key, row.texts]))
+  }
+  assert.deepEqual(await prompts('one'), { one: [['Prompt', 'do one']], two: [] })
+  assert.deepEqual(await prompts('two'), { one: [], two: [['Prompt', 'do two']] })
+  assert.deepEqual(await prompts(''), { one: [], two: [] })
+})
+
 test('a subagent that is opened while it writes shows each block, and stored thoughts keep their times', async () => {
   const stream = [{ type: 'reasoning-chunks', index: 0, time0: 5, dt: [1, 2], texts: ['a', 'b', 'c'] }, { type: 'text-chunks', index: 1, time0: 9, dt: [], texts: ['d'] }]
   const agent = { status: 'running', model: { current: () => ({}) }, session: { id: 'kid', seq: 1, readEvents: async () => [{ seq: 0, type: 'assistant/message', data: { message: { content: [] }, stream } }, { seq: 1, type: 'assistant/message', data: { message: { content: [] }, stream: [null, { type: 'reasoning-chunks', index: 0, time0: 5, dt: 7 }] } }] } }

@@ -66,13 +66,25 @@ test "the output of the selected job is read, and only that" {
     assert tap(mut app, terminal.KEY_ESCAPE, NOW) == "work,\"open\":false,\"show\":\"\",\"at\":\"\"" && !app.board.up
 }
 
-test "selecting another row asks for its details, and the selected row's texts are shown" {
+test "selecting a schedule asks for its prompt, which is shown once the answer brings it" {
+    // As the plugin sends it: the prompt only comes with the row that is selected.
+    let full = ",\"texts\":[[\"Prompt\",\"Look at it\"]]"
+    let bare = ROWS.replace(full, "")
+    assert bare != ROWS
     let (app, g) = boarded(120)?
-    assert !on_screen(g).contains("Prompt")
+    hear_board(mut app, bare)?
     assert tap(mut app, terminal.KEY_DOWN, NOW) == "work,\"open\":true,\"show\":\"\",\"at\":\"p\""
     app.draw(mut g, NOW)
+    assert !on_screen(g).contains("Look at it")
+    hear_board(mut app, ROWS)?
+    app.draw(mut g, NOW)
     let seen = on_screen(g)
-    assert seen.contains("Prompt") && seen.contains("Look at it")
+    assert app.board.at == "p" && seen.contains("Prompt") && seen.contains("Look at it")
+    // Back on the job, the next answer leaves the prompt out again.
+    assert tap(mut app, terminal.KEY_UP, NOW) == "work,\"open\":true,\"show\":\"j\",\"at\":\"j\""
+    hear_board(mut app, bare)?
+    app.draw(mut g, NOW)
+    assert !on_screen(g).contains("Look at it")
 }
 
 test "a schedule is paused at once, and deleted at the second press" {
