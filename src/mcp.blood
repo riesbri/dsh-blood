@@ -39,23 +39,25 @@ pub fn Mcp.new() -> Mcp {
 }
 
 /// The command kept in history: env and header values typed inline are masked, so recalling it asks for them.
+/// That also goes for a command with a mistake in it, such as a pasted `claude mcp add`.
 pub fn mcp_history_text(text: str) -> str {
     let words = mcp_history_words(text)
-    if words.len() < 2 || words[0].value.lower() != "/mcp" || words[1].value.lower() != "add" { return text.clone() }
+    if words.len() < 2 || words[0].value.lower() != "/mcp" { return text.clone() }
     let out = ""
     let at: u64 = 0
-    let mode: u8 = 0             // 1: the next word is an env value; 2: a header value
+    let mode: u8 = 0             // 1: the next word is an env value; 2: a header value; 3: it may be one more env value
     let stopped = false
     for k in 0..words.len() {
         let w = words[k]
         out.push(text[at..w.from].clone())
         let replacement = w.value.clone()
         let changed = false
-        if k >= 2 && !stopped {
+        if mode == 3 && (w.value.starts_with("-") || !w.value.contains("=")) { mode = 0 }
+        if k >= 1 && !stopped {
             if w.value == "--" { stopped = true; mode = 0 }
-            else if mode == 1 {
+            else if mode == 1 || mode == 3 {
                 if mcp_history_env(w.value) is .Some(masked) { replacement = move masked; changed = true }
-                mode = 0
+                mode = 3
             } else if mode == 2 {
                 if mcp_history_header(w.value) is .Some(masked) { replacement = move masked; changed = true }
                 mode = 0
@@ -67,6 +69,10 @@ pub fn mcp_history_text(text: str) -> str {
             } else if w.value.starts_with("--header=") && w.value.len() > "--header=".len() {
                 let rest = w.value["--header=".len()..].clone()
                 if mcp_history_header(rest) is .Some(masked) { replacement = "--header=$masked"; changed = true }
+            } else if w.value.starts_with("-e") {
+                if mcp_history_env(w.value["-e".len()..].clone()) is .Some(masked) { replacement = "-e$masked"; changed = true }
+            } else if w.value.starts_with("-H") {
+                if mcp_history_header(w.value["-H".len()..].clone()) is .Some(masked) { replacement = "-H$masked"; changed = true }
             }
         }
         if changed { out.push(replacement) } else { out.push(text[w.from..w.to].clone()) }
@@ -123,9 +129,18 @@ priv fn mcp_history_words(text: str) -> Vec<McpHistoryWord> {
     out
 }
 
+/// A reference to a stored credential, which is no secret itself.
+priv fn mcp_reference(value: str) -> bool {
+    let bare = if value.starts_with("Bearer ") { value["Bearer ".len()..].clone() } else { value.clone() }
+    if !bare.starts_with("$${credential:") || !bare.ends_with("}") { return false }
+    let name = bare["$${credential:".len()..bare.len() - 1].clone()
+    for c in name.chars() { if !(c == '_' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) { return false } }
+    name.len() > 0
+}
+
 priv fn mcp_history_env(value: str) -> Option<str> {
     let at = std.bytes.find_byte(value, 0, value.len(), 61)
-    if at >= value.len() || at + 1 >= value.len() { return .None }
+    if at >= value.len() || at + 1 >= value.len() || mcp_reference(value[at + 1..]) { return .None }
     .Some("\"${value[0..at]}=••••\"")
 }
 
@@ -133,7 +148,7 @@ priv fn mcp_history_header(value: str) -> Option<str> {
     let colon = std.bytes.find_byte(value, 0, value.len(), 58)
     let equal = std.bytes.find_byte(value, 0, value.len(), 61)
     let at = if colon < value.len() { colon } else { equal }
-    if at >= value.len() || at + 1 >= value.len() { return .None }
+    if at >= value.len() || at + 1 >= value.len() || mcp_reference(value[at + 1..].trim()) { return .None }
     let key = value[0..at].trim()
     .Some("\"${key}: ••••\"")
 }
@@ -250,6 +265,8 @@ priv fn App.mcp_act(mut app: App, act: str) {
         return
     }
     if !app.mcp.known {
+        // Which server that would switch or remove is not on screen yet.
+        if act != "test" && act != "restart" { app.mcp.tell("The MCP servers are still loading…", ACCENT); return }
         if app.mcp.pending.len() == 0 {
             app.mcp.pending = act.clone()
             app.mcp.tell("Waiting for MCP servers to load…", ACCENT)

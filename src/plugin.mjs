@@ -1816,6 +1816,7 @@ function serve(ctx, ownFolder) {
   const MCP_TOKEN_ONLY = /^\$\{credential:[A-Za-z_][A-Za-z0-9_]*\}$/u
   const MCP_BEARER_ONLY = /^Bearer \$\{credential:[A-Za-z_][A-Za-z0-9_]*\}$/u
   const MCP_MASK = '••••'
+  const MCP_KEY_HINT = 'The server refused the header credential · check the key, then remove this server and add it again.'
   const MCP_OAUTH_HINT = 'Browser sign-in is not available from the sdk profile · use a header credential, or authorize it in another DSH client with the same home if that server supports it.'
   const mcpText = value => stripVTControlCharacters(String(value ?? '')).replace(/[\u0000-\u001f\u007f-\u009f]/gu, ' ').replace(/\s+/gu, ' ').trim()
   const mcpClip = (value, most = 1000) => {
@@ -1867,19 +1868,25 @@ function serve(ctx, ownFolder) {
       let value
       const eq = /^--([a-z-]+)=(.*)$/su.exec(word)
       if (eq) { word = `--${eq[1]}`; value = eq[2] }
+      const joined = /^(-[eHst])(.+)$/su.exec(word)
+      if (joined) { word = joined[1]; value = joined[2] }
       const take = () => {
         if (value !== undefined) return value
         if (i + 1 >= front.length) throw new Error(`${word} needs a value.`)
         i += 1
         return front[i]
       }
-      if (word === '--env' || word === '-e') env.push(take())
+      if (word === '--env' || word === '-e') {
+        env.push(take())
+        // Like `claude mcp add`, one option takes several.
+        while (/^[A-Za-z_][A-Za-z0-9_]*=/u.test(front[i + 1] ?? '')) { i += 1; env.push(front[i]) }
+      }
       else if (word === '--header' || word === '-H') headers.push(take())
       else if (word === '--transport' || word === '-t') transport = take().toLowerCase()
       else if (word === '--scope' || word === '-s') scope = take().toLowerCase()
       else if (word === '--client-secret' || word === '--callback-port' || word === '--oauth') {
         throw new Error('OAuth sign-in is not available from the sdk profile; pass a header credential with --header instead.')
-      } else throw new Error(`Unknown option ${word} · put command arguments after --.`)
+      } else throw new Error(`Unknown option ${word.replace(/=.*$/su, '')} · put command arguments after --.`)
     }
     if (scope !== undefined && scope !== 'user') {
       throw new Error(`--scope ${scope} is not supported · dsh-blood writes the shared Harness profile, so use --scope user or omit it.`)
@@ -1956,31 +1963,36 @@ function serve(ctx, ownFolder) {
       }
     } catch { return undefined }
   }
-  const mcpDiagnostic = (status, transport) => {
+  // What to say when a server wants authorization: whoever gave it a key needs another key, not a browser.
+  const mcpSignIn = (entry, error, waits = false) => {
+    if (!waits && (entry?.transport === 'stdio' || !/oauth|unauthori[sz]ed|\b40[13]\b/iu.test(error))) return
+    return !waits && !entry?.oauth && Object.keys(entry?.headers ?? {}).length > 0
+      ? { state: 'waiting-credentials', status: 'key refused', hint: MCP_KEY_HINT }
+      : { state: 'waiting-authorization', status: 'needs browser sign-in', hint: MCP_OAUTH_HINT }
+  }
+  const mcpDiagnostic = (status, entry) => {
     const error = status.state === 'closed'
       ? (status.result?.cleanupError ?? (status.result?.closeConfirmed === false ? 'connection closure was not confirmed' : ''))
       : status.state === 'failed' && status.reason === 'cleanup'
         ? (status.result?.cleanupError ?? (status.result?.closeConfirmed === false ? 'connection closure was not confirmed' : ''))
         : (status.lastError ?? '')
-    const oauth = status.state === 'waiting-authorization' || (transport !== 'stdio' && /oauth|unauthori[sz]ed|\b40[13]\b/iu.test(error)) ? MCP_OAUTH_HINT : ''
+    const signIn = mcpSignIn(entry, error, status.state === 'waiting-authorization')
     if (status.state === 'connected') return { state: 'connected', status: 'connected', tools: status.toolCount }
     if (status.state === 'connecting') return { state: 'connecting', status: status.attempt === 0 ? 'connecting' : `connecting · attempt ${status.attempt + 1}` }
     if (status.state === 'reconnecting') {
       return {
-        state: oauth ? 'waiting-authorization' : 'reconnecting',
-        status: oauth ? `needs browser sign-in · reconnecting ${status.attempt}/${status.maxAttempts}` : `reconnecting ${status.attempt}/${status.maxAttempts}`,
-        error, ...(oauth ? { hint: oauth } : {}),
+        state: 'reconnecting', error, ...signIn,
+        status: `${signIn ? `${signIn.status} · ` : ''}reconnecting ${status.attempt}/${status.maxAttempts}`,
       }
     }
     if (status.state === 'disabled') return { state: 'disabled', status: 'off' }
     if (status.state === 'waiting-credentials') return { state: 'waiting-credentials', status: 'waiting for credentials', error }
-    if (status.state === 'waiting-authorization') return { state: 'waiting-authorization', status: 'needs browser sign-in', error, hint: MCP_OAUTH_HINT }
+    if (status.state === 'waiting-authorization') return { error, ...signIn }
     if (status.state === 'failed') {
       const why = { 'gave-up': 'gave up reconnecting', 'reconnect-disabled': 'reconnect is off', 'unclosed-generation': 'previous connection did not close', load: 'could not load', cleanup: 'cleanup incomplete' }[status.reason] ?? status.reason ?? 'failed'
       return {
-        state: oauth ? 'waiting-authorization' : 'failed',
-        status: oauth ? `needs browser sign-in · failed · ${why}` : `failed · ${why}`,
-        error, ...(oauth ? { hint: oauth } : {}),
+        state: 'failed', error, ...signIn,
+        status: `${signIn ? `${signIn.status} · ` : ''}failed · ${why}`,
       }
     }
     if (status.state === 'closed') return { state: 'closed', status: 'closed', error }
@@ -2003,7 +2015,7 @@ function serve(ctx, ownFolder) {
         : 'Harness is still cleaning up this removed server.'
       else if (!inConfig) why = 'Registered by a plugin; test or restart it here.'
       else if (!canRemove) why = 'Declared by an inherited configuration layer; switch it off instead.'
-      let diag = mcpDiagnostic(view.status, entry?.transport ?? '')
+      let diag = mcpDiagnostic(view.status, entry)
       if (removed) diag = { ...diag, state: 'removed', status: view.status.state === 'failed' ? 'removed · cleanup failed' : 'removed · finishing cleanup' }
       return {
         name: view.name, ...diag, error: diag.error ? mcpClip(diag.error, 1000) : '', hint: diag.hint ?? '',
@@ -2232,13 +2244,13 @@ function serve(ctx, ownFolder) {
   }
   const mcpTest = async name => {
     try {
-      const { manager, row } = mcpFind(name)
+      const { manager, row, settings } = mcpFind(name)
       if (row.state === 'removed') return mcpDone(`${name}: ${row.why}`, true)
       const result = await manager.probe(name)
       const cleanup = !result.closeConfirmed ? ' · cleanup not confirmed' : result.cleanupError ? ` · cleanup: ${mcpClip(result.cleanupError, 200)}` : ''
       if (!result.ok) {
-        const oauth = /oauth|unauthori[sz]ed|\b40[13]\b/iu.test(result.message) ? ` · ${MCP_OAUTH_HINT}` : ''
-        return mcpDone(`${name}: test failed at ${result.stage} · ${mcpClip(result.message, 500)} · ${result.durationMs} ms${oauth}`, true)
+        const signIn = mcpSignIn(settings?.servers[name], result.message)
+        return mcpDone(`${name}: test failed at ${result.stage} · ${mcpClip(result.message, 500)} · ${result.durationMs} ms${signIn ? ` · ${signIn.hint}` : ''}`, true)
       }
       const count = result.toolNames.length + (result.truncated ? '+' : '')
       const label = `${count} ${result.toolNames.length === 1 && !result.truncated ? 'tool' : 'tools'}`

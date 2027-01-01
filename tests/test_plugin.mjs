@@ -1819,6 +1819,40 @@ test('/mcp add accepts -s user and expands ~ in commands and arguments', async (
   })
 })
 
+test('/mcp add takes several values after one -e, and values joined to the option', async () => {
+  const { world, tell, next, question } = startMcp()
+  tell('mcp', { add: 'many -e A=one-secret B=two-secret -eC=three-secret -- node srv' })
+  const ask = await question()
+  assert.ok(!ask.text.includes('secret'), ask.text)
+  tell('answer', { id: ask.id, value: 'add' })
+  assert.equal((await next('said')).text, 'many: Connected · 2 tools')
+  assert.deepEqual([world.keys.MCP_MANY_ENV_A, world.keys.MCP_MANY_ENV_B, world.keys.MCP_MANY_ENV_C], ['one-secret', 'two-secret', 'three-secret'])
+  tell('mcp', { add: 'bad --key=four-secret -- node srv' })
+  assert.match((await next('said')).text, /^Unknown option --key ·/)
+})
+
+test('/mcp says that a header key was refused instead of asking for a browser', async () => {
+  const lastError = 'SdkHttpError: HTTP 401 Unauthorized'
+  const { tell, next } = startMcp({
+    servers: {
+      keyed: { transport: 'streamable-http', url: 'https://example.com/mcp', headers: { Authorization: '${credential:K}' } },
+      local: { transport: 'stdio', command: 'node' },
+    },
+    statusFor: () => ({ state: 'reconnecting', attempt: 2, maxAttempts: 10, nextRetryAtMs: 0, lastError }),
+    probe: async () => ({ ok: false, stage: 'connect', message: lastError, durationMs: 5, closeConfirmed: true }),
+  })
+  tell('mcp', { open: true })
+  const { rows } = await next('mcp')
+  const [keyed, local] = ['keyed', 'local'].map(name => rows.find(one => one.name === name))
+  assert.equal(keyed.status, 'key refused · reconnecting 2/10')
+  assert.match(keyed.hint, /refused the header credential/)
+  assert.deepEqual([local.state, local.status, local.hint], ['reconnecting', 'reconnecting 2/10', ''])
+  tell('mcp', { act: 'test', name: 'keyed' })
+  const { notice } = await next('mcp', one => one.done === true)
+  assert.match(notice, /refused the header credential/)
+  assert.doesNotMatch(notice, /Browser/)
+})
+
 test('/mcp shows the sign-in hint while an HTTP server is reconnecting or failed', async () => {
   const { tell, next } = startMcp({
     servers: {

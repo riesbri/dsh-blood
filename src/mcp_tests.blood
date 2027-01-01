@@ -197,6 +197,16 @@ test "t before the list arrives waits for it, then tests the selected server" {
     assert app.mcp.pending.len() == 0 && app.post.len() == 1
     assert app.post[0].0 == "mcp" && app.post[0].1 == ",\"act\":\"test\",\"name\":\"demo\""
     assert app.mcp.asked && app.mcp.notice is .Some((text, _)) && text.contains("Testing demo")
+    // Switching or removing a server that is not on screen yet does nothing.
+    let changes: Vec<u32> = [' ', 'x']
+    for key in changes {
+        let early = App.new("~")
+        early.open_mcp()
+        early.post = []
+        early.key(key, 0, 0, mut acts)
+        mcp_heard(mut early, MCP_ROWS)?
+        assert early.mcp.pending.len() == 0 && early.post.len() == 0 && !early.mcp.asked
+    }
     // An empty list says why the action cannot run.
     let empty = App.new("~")
     empty.open_mcp()
@@ -214,6 +224,14 @@ test "mcp command history masks inline env and header values" {
     assert mcp_history_text("/mcp add x --header \"Authorization: Bearer secret\" https://example.com/mcp") == "/mcp add x --header \"Authorization: ••••\" https://example.com/mcp"
     assert mcp_history_text("/mcp add x -H \"X-Key: secret\" https://example.com/mcp") == "/mcp add x -H \"X-Key: ••••\" https://example.com/mcp"
     assert mcp_history_text("/mcp add x --header=X-Key:secret https://example.com/mcp") == "/mcp add x --header=\"X-Key: ••••\" https://example.com/mcp"
+    // Forms the command refuses are kept too, so they are masked as well.
+    for typed in [
+        "/mcp claude mcp add x -e API_KEY=secret -- node srv", "/mcp add x -eAPI_KEY=secret -- node srv", "/mcp add x -e A=secret B=secret -- node srv",
+        "/mcp add x \"-HX-Key: secret\" https://example.com/mcp", "/mcp add x -e \"API_KEY=secret", "/mcp -e API_KEY=secret",
+    ] { assert !mcp_history_text(typed).contains("secret") && mcp_history_text(typed).contains("••••") }
+    assert mcp_history_text("/mcp add x -e A=1 node") == "/mcp add x -e \"A=••••\" node"
+    // A reference to a stored credential is no secret.
+    for typed in ["/mcp add x -e A=$${credential:TOKEN} -- node", "/mcp add x -H \"Authorization: Bearer $${credential:TOKEN}\" https://example.com/mcp"] { assert mcp_history_text(typed) == typed }
     // Options after -- belong to the server command, and other commands keep their text.
     let untouched = "/mcp add x -- node -e API_KEY=keep"
     assert mcp_history_text(untouched) == untouched
