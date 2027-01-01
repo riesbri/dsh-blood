@@ -160,11 +160,11 @@ priv fn Board.tell(mut b: Board, text: str, color: terminal.Color) {
 /// Asks the plugin for something when the screen has been handled.
 priv fn App.ask_for(mut app: App, method: str, more: str) { app.post.push((method.clone(), more.clone())) }
 
-/// Tells the plugin what is on screen: the board, and the job whose output is read.
+/// Tells the plugin what is on screen: the board, the selected row, and the job whose output is read.
 priv fn App.tell_board(mut app: App) {
     let show = if app.board.index() is .Some(i) && app.board.up && app.board.rows[i].job { app.board.at.clone() } else { "" }
     let up = app.board.up
-    app.ask_for("work", ",\"open\":$up,\"show\":${quoted(show)}")
+    app.ask_for("work", ",\"open\":$up,\"show\":${quoted(show)},\"at\":${quoted(app.board.at)}")
 }
 
 pub fn App.open_board(mut app: App) {

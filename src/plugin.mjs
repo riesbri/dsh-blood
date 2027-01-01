@@ -494,13 +494,13 @@ function serve(ctx, ownFolder) {
   ctx.on('schedule/changed', () => { readPlans().catch(() => {}) })
 
   // `/work`: what runs, has ended and is planned, put together only while it is on screen.
-  const board = { id: '', show: '', old: [], text: '', from: 0, said: [], cut: false, told: false }
+  const board = { id: '', show: '', at: '', old: [], text: '', from: 0, said: [], cut: false, told: false }
   const STATES = { busy: 'running', resting: 'running', waiting: 'waiting', done: 'completed', stopped: 'stopped', failed: 'failed' }
   const goesOn = kid => kid.ended === undefined
   // It is listed under what started it while both run, or once both have ended.
   const under = kid => { const up = kids.get(kid.parent); return up !== undefined && goesOn(up) === goesOn(kid) }
 
-  const kidRow = (kid, root, section, depth) => {
+  const kidRow = (kid, root, section, depth, selected) => {
     const now = Date.now()
     const [state, doing] = stateOf(kid)
     const gone = kid.ended !== undefined
@@ -515,11 +515,14 @@ function serve(ctx, ownFolder) {
     row.kind = 'subagent'
     if (!kid.outside) row.open = kid.id
     const text = (k, v) => { if (v) row.texts.push([k, v]) }
+    const full = selected === kid.id
     if (gone) {
       fact('state', STATES[state])
       ending()
-      text('Task', kid.task)
-      text('Result', kid.result)
+      if (full) {
+        text('Task', kid.task)
+        text('Result', kid.result)
+      }
       return row
     }
     fact('now', doing || 'Working')
@@ -537,12 +540,14 @@ function serve(ctx, ownFolder) {
     const route = agent?.model.current()
     if (route) fact('model', `${route.provider}/${route.model}${route.reasoningEffort ? ` · ${route.reasoningEffort}` : ''}`)
     if (kid.outside) fact('runs in', 'another program')
-    text('Task', kid.task)
-    text('Latest', latest(parts.get(kid.id) ?? []))
+    if (full) {
+      text('Task', kid.task)
+      text('Latest', latest(parts.get(kid.id) ?? []))
+    }
     return row
   }
 
-  const jobRow = (job, section) => {
+  const jobRow = (job, section, selected) => {
     const word = { running: 'running', stopping: 'stopping', completed: 'completed', killed: 'stopped' }[job.status] ?? 'failed'
     const gone = !live(job)
     const row = {
@@ -559,7 +564,7 @@ function serve(ctx, ownFolder) {
     if (job.owner === undefined) fact('started by', 'no session')
     if (job.progress) fact('progress', job.progress)
     if (job.detail) fact('detail', job.detail)
-    if (job.description && job.label && job.description !== job.label) row.texts.push(['Command', job.label])
+    if (selected === String(job.id) && job.description && job.label && job.description !== job.label) row.texts.push(['Command', job.label])
     return row
   }
 
@@ -582,7 +587,7 @@ function serve(ctx, ownFolder) {
     const times = said.get('COUNT')
     return times === '1' ? 'once' : every(Number(said.get('INTERVAL') ?? 1), unit) + (times ? `, ${times} times` : '')
   }
-  const planRow = (plan, root) => {
+  const planRow = (plan, root, selected) => {
     const next = Date.parse(plan.scheduledAt)
     const here = owns(plan, root)
     const paused = plan.status === 'paused'
@@ -595,13 +600,13 @@ function serve(ctx, ownFolder) {
     return {
       key: String(plan.id), section: 2, depth: 0, state, kind: 'schedule', name: plan.title, doing: [repeats(plan), !here && 'another session'].filter(Boolean).join(' · '),
       clock: state === 'due' ? 'in' : '', word: paused ? 'paused' : 'running', at: next, counted: true, facts,
-      texts: [['Prompt', String(plan.prompt).slice(0, LONG)]], plan: true, revision: plan.updatedAt ?? null, stop: 'delete',
+      texts: selected === String(plan.id) ? [['Prompt', String(plan.prompt).slice(0, LONG)]] : [], plan: true, revision: plan.updatedAt ?? null, stop: 'delete',
       why: here ? '' : 'Open the session of this schedule to change it.',
       note: here ? '' : 'This schedule belongs to another session. Open that session to change it.', change: paused ? 'resume' : 'pause',
     }
   }
 
-  const boardRows = root => {
+  const boardRows = (root, selected) => {
     const all = [...kids.values()].filter(kid => rootOf(kid.id) === root)
     const children = new Map()
     for (const kid of all) {
@@ -612,7 +617,7 @@ function serve(ctx, ownFolder) {
       else children.set(up.id, [kid])
     }
     const add = (kid, section, depth, out) => {
-      out.push(kidRow(kid, root, section, depth))
+      out.push(kidRow(kid, root, section, depth, selected))
       for (const one of children.get(kid.id) ?? []) if (under(one)) add(one, section, depth + 1, out)
       return out
     }
@@ -621,7 +626,7 @@ function serve(ctx, ownFolder) {
     const jobs = jobsOf(root)
     const ended = [
       ...tops.filter(kid => !goesOn(kid)).map(kid => [kid.ended ?? 0, add(kid, 1, 0, [])]),
-      ...jobs.filter(job => !live(job)).sort((a, b) => b.finishedAt - a.finishedAt).slice(0, JOBS).map(job => [job.finishedAt, [jobRow(job, 1)]]),
+      ...jobs.filter(job => !live(job)).sort((a, b) => b.finishedAt - a.finishedAt).slice(0, JOBS).map(job => [job.finishedAt, [jobRow(job, 1, selected)]]),
     ].sort(([a], [b]) => b - a)
     const old = board.old.filter(({ id }) => !kids.has(id)).slice(0, OLD).map(one => ({
       key: one.id, open: one.id, section: 1, depth: 0, state: 'unknown', kind: 'subagent', name: one.label || one.name || 'subagent', doing: 'finished earlier', counted: true,
@@ -631,9 +636,9 @@ function serve(ctx, ownFolder) {
     const planned = [...plans].sort((a, b) => { const [x, y] = [order(a), order(b)]; return x[0] - y[0] || x[1] - y[1] || x[2] - y[2] })
     return [
       ...running.filter(kid => kid.parent === root).flatMap(kid => add(kid, 0, 0, [])),
-      ...jobs.filter(live).map(job => jobRow(job, 0)),
+      ...jobs.filter(live).map(job => jobRow(job, 0, selected)),
       ...running.filter(kid => kid.parent !== root).flatMap(kid => add(kid, 0, 0, [])),
-      ...ended.flatMap(([, rows]) => rows), ...old, ...planned.map(plan => planRow(plan, root)),
+      ...ended.flatMap(([, rows]) => rows), ...old, ...planned.map(plan => planRow(plan, root, selected)),
     ]
   }
 
@@ -641,7 +646,7 @@ function serve(ctx, ownFolder) {
     if (!board.id) return
     let slots = {}
     try { slots = ctx.get('subagents').capacityOf(agentOf(board.id)) } catch {}
-    const rows = boardRows(board.id)
+    const rows = boardRows(board.id, board.at)
     const text = JSON.stringify([rows, slots])
     if (text !== board.text) {
       board.text = text
@@ -2287,10 +2292,14 @@ function serve(ctx, ownFolder) {
     },
 
     // `/work` is on screen, with the output of the job `show`. Without a session on screen, it ends.
-    'live/work': async ({ sessionId, open, show }) => {
+    'live/work': async ({ sessionId, open, show, at }) => {
+      const selected = typeof at === 'string' ? at : ''
       if (show !== board.show) Object.assign(board, { show, from: 0, said: [], cut: false, told: false })
-      if (open === (board.id === sessionId)) return tellBoard()
-      Object.assign(board, { id: open ? sessionId : '', text: '', old: [] })
+      if (open === (board.id === sessionId)) {
+        board.at = selected
+        return tellBoard()
+      }
+      Object.assign(board, { id: open ? sessionId : '', at: selected, text: '', old: [] })
       look(open)
       if (!open) return
       tellBoard()

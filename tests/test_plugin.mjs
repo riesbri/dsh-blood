@@ -484,7 +484,7 @@ test('a subagent shows what it writes, and the first byte of a job is kept', asy
   for (const [type, index, text] of [['text', 0, 'Soon'], ['reasoning', 1, 'Hm'], ['text', 2, 'Do'], ['text', 2, 'ne']]) {
     events.emit('agent/assistant-stream', { agent: { session: { id: 'kid' } }, frame: { type: 'chunk', chunk: { type: `${type}-delta`, index, text } } })
   }
-  tell('work', { open: true, show: 'j' })
+  tell('work', { open: true, show: 'j', at: 'kid' })
   const { rows } = await next('board')
   assert.deepEqual(rows.find(({ key }) => key === 'kid').texts.at(-1), ['Latest', 'Soon\nDone'])
   assert.deepEqual(rows.map(({ key, section }) => [key, section]).sort(), [['j', 0], ['kid', 0]])
@@ -502,13 +502,59 @@ test('a job shows its description, its label in the details, or its kind', async
     ],
   }
   const { tell, next } = start({ services: { jobs } })
-  tell('work', { open: true, show: '' })
+  tell('work', { open: true, show: '', at: 'described' })
   const { rows } = await next('board')
   const byKey = Object.fromEntries(rows.filter(({ job }) => job).map(row => [row.key, row]))
   assert.deepEqual([byKey.described.name, byKey.labelled.name, byKey.bare.name], ['Watch the build\nsecond line', 'make test', 'bash'])
   assert.deepEqual(byKey.described.texts, [['Command', 'sleep 9']])
   assert.deepEqual(byKey.labelled.texts, [])
   assert.deepEqual(byKey.bare.texts, [])
+})
+
+test('only the selected row carries long texts, and selecting another row sends them promptly', async () => {
+  const jobs = {
+    list: () => [{ id: 'j', kind: 'bash', label: 'sleep 9', description: 'Watch the build', status: 'running', startedAt: 1 }],
+  }
+  const { events, tell, next } = start({ services: { jobs, subagents: { listDescendants: async () => [], capacityOf: () => ({ running: 2, limit: 8 }) } } })
+  events.emit('subagent/start', { runId: 'r1', id: 'live', parentSessionId: 's', local: true })
+  events.emit('agent/assistant-stream', { agent: { session: { id: 'live' } }, frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: 'hello' } } })
+  events.emit('session/event', { id: 'live' }, { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'do it' }] } })
+  events.emit('subagent/start', { runId: 'r2', id: 'done', parentSessionId: 's', local: true })
+  events.emit('session/event', { id: 'done' }, { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'did it' }] } })
+  events.emit('subagent/end', { runId: 'r2', id: 'done', stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'final answer' }] })
+  const texts = rows => Object.fromEntries(rows.map(row => [row.key, row.texts]))
+
+  tell('work', { open: true, show: '', at: 'live' })
+  let board = await next('board')
+  assert.deepEqual(texts(board.rows).live, [['Task', 'do it'], ['Latest', 'hello']])
+  assert.deepEqual(texts(board.rows).done, [])
+  assert.deepEqual(texts(board.rows).j, [])
+
+  tell('work', { open: true, show: '', at: 'done' })
+  board = await next('board')
+  assert.deepEqual(texts(board.rows).live, [])
+  assert.deepEqual(texts(board.rows).done, [['Task', 'did it'], ['Result', 'final answer']])
+  assert.deepEqual(texts(board.rows).j, [])
+
+  tell('work', { open: true, show: '', at: 'j' })
+  board = await next('board')
+  assert.deepEqual(texts(board.rows).live, [])
+  assert.deepEqual(texts(board.rows).done, [])
+  assert.deepEqual(texts(board.rows).j, [['Command', 'sleep 9']])
+})
+
+test('only the selected schedule carries its prompt', async () => {
+  const plan = id => ({ id, title: id, prompt: `do ${id}`, status: 'active', scheduledAt: '2030-01-01T00:00:00Z', kind: 'at', target: { kind: 'session', sessionId: 's' }, involvedSessionIds: ['s'] })
+  const { events, tell, next } = start({ services: { schedule: { catalog: async () => [plan('one'), plan('two')] } } })
+  events.emit('schedule/changed')
+  await flush()
+  const prompts = async at => {
+    tell('work', { open: true, show: '', at })
+    return Object.fromEntries((await next('board')).rows.map(row => [row.key, row.texts]))
+  }
+  assert.deepEqual(await prompts('one'), { one: [['Prompt', 'do one']], two: [] })
+  assert.deepEqual(await prompts('two'), { one: [], two: [['Prompt', 'do two']] })
+  assert.deepEqual(await prompts(''), { one: [], two: [] })
 })
 
 test('a subagent that is opened while it writes shows each block, and stored thoughts keep their times', async () => {
