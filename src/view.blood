@@ -15,7 +15,7 @@ pub enum How { Shown, Queued, Steer, Command }
 
 /// The one surface that owns the keyboard and pointer for this frame.
 @derive(Copy, Eq, Show)
-pub enum Surface { Approval, Question, Paste, Help, Ask, Panel, Work, Setup, Review, List, Composer }
+pub enum Surface { Approval, Question, Paste, Help, Ask, Panel, Work, Setup, Mcp, Review, List, Composer }
 
 /// What the mouse is used for. `Scroll` is only the wheel, and with `Off` the terminal keeps it.
 @derive(Copy, Eq, Show)
@@ -115,6 +115,7 @@ pub struct App {
     crew: Crew
     board: Board
     setup: Setup
+    mcp: Mcp
     asked: Option<Asked>
     attached: Attachments
     whale: Whale
@@ -146,7 +147,7 @@ pub fn App.new(cwd: str) -> App {
         cwd: cwd.clone(), tokens_in: 0, tokens_out: 0, phase: .Ready, turn: .Idle, help: false,
         since: 0, act: Activity.new(), toast: .None, flash_until: 0, cycling: false, stepping: false, sent: [],
         facts: Facts.new(), session: "", model_window: 0, show_context: true, show_cache: true, theme: 0, colourless: false, saving: [], panel: .None, find: .None, compacting: false, next_permission: false, catalog_ask: .None,
-        asks: [], inquiries: [], list: Picker.new(), commands: [], commands_known: false, skills: [], skills_asked: false, skills_are: .Unread, doubted: "", sessions: [], listing: "", before: "", crew: Crew.new(), board: Board.new(), setup: Setup.new(), asked: .None, attached: Attachments.new(), whale: Whale.new(), review: Review.new(), voice: Voice.new(), help_top: 0, help_rows: 0, gone: "", pointer: .On, wheel_rows: 1, lists_crew: true, jobs: 0, schedules: 0, post: [], kid: .None, desks: [],
+        asks: [], inquiries: [], list: Picker.new(), commands: [], commands_known: false, skills: [], skills_asked: false, skills_are: .Unread, doubted: "", sessions: [], listing: "", before: "", crew: Crew.new(), board: Board.new(), setup: Setup.new(), mcp: Mcp.new(), asked: .None, attached: Attachments.new(), whale: Whale.new(), review: Review.new(), voice: Voice.new(), help_top: 0, help_rows: 0, gone: "", pointer: .On, wheel_rows: 1, lists_crew: true, jobs: 0, schedules: 0, post: [], kid: .None, desks: [],
     }
 }
 
@@ -185,6 +186,7 @@ pub fn App.surface(app: App) -> Surface {
     if app.panel.is_some() { return .Panel }
     if app.board.up { return .Work }
     if app.setup.up { return .Setup }
+    if app.mcp.up { return .Mcp }
     if app.reviews() { return .Review }
     if app.list.kind != .Closed { return .List }
     .Composer
@@ -339,7 +341,7 @@ pub fn App.draw(mut app: App, mut g: terminal.Grid, now: u64) {
     if staged > 0 { app.draw_staged(mut g, area + 1) }
     if spoken > 0 { app.voice.draw(mut g, area + staged + 1) }
     if bar > staged + spoken && app.find is .Some(f) { f.draw(mut g, mut spots, area + bar, app.surface() == .Composer) }
-    if app.asks.len() + app.inquiries.len() == 0 { app.draw_board(mut g, mut spots, now); app.draw_setup(mut g, mut spots, now); app.draw_review(mut g, mut spots); app.draw_asked(mut g, mut spots, now) }
+    if app.asks.len() + app.inquiries.len() == 0 { app.draw_board(mut g, mut spots, now); app.draw_setup(mut g, mut spots, now); app.draw_mcp(mut g, mut spots, now); app.draw_review(mut g, mut spots); app.draw_asked(mut g, mut spots, now) }
     if app.surface() == .Paste { app.pastes[0].draw(mut g, mut spots) }
     // An approval or question is never hidden behind shortcuts.
     if app.help && app.asks.len() == 0 && app.inquiries.len() == 0 { app.draw_help(mut g, mut spots) }
@@ -389,7 +391,7 @@ priv fn App.draw_queue(app: App, mut g: terminal.Grid, total: u64, rows: u64, y:
 }
 
 /// Keys go to the draft.
-priv fn App.typing(app: App) -> bool { !app.crew.focused && !app.help && app.find.is_none() && app.pastes.len() == 0 && app.panel.is_none() && !app.board.up && !app.setup.up && (app.list.kind == .Closed || app.list.kind.completes()) }
+priv fn App.typing(app: App) -> bool { !app.crew.focused && !app.help && app.find.is_none() && app.pastes.len() == 0 && app.panel.is_none() && !app.board.up && !app.setup.up && !app.mcp.up && (app.list.kind == .Closed || app.list.kind.completes()) }
 
 /// With this many columns and the mode's own, there is room for it in the composer's border.
 priv const LABEL_COLS: u64 = 19

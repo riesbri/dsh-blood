@@ -67,6 +67,7 @@ pub fn App.next_tick(app: App, now: u64) -> u64 {
     due = earlier(due, earlier(app.board.tick(now), app.asked_tick(now)))
     due = earlier(due, app.voice.due())
     if app.setup.up && !app.setup.known { due = earlier(due, next_step(app.setup.since, now, SPIN_NS)) }
+    if app.mcp.up && !app.mcp.known { due = earlier(due, next_step(app.mcp.since, now, SPIN_NS)) }
     if app.asks.len() + app.inquiries.len() > 0 { return due }
     if app.connecting() || (app.working() && app.phase == .Ready) { due = earlier(due, next_step(app.since, now, SHIMMER_NS)) }
     due

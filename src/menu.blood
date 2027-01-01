@@ -2,7 +2,7 @@
 namespace dshblood
 
 /// Commands of Harness's are shown only if it has them.
-priv const MENU: [(str, str); 41] = [
+priv const MENU: [(str, str); 42] = [
     ("/model", "Choose the model (/model provider/model [effort])"),
     ("/sessions", "Reopen past sessions or search them (/sessions <query>)"),
     ("/new", "Start a new Harness session"),
@@ -42,6 +42,7 @@ priv const MENU: [(str, str); 41] = [
     ("/providers", "Add, sign in to or remove model providers"),
     ("/settings", "Search and edit reviewed Harness settings"),
     ("/update-catalog", "Update Pi AI for the next launch (check or roll back)"),
+    ("/mcp", "Inspect MCP servers; add one with /mcp add <name> ..."),
     ("/quit", "Exit dshblood"),
     ("/exit", "Exit dshblood"),
 ]

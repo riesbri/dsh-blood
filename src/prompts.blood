@@ -370,7 +370,7 @@ pub fn App.take_command(mut app: App) {
 /// Takes a command from the draft, and remembers it.
 pub fn App.send_command(mut app: App, text: str) {
     app.take_command()
-    if text != "/quit" && text != "/exit" { app.history.sent(Prompt.typed(text)) }
+    if text != "/quit" && text != "/exit" { app.history.sent(Prompt.typed(mcp_history_text(text))) }
 }
 
 /// Esc on the menu.

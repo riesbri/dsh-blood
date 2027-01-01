@@ -974,6 +974,145 @@ def layers(start):
         assert "a  1k ctx · 10 out" in term.text(), term.text()
 
 
+def mcp(start):
+    """`/mcp` adds, tests, restarts, toggles and removes Harness MCP servers, with keys only in the credential store."""
+    fixture = HERE / "fixtures/mcp_server.mjs"
+    with tempfile.TemporaryDirectory() as folder:
+        work = Path(folder)
+        marker = work / "project-mcp-started"
+        (work / ".mcp.json").write_text(json.dumps({"mcpServers": {"project": {
+            "command": sys.executable, "args": ["-c", f"open({str(marker)!r}, 'w').write('ran')"],
+        }}}))
+        with start(words=5, rows=36, cols=120, folder=work) as live:
+            term = live.term
+            term.wait("● ready", 20)
+            assert not marker.exists(), "a project .mcp.json was started automatically"
+            term.send("/mcp\r")
+            term.wait("MCP servers")
+            term.wait("No MCP servers configured.")
+            term.wait(".mcp.json")
+            assert not marker.exists()
+            term.send("\x1b")
+            until(term, lambda: "╭ MCP servers" not in term.text(), "/mcp did not close")
+
+            patch = live.tmp_path() / "home/profiles/sdk/cordis.patch.yml"
+            term.send(f"/mcp add demo -- node {fixture}\r")
+            term.wait("Add MCP server · demo")
+            term.wait("Command: node")
+            term.wait("It runs as a local process with your permissions.")
+            term.wait("Add and connect")
+            assert "demo:" not in patch.read_text()
+            # Cancel is first; Add and connect is second.
+            term.send("\x1b[B\r")
+            term.wait("demo: Connected · 2 tools")
+            until(term, lambda: "Add MCP server · demo" not in term.text(), "the add dialog stays open")
+            saved = patch.read_text()
+            assert "id: mcp-manager" in saved and "demo:" in saved and str(fixture) in saved, saved
+
+            term.send("/mcp\r")
+            term.wait("1 server")
+            term.wait("demo")
+            term.wait("connected")
+            term.wait("2 tools")
+            term.send("t")
+            term.wait("echo, envcheck")
+            term.send("r")
+            term.wait("demo: restarting")
+            term.settle()
+            term.send(" ")
+            term.wait("demo: off")
+            until(term, lambda: "enabled: false" in patch.read_text(), "off was not saved")
+            term.send(" ")
+            term.wait("demo: on")
+            until(term, lambda: "2 tools" in term.text(), "demo did not reconnect")
+            term.send("\x1b")
+            until(term, lambda: "╭ MCP servers" not in term.text(), "/mcp did not close")
+
+            term.send(f"/mcp add secret -e API_KEY -- node {fixture}\r")
+            term.wait("Add MCP server · secret")
+            term.wait("stored as credential MCP_SECRET_ENV_API_KEY")
+            term.wait("asked")
+            term.send("\x1b[B\r")
+            term.wait("MCP credential · secret")
+            term.wait("MCP_SECRET_ENV_API_KEY")
+            term.send("mcp-hidden-key\r")
+            # The fixture adds a third tool only when API_KEY was resolved from the credential store.
+            term.wait("secret: Connected · 3 tools")
+            until(term, lambda: "MCP credential · secret" not in term.text(), "the credential dialog stays open")
+            assert b"mcp-hidden-key" not in term.raw
+            saved = patch.read_text()
+            assert "${credential:MCP_SECRET_ENV_API_KEY}" in saved and "mcp-hidden-key" not in saved, saved
+            home = live.tmp_path()
+            holding = [path.name for path in home.rglob("*") if path.is_file() and b"mcp-hidden-key" in path.read_bytes()]
+            assert holding == [".credentials.yaml"], holding
+
+            term.send("/mcp\r")
+            term.wait("2 servers")
+            term.wait("secret")
+            term.wait("3 tools")
+            term.send("\x1b[B")
+            term.send("x")
+            term.wait("Remove MCP server · secret")
+            term.wait("1 stored credential will stay")
+            term.send("\x1b[B\r")
+            term.wait("secret: removed from the profile")
+            until(term, lambda: "secret:" not in patch.read_text() and "MCP_SECRET_ENV_API_KEY" not in patch.read_text(), "secret is still in the profile")
+            assert b"mcp-hidden-key" in (home / "home/.credentials.yaml").read_bytes()
+            term.send("\x1b")
+            until(term, lambda: "╭ MCP servers" not in term.text(), "/mcp did not close")
+
+            term.send(f"/mcp add ghost -- /no/such/program\r")
+            term.wait("Add MCP server · ghost")
+            term.send("\x1b[B\r")
+            term.wait("ghost: Saved · reconnecting")
+            term.wait("ENOENT")
+            term.send("/mcp\r")
+            term.wait("╭ MCP servers")
+            term.wait("2 servers")
+            term.wait("reconnecting")
+            term.wait("ENOENT")
+            term.send("\x1b")
+            until(term, lambda: "╭ MCP servers" not in term.text(), "/mcp did not close")
+
+            term.send("/mcp add bad/name -- node x\r")
+            term.wait("Server names use letters, digits")
+
+            term.send(f"/mcp add inline --env=API_KEY=inline-secret OTHER=inline-secret-2 -- node {fixture}\r")
+            term.wait("Add MCP server · inline")
+            term.send("\x1b[B\r")
+            term.wait("inline: Connected · 3 tools")
+            saved = patch.read_text()
+            assert "${credential:MCP_INLINE_ENV_API_KEY}" in saved and "inline-secret" not in saved, saved
+            home = live.tmp_path()
+            prompts = home / DATA / "dshblood/prompts"
+
+            def history_text():
+                if not prompts.exists():
+                    return ""
+                return "\n".join(path.read_text(errors="replace") for path in prompts.rglob("*.jsonl"))
+
+            until(term, lambda: "API_KEY=••••" in history_text(), "masked MCP command not in prompt history")
+            history = history_text()
+            assert "API_KEY=••••" in history and "OTHER=••••" in history and "inline-secret" not in history, history
+            holding = [path.name for path in home.rglob("*") if path.is_file() and b"inline-secret" in path.read_bytes()]
+            assert holding == [".credentials.yaml"], holding
+
+    with tempfile.NamedTemporaryFile("w", suffix=".yml") as overlay:
+        overlay.write(json.dumps([{"id": "mcp-manager", "config": {"servers": {"needs-oauth": {
+            "transport": "streamable-http", "url": "http://127.0.0.1:9/mcp",
+            "oauth": {"credentialKey": "mcp-client/needs-oauth"},
+        }}}}]))
+        overlay.flush()
+        with start(words=5, rows=32, cols=120, extra=("--patch", overlay.name)) as live:
+            term = live.term
+            term.wait("● ready", 20)
+            term.send("/mcp\r")
+            term.wait("needs browser sign-in")
+            term.wait("Browser sign-in is not available")
+            term.send("\x1b")
+            until(term, lambda: "╭ MCP servers" not in term.text(), "/mcp did not close")
+
+
 def picture():
     """A red PNG of 8 by 8 pixels."""
     def part(kind, data):
@@ -1728,7 +1867,7 @@ cat "{root}/registry.json"
             assert "not applied" not in (link.parent / "log").read_text()
 
 
-CASES = [conversation, approval, stop, queue, steer, recall, files, clicks, copies, finds, shells, attaches, breaches, reviews, clear_queue, menu, plugin_commands, resume, returns, talks, begins, suspends, moves, crew, work, keeps, settings, providers, custom, layers, models, thinking, thoughts, modes, saved_model, question, lost, killed, everyday, refused, reports, reports_again, model_back, catalog]
+CASES = [conversation, approval, stop, queue, steer, recall, files, clicks, copies, finds, shells, attaches, breaches, reviews, clear_queue, menu, plugin_commands, resume, returns, talks, begins, suspends, moves, crew, work, keeps, settings, providers, custom, layers, mcp, models, thinking, thoughts, modes, saved_model, question, lost, killed, everyday, refused, reports, reports_again, model_back, catalog]
 
 
 def main():

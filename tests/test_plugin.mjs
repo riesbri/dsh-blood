@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { apply } from '../src/plugin.mjs'
@@ -20,7 +20,7 @@ const SCHEMA = { uid: 0, refs: {
   6: { type: 'array', inner: 7 }, 7: { type: 'object', dict: { id: 5 } }, 8: { type: 'string', meta: { role: 'credential-ref' } },
 } }
 
-const start = ({ inherited, providers = inherited ? undefined : {}, keys = {}, services = {}, declared = true, agents = new Map() } = {}) => {
+const start = ({ inherited, providers = inherited ? undefined : {}, keys = {}, services = {}, declared = true, agents = new Map(), mcp } = {}) => {
   const socket = Object.assign(new EventEmitter(), { destroyed: false, said: [], write(line) { this.said.push(JSON.parse(line)); this.emit('said') } })
   const events = new EventEmitter()
   // As in Harness: what the user has of `providers` replaces all that is inherited, and only `value` has the defaults filled in.
@@ -32,26 +32,39 @@ const start = ({ inherited, providers = inherited ? undefined : {}, keys = {}, s
       return all
     },
   }
+  // As in Harness: the MCP manager's servers are configured through its own settings namespace.
+  const mcpSection = mcp && {
+    ns: 'mcp-manager', schema: {}, user: { servers: mcp.user ?? mcp.servers ?? {} }, base: { servers: mcp.base ?? {} }, revision: mcp.revision ?? 1,
+    get value() { return { servers: structuredClone({ ...this.base.servers, ...this.user.servers }) } },
+  }
   const world = { section, keys, sent: [], failing: false, outside: {}, unreadable: false }
+  if (mcpSection) world.mcpSection = mcpSection
   const hidden = value => JSON.parse(JSON.stringify(value, (key, one) => key === 'token' ? '[redacted]' : one))
+  const sections = () => [section, ...mcpSection ? [mcpSection] : []]
+  const projected = (one, redactSecrets) => ({ ...one, ...Object.fromEntries(['value', 'user', 'base'].map(key => [key, (redactSecrets ? hidden : structuredClone)(one[key])])) })
   const all = {
     sdkSessionActivation: {},
     settings: {
-      describe: ({ redactSecrets } = {}) => [{ ...section, ...Object.fromEntries(['value', 'user', 'base'].map(one => [one, (redactSecrets ? hidden : structuredClone)(section[one])])) }],
+      describe: ({ redactSecrets } = {}) => sections().map(one => projected(one, redactSecrets)),
       mutate: async (ns, ops, revision) => {
-        if (revision !== section.revision) throw Object.assign(new Error('changed since'), { code: 'SETTINGS_CONFLICT' })
-        const next = structuredClone({ ...section.base, ...section.user })
+        world.whenMutating?.(ns, ops)
+        const target = ns === 'mcp-manager' ? mcpSection : ns === section.ns ? section : undefined
+        if (!target) throw new Error(`No configurable plugin entry "${ns}"`)
+        if (revision !== target.revision) throw Object.assign(new Error('changed since'), { code: 'SETTINGS_CONFLICT' })
+        const next = ns === 'mcp-manager'
+          ? { servers: structuredClone({ ...target.base.servers, ...target.user.servers }) }
+          : structuredClone({ ...target.base, ...target.user })
         for (const { op, path, value } of ops) {
           const last = path.at(-1)
           const place = path.slice(0, -1).reduce((at, one) => at[one] ??= {}, next)
           if (op === 'set') place[last] = value
           else if (Array.isArray(place)) place.splice(Number(last), 1)
           // As Harness does: what is inherited there comes back.
-          else if (path.reduce((at, one) => at?.[one], section.base) !== undefined) place[last] = path.reduce((at, one) => at[one], section.base)
+          else if (path.reduce((at, one) => at?.[one], target.base) !== undefined) place[last] = path.reduce((at, one) => at[one], target.base)
           else delete place[last]
         }
-        section.user = next
-        section.revision += 1
+        target.user = next
+        target.revision += 1
       },
     },
     credentials: {
@@ -1552,4 +1565,493 @@ test('nothing is listed ahead once the user has listed the sessions', async t =>
   tell('sessions', {})
   t.mock.timers.tick(5000)
   assert.equal(listings, 1)
+})
+
+// MCP: a fake `mcpManager` whose servers are the `mcp-manager` settings section, as in Harness.
+const startMcp = ({
+  servers = {}, base = {}, keys = {}, registered = [], probe, restart, services = {},
+  statusFor = (name, entry) => entry?.enabled === false ? { state: 'disabled' } : { state: 'connected', toolCount: entry ? 2 : 1 },
+} = {}) => {
+  const calls = { probe: [], restart: [] }
+  const pushed = new Map()
+  const manager = {
+    list: () => {
+      const section = harness.world.mcpSection
+      const entries = { ...section.base.servers, ...section.user.servers }
+      return [...new Set([...Object.keys(entries), ...registered])].map(name => ({
+        name, configured: true, status: pushed.get(name) ?? statusFor(name, entries[name]),
+      }))
+    },
+    probe: async name => {
+      calls.probe.push(name)
+      if (typeof probe === 'function') {
+        const value = await probe(name)
+        if (value instanceof Error) throw value
+        return value
+      }
+      return { ok: true, serverInfo: { name: 'probe', version: '1.0.0' }, toolNames: ['echo', 'add'], truncated: false, durationMs: 11, closeConfirmed: true }
+    },
+    restart: async name => {
+      calls.restart.push(name)
+      if (typeof restart === 'function') await restart(name)
+    },
+  }
+  const harness = start({ mcp: { user: servers, base }, keys, services: { mcpManager: manager, ...services } })
+  harness.events.on('mcp-manager/status', (name, status) => pushed.set(name, status))
+  return Object.assign(harness, { calls, manager })
+}
+
+test('/mcp lists status, tools, last errors and what can be done', async () => {
+  const { tell, next } = startMcp({
+    servers: {
+      demo: { transport: 'stdio', command: 'node', args: ['srv.mjs'] },
+      off: { transport: 'stdio', command: 'node', enabled: false },
+      bad: { transport: 'stdio', command: '/no/such' },
+      oauth: { transport: 'streamable-http', url: 'https://example.com/mcp', oauth: { credentialKey: 'mcp-client/oauth' } },
+    },
+    base: { inherited: { transport: 'stdio', command: 'old' } },
+    registered: ['plugin'],
+    statusFor: (name, entry) => {
+      if (name === 'bad') return { state: 'reconnecting', attempt: 2, maxAttempts: 10, nextRetryAtMs: 0, lastError: 'mcp-client(bad): startup: Error: spawn /no/such ENOENT \u001b]52;c;x\u0007' }
+      if (name === 'oauth') return { state: 'waiting-authorization', reason: 'missing', lastError: 'MCP OAuth requires authorization: missing' }
+      if (name === 'off' || entry?.enabled === false) return { state: 'disabled' }
+      return { state: 'connected', toolCount: name === 'demo' ? 2 : 1 }
+    },
+  })
+  tell('mcp', { open: true })
+  const { rows } = await next('mcp')
+  const row = name => rows.find(one => one.name === name)
+  assert.deepEqual([row('demo').state, row('demo').status, row('demo').tools, row('demo').error], ['connected', 'connected', 2, ''])
+  assert.equal(row('demo').canToggle, true)
+  assert.equal(row('demo').canRemove, true)
+  assert.deepEqual([row('off').state, row('off').status, row('off').tools], ['disabled', 'off', undefined])
+  assert.deepEqual([row('bad').state, row('bad').status], ['reconnecting', 'reconnecting 2/10'])
+  assert.match(row('bad').error, /ENOENT/)
+  assert.ok(!row('bad').error.includes('\u001b') && !row('bad').error.includes('\u0007'))
+  assert.deepEqual([row('oauth').state, row('oauth').status], ['waiting-authorization', 'needs browser sign-in'])
+  assert.match(row('oauth').hint, /Browser sign-in is not available/)
+  assert.deepEqual([row('plugin').canToggle, row('plugin').canRemove], [false, false])
+  assert.match(row('plugin').why, /Registered by a plugin/)
+  assert.deepEqual([row('inherited').canToggle, row('inherited').canRemove], [true, false])
+  assert.match(row('inherited').why, /inherited configuration layer/)
+})
+
+test('/mcp pushes updates only while the panel is open', async () => {
+  const { events, world, tell, next, socket } = startMcp({ servers: { demo: { transport: 'stdio', command: 'node' } } })
+  tell('mcp', { open: true })
+  await next('mcp')
+  events.emit('mcp-manager/status', 'demo', { state: 'reconnecting', attempt: 1, maxAttempts: 10, nextRetryAtMs: 0, lastError: 'gone' })
+  const { rows } = await next('mcp')
+  assert.deepEqual([rows[0].state, rows[0].status, rows[0].error], ['reconnecting', 'reconnecting 1/10', 'gone'])
+  world.mcpSection.user.servers.extra = { transport: 'stdio', command: 'other' }
+  events.emit('settings/document-updated', 'mcp-manager', 2)
+  await next('mcp')
+  tell('mcp', { open: false })
+  await settle()
+  socket.said.length = 0
+  events.emit('mcp-manager/status', 'demo', { state: 'connected', toolCount: 3 })
+  await new Promise(done => setTimeout(done, 150))
+  assert.equal(socket.said.some(one => one.method === 'live/mcp'), false)
+})
+
+test('/mcp add stores keys in Harness\'s store and only references in the profile', async () => {
+  const { world, tell, next, question, socket } = startMcp()
+  tell('mcp', { add: 'github -e GITHUB_TOKEN=gh-secret -- npx -y server' })
+  const ask = await question()
+  assert.match(ask.title, /Add MCP server · github/)
+  assert.match(ask.text, /Command: npx -y server/)
+  assert.match(ask.text, /Environment GITHUB_TOKEN: stored as credential MCP_GITHUB_ENV_GITHUB_TOKEN/)
+  assert.ok(!ask.text.includes('gh-secret'))
+  assert.deepEqual(ask.options.map(one => one.id), ['', 'add'])
+  // Nothing is written before the answer.
+  assert.deepEqual(world.mcpSection.user.servers, {})
+  tell('answer', { id: ask.id, value: 'add' })
+  assert.equal((await next('said')).text, 'github: Connected · 2 tools')
+  assert.deepEqual(world.keys, { MCP_GITHUB_ENV_GITHUB_TOKEN: 'gh-secret' })
+  assert.deepEqual(world.mcpSection.user.servers.github, {
+    transport: 'stdio', command: 'npx', args: ['-y', 'server'], env: { GITHUB_TOKEN: '${credential:MCP_GITHUB_ENV_GITHUB_TOKEN}' },
+  })
+  assert.ok(!JSON.stringify(world.mcpSection.user).includes('gh-secret'))
+  assert.equal(socket.said.some(one => one.method === 'live/ask' && one.params.gone === true), true)
+})
+
+test('/mcp add quotes the command, confirms first, and keeps HTTP headers as credentials', async () => {
+  const { world, tell, next, question } = startMcp()
+  tell('mcp', { add: 'bloodline -- "/Applications/My App/Bloodline" mcp' })
+  const ask = await question()
+  assert.match(ask.text, /Command: '\/Applications\/My App\/Bloodline' mcp/)
+  assert.match(ask.text, /local process/)
+  tell('answer', { id: ask.id, value: '' })
+  assert.equal((await next('said')).text, 'MCP server not added.')
+  assert.deepEqual(world.mcpSection.user.servers, {})
+  tell('mcp', { add: 'docs https://example.com/mcp --header "Authorization: Bearer tok-123"' })
+  const http = await question()
+  assert.match(http.text, /URL: https:\/\/example\.com\/mcp/)
+  assert.match(http.text, /Header Authorization: stored as credential MCP_DOCS_HEADER_AUTHORIZATION/)
+  assert.ok(!http.text.includes('tok-123'))
+  tell('answer', { id: http.id, value: 'add' })
+  assert.equal((await next('said')).text, 'docs: Connected · 2 tools')
+  assert.deepEqual(world.keys, { MCP_DOCS_HEADER_AUTHORIZATION: 'Bearer tok-123' })
+  assert.deepEqual(world.mcpSection.user.servers.docs, {
+    transport: 'streamable-http', url: 'https://example.com/mcp', headers: { Authorization: '${credential:MCP_DOCS_HEADER_AUTHORIZATION}' },
+  })
+  assert.ok(!JSON.stringify(world.mcpSection.user).includes('tok-123'))
+})
+
+test('/mcp add refuses bad arguments, duplicates and names that collide with stored refs', async () => {
+  const { world, tell, next, socket } = startMcp({
+    servers: { taken: { transport: 'stdio', command: 'node', env: { TOKEN: '${credential:MCP_OTHER_ENV_TOKEN}' } } },
+  })
+  for (const bad of [
+    '', 'bad/name -- node x', 'only-name', 'foo --', 'foo --transport sse -- node x', 'foo --transport http -- node x',
+    'foo --bogus x -- node', 'foo https://user:pass@example.com/mcp', 'foo -e =value -- node x', 'foo -e 1BAD=x -- node x',
+    'foo --header "Bad Header: x" -- node x',
+    'foo -e MIXED=x${credential:FOO} -- node x', 'foo https://example.com/mcp -e KEY=x', 'foo --header "X-A: y" -- node x',
+    'foo -s project -- node x',
+    'foo https://example.com/mcp extra', 'foo --scope project -- node x', 'foo --client-secret x -- node x', 'taken -- node x',
+  ]) {
+    socket.said.length = 0
+    tell('mcp', { add: bad })
+    const { text } = await next('said')
+    assert.ok(text.length > 0)
+    assert.equal(socket.said.some(one => one.method === 'live/ask' && !one.params.gone), false, bad)
+  }
+  assert.deepEqual(world.mcpSection.user.servers, { taken: { transport: 'stdio', command: 'node', env: { TOKEN: '${credential:MCP_OTHER_ENV_TOKEN}' } } })
+  // A ref another server already uses is not overwritten; the new one gets a suffix.
+  tell('mcp', { add: 'other -e TOKEN=fresh -- node x' })
+  tell('answer', { id: (await next('ask', one => !one.gone)).id, value: 'add' })
+  await next('said')
+  assert.equal(world.keys.MCP_OTHER_ENV_TOKEN, undefined)
+  assert.equal(world.keys.MCP_OTHER_ENV_TOKEN_2, 'fresh')
+  assert.deepEqual(world.mcpSection.user.servers.other.env, { TOKEN: '${credential:MCP_OTHER_ENV_TOKEN_2}' })
+})
+
+test('/mcp add can ask for keys privately, keeping them out of the questions and the profile', async () => {
+  const { world, tell, next, question } = startMcp()
+  tell('mcp', { add: 'private -e API_KEY -- node srv' })
+  const confirm = await question()
+  assert.match(confirm.text, /Environment API_KEY: stored as credential MCP_PRIVATE_ENV_API_KEY · asked privately next/)
+  assert.ok(!confirm.text.includes('very-secret'))
+  tell('answer', { id: confirm.id, value: 'add' })
+  const key = await next('ask', one => !one.gone && one.secret === true)
+  assert.match(key.text, /MCP_PRIVATE_ENV_API_KEY/)
+  tell('answer', { id: key.id, value: 'very-secret' })
+  assert.equal((await next('said')).text, 'private: Connected · 2 tools')
+  assert.deepEqual(world.keys, { MCP_PRIVATE_ENV_API_KEY: 'very-secret' })
+  assert.deepEqual(world.mcpSection.user.servers.private, {
+    transport: 'stdio', command: 'node', args: ['srv'], env: { API_KEY: '${credential:MCP_PRIVATE_ENV_API_KEY}' },
+  })
+  assert.ok(!JSON.stringify(world.mcpSection.user).includes('very-secret'))
+  tell('mcp', { add: 'docs https://example.com/mcp --header Authorization' })
+  const http = await question()
+  assert.match(http.text, /Header Authorization: stored as credential MCP_DOCS_HEADER_AUTHORIZATION · asked privately next/)
+  tell('answer', { id: http.id, value: 'add' })
+  const header = await next('ask', one => !one.gone && one.secret === true)
+  assert.match(header.text, /MCP_DOCS_HEADER_AUTHORIZATION/)
+  tell('answer', { id: header.id, value: 'Bearer header-secret' })
+  assert.equal((await next('said')).text, 'docs: Connected · 2 tools')
+  assert.deepEqual(world.keys.MCP_DOCS_HEADER_AUTHORIZATION, 'Bearer header-secret')
+  assert.deepEqual(world.mcpSection.user.servers.docs, {
+    transport: 'streamable-http', url: 'https://example.com/mcp', headers: { Authorization: '${credential:MCP_DOCS_HEADER_AUTHORIZATION}' },
+  })
+  // Cancelling the private question writes nothing.
+  tell('mcp', { add: 'cancel -e TOKEN -- node srv' })
+  tell('answer', { id: (await question()).id, value: 'add' })
+  const cancelled = await next('ask', one => !one.gone && one.secret === true)
+  tell('answer', { id: cancelled.id })
+  assert.match((await next('said')).text, /cancel: not added · no value was given for TOKEN/)
+  assert.equal(world.mcpSection.user.servers.cancel, undefined)
+  assert.equal(world.keys.MCP_CANCEL_ENV_TOKEN, undefined)
+  // History keeps a mask, so recalling it asks again instead of using the bullets.
+  tell('mcp', { add: 'masked -e API_KEY=•••• -- node srv' })
+  const masked = await question()
+  assert.match(masked.text, /Environment API_KEY: stored as credential MCP_MASKED_ENV_API_KEY · asked privately next/)
+  tell('answer', { id: masked.id, value: 'add' })
+  const maskedAsk = await next('ask', one => !one.gone && one.secret === true)
+  tell('answer', { id: maskedAsk.id, value: 'real-secret' })
+  assert.equal((await next('said')).text, 'masked: Connected · 2 tools')
+  assert.equal(world.keys.MCP_MASKED_ENV_API_KEY, 'real-secret')
+  tell('mcp', { add: 'hmasked https://example.com/mcp --header "Authorization: ••••"' })
+  const hMasked = await question()
+  assert.match(hMasked.text, /Header Authorization: stored as credential MCP_HMASKED_HEADER_AUTHORIZATION · asked privately next/)
+  tell('answer', { id: hMasked.id, value: 'add' })
+  const hAsk = await next('ask', one => !one.gone && one.secret === true)
+  tell('answer', { id: hAsk.id, value: 'Bearer real-header' })
+  assert.equal((await next('said')).text, 'hmasked: Connected · 2 tools')
+  assert.equal(world.keys.MCP_HMASKED_HEADER_AUTHORIZATION, 'Bearer real-header')
+})
+
+test('/mcp add keeps explicit credential templates as references, and closes on Esc', async () => {
+  const { world, tell, next, question, socket } = startMcp()
+  tell('mcp', { add: 'github -e GITHUB_TOKEN=${credential:SHARED} -- npx -y srv' })
+  let ask = await question()
+  assert.match(ask.text, /Environment GITHUB_TOKEN: \$\{credential:SHARED\}/)
+  tell('answer', { id: ask.id, value: 'add' })
+  assert.equal((await next('said')).text, 'github: Connected · 2 tools')
+  assert.deepEqual(world.keys, {})
+  assert.deepEqual(world.mcpSection.user.servers.github.env, { GITHUB_TOKEN: '${credential:SHARED}' })
+  tell('mcp', { add: 'docs https://example.com/mcp --header "Authorization: Bearer ${credential:SHARED}"' })
+  ask = await question()
+  assert.match(ask.text, /Header Authorization: Bearer \$\{credential:SHARED\}/)
+  tell('answer', { id: ask.id, value: 'add' })
+  assert.equal((await next('said')).text, 'docs: Connected · 2 tools')
+  assert.deepEqual(world.keys, {})
+  assert.deepEqual(world.mcpSection.user.servers.docs.headers, { Authorization: 'Bearer ${credential:SHARED}' })
+  // Esc on the confirmation closes the waiting dialog and writes nothing.
+  tell('mcp', { add: 'esc -- node srv' })
+  ask = await question()
+  tell('answer', { id: ask.id })
+  assert.equal((await next('said')).text, 'MCP server not added.')
+  assert.equal(socket.said.some(one => one.method === 'live/ask' && one.params.gone === true && one.params.id === ask.id), true)
+  assert.equal(world.mcpSection.user.servers.esc, undefined)
+})
+
+test('/mcp add accepts -s user and expands ~ in commands and arguments', async () => {
+  const { world, tell, next, question } = startMcp()
+  const home = homedir()
+  tell('mcp', { add: 'scoped -s user -- ~/bin/server ~/data.json' })
+  const ask = await question()
+  assert.ok(ask.text.includes(`Command: ${join(home, 'bin/server')} ${join(home, 'data.json')}`), ask.text)
+  tell('answer', { id: ask.id, value: 'add' })
+  assert.equal((await next('said')).text, 'scoped: Connected · 2 tools')
+  assert.deepEqual(world.mcpSection.user.servers.scoped, {
+    transport: 'stdio', command: join(home, 'bin/server'), args: [join(home, 'data.json')],
+  })
+})
+
+test('/mcp add takes several values after one -e, and values joined to the option', async () => {
+  const { world, tell, next, question } = startMcp()
+  tell('mcp', { add: 'many -e A=one-secret B=two-secret -eC=three-secret -- node srv' })
+  const ask = await question()
+  assert.ok(!ask.text.includes('secret'), ask.text)
+  tell('answer', { id: ask.id, value: 'add' })
+  assert.equal((await next('said')).text, 'many: Connected · 2 tools')
+  assert.deepEqual([world.keys.MCP_MANY_ENV_A, world.keys.MCP_MANY_ENV_B, world.keys.MCP_MANY_ENV_C], ['one-secret', 'two-secret', 'three-secret'])
+  tell('mcp', { add: 'bad --key=four-secret -- node srv' })
+  assert.match((await next('said')).text, /^Unknown option --key ·/)
+})
+
+test('/mcp says that a header key was refused instead of asking for a browser', async () => {
+  const lastError = 'SdkHttpError: HTTP 401 Unauthorized'
+  const { tell, next } = startMcp({
+    servers: {
+      keyed: { transport: 'streamable-http', url: 'https://example.com/mcp', headers: { Authorization: '${credential:K}' } },
+      local: { transport: 'stdio', command: 'node' },
+    },
+    statusFor: () => ({ state: 'reconnecting', attempt: 2, maxAttempts: 10, nextRetryAtMs: 0, lastError }),
+    probe: async () => ({ ok: false, stage: 'connect', message: lastError, durationMs: 5, closeConfirmed: true }),
+  })
+  tell('mcp', { open: true })
+  const { rows } = await next('mcp')
+  const [keyed, local] = ['keyed', 'local'].map(name => rows.find(one => one.name === name))
+  assert.equal(keyed.status, 'key refused · reconnecting 2/10')
+  assert.match(keyed.hint, /refused the header credential/)
+  assert.deepEqual([local.state, local.status, local.hint], ['reconnecting', 'reconnecting 2/10', ''])
+  tell('mcp', { act: 'test', name: 'keyed' })
+  const { notice } = await next('mcp', one => one.done === true)
+  assert.match(notice, /refused the header credential/)
+  assert.doesNotMatch(notice, /Browser/)
+})
+
+test('/mcp remove keeps a server that was replaced while it asked', async () => {
+  const { world, tell, next, question } = startMcp({ servers: { demo: { transport: 'stdio', command: 'original' }, other: { transport: 'stdio', command: 'x' } } })
+  tell('mcp', { open: true })
+  const remove = async meanwhile => {
+    tell('mcp', { act: 'remove', name: 'demo' })
+    const ask = await question()
+    assert.equal(ask.exact, true)
+    meanwhile()
+    world.mcpSection.revision += 1
+    tell('answer', { id: ask.id, value: 'remove' })
+    return next('mcp', one => one.done === true)
+  }
+  const kept = await remove(() => { world.mcpSection.user.servers.demo = { transport: 'stdio', command: 'replacement' } })
+  assert.equal(kept.bad, true)
+  assert.match(kept.notice, /changed elsewhere meanwhile, so it was kept/)
+  assert.equal(world.mcpSection.user.servers.demo.command, 'replacement')
+  // A change to another server is no reason to keep it.
+  assert.match((await remove(() => { world.mcpSection.user.servers.other.command = 'y' })).notice, /removed from the profile/)
+  assert.deepEqual(Object.keys(world.mcpSection.user.servers), ['other'])
+})
+
+test('/mcp add names the credentials it could not take back', async () => {
+  for (const stuck of [true, false]) {
+    const { world, tell, next, question } = startMcp()
+    world.whenMutating = () => { throw new Error('disk full') }
+    world.whenUnset = () => { if (stuck) { world.keys.MCP_DEMO_ENV_TOKEN = 'top-secret'; throw new Error('locked top-secret') } }
+    tell('mcp', { add: 'demo -e TOKEN=top-secret -- node srv' })
+    tell('answer', { id: (await question()).id, value: 'add' })
+    const { text } = await next('said')
+    assert.match(text, /^demo: not added · .*disk full/)
+    assert.equal(text.includes('could not take back MCP_DEMO_ENV_TOKEN'), stuck)
+    assert.ok(!text.includes('top-secret'))
+    assert.equal('MCP_DEMO_ENV_TOKEN' in world.keys, stuck)
+  }
+})
+
+test('/mcp takes only a header that says who asks for a key', async () => {
+  const names = { Accept: false, 'X-Author': false, 'X-Region': false, Authorization: true, 'X-Api-Key': true, Cookie: true, 'X-Auth-Token': true, 'api-key': true }
+  const { tell, next } = startMcp({
+    servers: Object.fromEntries(Object.keys(names).map(name => [name, { transport: 'streamable-http', url: 'https://example.com/mcp', headers: { [name]: 'x' } }])),
+    statusFor: () => ({ state: 'reconnecting', attempt: 1, maxAttempts: 10, nextRetryAtMs: 0, lastError: 'HTTP 401' }),
+  })
+  tell('mcp', { open: true })
+  const { rows } = await next('mcp')
+  for (const { name, status } of rows) assert.equal(status.startsWith('key refused'), names[name], name)
+})
+
+test('/mcp test tells of a failed cleanup also when the test failed, and add shows line breaks as such', async () => {
+  const { tell, next, question } = startMcp({
+    servers: { demo: { transport: 'stdio', command: 'node' } },
+    probe: async () => ({ ok: false, stage: 'connect', message: 'gone', durationMs: 5, closeConfirmed: false }),
+  })
+  tell('mcp', { open: true })
+  await next('mcp')
+  tell('mcp', { act: 'test', name: 'demo' })
+  assert.match((await next('mcp', one => one.done === true)).notice, /test failed at connect · gone · 5 ms · cleanup not confirmed/)
+  tell('mcp', { add: 'lines -- node "a\nIt is harmless"' })
+  const ask = await question()
+  assert.equal(ask.text.split('\n')[0], "Command: node $'a\\x0aIt is harmless'")
+  assert.equal(ask.exact, true)
+})
+
+test('/mcp shows the sign-in hint while an HTTP server is reconnecting or failed', async () => {
+  const { tell, next } = startMcp({
+    servers: {
+      http401: { transport: 'streamable-http', url: 'https://example.com/mcp' },
+      http403: { transport: 'streamable-http', url: 'https://example.com/mcp' },
+    },
+    statusFor: name => name === 'http401'
+      ? { state: 'reconnecting', attempt: 3, maxAttempts: 10, nextRetryAtMs: 0, lastError: 'mcp-client(http401): startup: SdkHttpError: HTTP 401 Unauthorized' }
+      : { state: 'failed', reason: 'reconnect-disabled', lastError: 'mcp-client(http403): startup: SdkHttpError: HTTP 403 Forbidden' },
+    probe: async () => ({ ok: false, stage: 'connect', message: 'SdkHttpError: HTTP 401 Unauthorized', durationMs: 5, closeConfirmed: true }),
+  })
+  tell('mcp', { open: true })
+  const { rows } = await next('mcp')
+  const first = rows.find(one => one.name === 'http401')
+  assert.deepEqual([first.state, first.status], ['waiting-authorization', 'needs browser sign-in · reconnecting 3/10'])
+  assert.match(first.hint, /Browser sign-in is not available/)
+  assert.match(first.error, /401/)
+  const second = rows.find(one => one.name === 'http403')
+  assert.deepEqual([second.state, second.status], ['waiting-authorization', 'needs browser sign-in · failed · reconnect is off'])
+  assert.match(second.hint, /Browser sign-in is not available/)
+  tell('mcp', { act: 'test', name: 'http401' })
+  const done = await next('mcp', one => one.done === true)
+  assert.equal(done.bad, true)
+  assert.match(done.notice, /test failed at connect · SdkHttpError: HTTP 401 Unauthorized/)
+  assert.match(done.notice, /Browser sign-in is not available/)
+})
+
+test('/mcp add says a saved server is reconnecting, and rolls back keys on a failed write', async () => {
+  const ghost = startMcp({
+    statusFor: (name, entry) => name === 'ghost'
+      ? { state: 'reconnecting', attempt: 1, maxAttempts: 10, nextRetryAtMs: 0, lastError: 'mcp-client(ghost): startup: Error: spawn /no/such ENOENT' }
+      : { state: entry?.enabled === false ? 'disabled' : 'connected', toolCount: 2 },
+  })
+  ghost.tell('mcp', { add: 'ghost -- /no/such' })
+  ghost.tell('answer', { id: (await ghost.question()).id, value: 'add' })
+  const saved = (await ghost.next('said')).text
+  assert.match(saved, /ghost: Saved · reconnecting 1\/10 · .*ENOENT/)
+  assert.deepEqual(ghost.world.mcpSection.user.servers.ghost, { transport: 'stdio', command: '/no/such' })
+
+  const failedStore = startMcp()
+  failedStore.world.failing = true
+  failedStore.tell('mcp', { add: 'secret -e API_KEY=top-secret -- node srv' })
+  failedStore.tell('answer', { id: (await failedStore.question()).id, value: 'add' })
+  const failed = (await failedStore.next('said')).text
+  assert.match(failed, /secret: not added/)
+  assert.ok(!failed.includes('top-secret'))
+  assert.deepEqual([failedStore.world.mcpSection.user.servers, failedStore.world.keys], [{}, {}])
+
+  const conflict = startMcp()
+  conflict.world.whenMutating = ns => {
+    if (ns === 'mcp-manager') {
+      conflict.world.whenMutating = undefined
+      conflict.world.mcpSection.revision += 1
+    }
+  }
+  conflict.tell('mcp', { add: 'race -e API_KEY=secret -- node srv' })
+  conflict.tell('answer', { id: (await conflict.question()).id, value: 'add' })
+  assert.match((await conflict.next('said')).text, /race: not added · Settings changed elsewhere meanwhile/)
+  assert.deepEqual([conflict.world.mcpSection.user.servers, conflict.world.keys], [{}, {}])
+})
+
+test('/mcp toggle, test, restart and remove act on the selected server', async () => {
+  const { world, calls, tell, next, question } = startMcp({
+    servers: { demo: { transport: 'stdio', command: 'node', env: { TOKEN: '${credential:DEMO_TOKEN}' } } },
+    keys: { DEMO_TOKEN: 'kept-secret' },
+  })
+  tell('mcp', { open: true })
+  await next('mcp')
+  const action = async (act, name = 'demo') => {
+    tell('mcp', { act, name })
+    return next('mcp', one => one.done === true)
+  }
+  let done = await action('toggle')
+  assert.deepEqual([done.notice, done.bad], ['demo: off', undefined])
+  assert.equal(world.mcpSection.user.servers.demo.enabled, false)
+  assert.equal((await action('toggle')).notice, 'demo: on')
+  assert.equal(world.mcpSection.user.servers.demo.enabled, true)
+  done = await action('test')
+  assert.match(done.notice, /^demo: Connected · 2 tools · probe 1\.0\.0 \(echo, add\) · 11 ms$/)
+  assert.deepEqual(calls.probe, ['demo'])
+  assert.equal((await action('restart')).notice, 'demo: restarting')
+  assert.deepEqual(calls.restart, ['demo'])
+  tell('mcp', { act: 'remove', name: 'demo' })
+  const ask = await question()
+  assert.match(ask.text, /Remove demo from Harness's profile\? Its 1 stored credential will stay/)
+  assert.equal(ask.options[0].label, 'Keep')
+  tell('answer', { id: ask.id, value: '' })
+  assert.equal((await next('mcp', one => one.done === true)).notice, 'demo: kept')
+  assert.ok(world.mcpSection.user.servers.demo)
+  tell('mcp', { act: 'remove', name: 'demo' })
+  const confirm = await question()
+  tell('answer', { id: confirm.id, value: 'remove' })
+  done = await next('mcp', one => one.done === true)
+  assert.equal(done.notice, "demo: removed from the profile · 1 stored credential kept in Harness's store")
+  assert.deepEqual(world.mcpSection.user.servers, {})
+  assert.equal(world.keys.DEMO_TOKEN, 'kept-secret')
+})
+
+test('/mcp reports probe, restart and unavailable-action errors without closing the panel', async () => {
+  const { tell, next } = startMcp({
+    servers: {
+      bad: { transport: 'stdio', command: 'node' },
+      inherited: { transport: 'stdio', command: 'node' },
+    },
+    base: { inherited: { transport: 'stdio', command: 'old' } },
+    registered: ['plugin'],
+    probe: async name => name === 'bad'
+      ? { ok: false, stage: 'connect', message: 'connection refused', durationMs: 4, closeConfirmed: true }
+      : new Error('configuration is changing'),
+    restart: async () => { throw new Error('cleanup is incomplete; restart the Host') },
+  })
+  tell('mcp', { open: true })
+  await next('mcp')
+  tell('mcp', { act: 'test', name: 'bad' })
+  let done = await next('mcp', one => one.done === true)
+  assert.deepEqual([done.bad, /test failed at connect/.test(done.notice), /connection refused/.test(done.notice)], [true, true, true])
+  tell('mcp', { act: 'test', name: 'plugin' })
+  done = await next('mcp', one => one.done === true)
+  assert.deepEqual([done.bad, /test failed · configuration is changing/.test(done.notice)], [true, true])
+  tell('mcp', { act: 'restart', name: 'bad' })
+  done = await next('mcp', one => one.done === true)
+  assert.match(done.notice, /could not restart · cleanup is incomplete/)
+  tell('mcp', { act: 'toggle', name: 'plugin' })
+  done = await next('mcp', one => one.done === true)
+  assert.deepEqual([done.bad, /Registered by a plugin/.test(done.notice)], [true, true])
+  tell('mcp', { act: 'remove', name: 'inherited' })
+  done = await next('mcp', one => one.done === true)
+  assert.deepEqual([done.bad, /inherited configuration layer/.test(done.notice)], [true, true])
+})
+
+test('/mcp explains a profile without a manager or without MCP settings', async () => {
+  const none = start()
+  none.tell('mcp', { open: true })
+  assert.deepEqual(await none.next('mcp'), { rows: [], trouble: 'This Harness profile has no MCP manager.' })
+  const bare = start({ services: { mcpManager: { list: () => [{ name: 'x', configured: true, status: { state: 'connected', toolCount: 1 } }] } } })
+  bare.tell('mcp', { open: true })
+  const { rows } = await bare.next('mcp')
+  assert.deepEqual([rows[0].canToggle, rows[0].canRemove], [false, false])
+  assert.match(rows[0].why, /settings are unavailable/)
 })

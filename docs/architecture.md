@@ -36,6 +36,7 @@ The [pulse fixture](../tests/fixtures/pulse.jsonl) drives the README demo. The a
 | Colors | [Blood theme](../src/theme.blood), [alternate palettes](../src/palette.blood) |
 | Concurrent work | [Subagents](../src/agents.blood), [work panel](../src/work.blood), [shell mode](../src/shell.blood) |
 | Configuration | [Local state](../src/settings.blood), [settings panel](../src/setup.blood), [models](../src/models.blood), [catalog](../src/catalog.blood) |
+| MCP servers | [MCP panel](../src/mcp.blood), [Harness plugin](../src/plugin.mjs) |
 
 ## Embedded plugins
 

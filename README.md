@@ -76,7 +76,7 @@ dshblood
 
 On a light terminal, start with `DSHRS_THEME=paper dshblood`; `/theme` changes the colors for good.
 
-Open `/providers` to sign in or add a key, then choose a model with `/model`. If you use [dshrs](https://github.com/riesbri/dshrs) with Harness Desktop, both clients share the default Harness home and `sdk` profile, so you can pick up an existing session. [Other dshrs setups](docs/parity.md#pick-up-a-session) may keep theirs elsewhere.
+Open `/providers` to sign in or add a key, then choose a model with `/model`. Use `/mcp` to add, test, restart, switch off or remove MCP servers; secrets stay in Harness’s credential store. If you use [dshrs](https://github.com/riesbri/dshrs) with Harness Desktop, both clients share the default Harness home and `sdk` profile, so you can pick up an existing session. [Other dshrs setups](docs/parity.md#pick-up-a-session) may keep theirs elsewhere.
 
 ```sh
 dshblood "Explain why the heartbeat test fails"  # start with a prompt
@@ -97,15 +97,15 @@ dshblood --resume                                # choose a saved session
 | `?` on an empty prompt | Show shortcuts |
 | `Ctrl+C` twice on an empty, idle prompt | Quit |
 
-Use `/work` to [open a subagent’s conversation](docs/guide.md#subagents-and-jobs) or check a background job. Use `/permissions` to review the agent’s permission preset.
+Use `/work` to [open a subagent’s conversation](docs/guide.md#subagents-and-jobs) or check a background job. Use `/mcp` for MCP servers and `/permissions` to review the agent’s permission preset.
 
 > [!IMPORTANT]
 > A prompt starting with `!` runs a [shell command](docs/guide.md#shell-commands) **outside the agent’s sandbox**, without an approval prompt. Harness includes the command and its output with your next message to the model.
 
 ## Privacy
 
-- Harness sends prompts and context to the selected model provider. Tools and plugins may make their own network requests.
-- dsh-blood keeps a [local prompt history](docs/settings.md#local-data) per launch directory, including shell commands and the full text of collapsed pastes. Enter provider keys in `/providers`, not in a prompt.
+- Harness sends prompts and context to the selected model provider. Tools, plugins and MCP servers may make their own network requests; stdio MCP servers run as local programs with your permissions.
+- dsh-blood keeps a [local prompt history](docs/settings.md#local-data) per launch directory, including shell commands and the full text of collapsed pastes. Enter provider keys in `/providers` and MCP keys with the masked prompt, not in a prompt.
 - [Voice dictation](docs/guide.md#voice) is off by default. When you dictate, audio goes to Deepgram. You can edit the transcript before sending it.
 
 ## Documentation

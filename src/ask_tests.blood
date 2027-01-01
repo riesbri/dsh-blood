@@ -153,3 +153,57 @@ test "a line has a limit, and an empty field stays where it is" {
     app.asked_paste("x".repeat(5000))
     assert app.asked is .Some(q) && q.rows[0].value == "" && q.notice.contains("too long")
 }
+
+priv fn exact_ask(rows: u64) -> (App, terminal.Grid) {
+    let app = ask_of("{\"id\":4,\"title\":\"Add MCP server · demo\",\"text\":\"Command: node ${repeat("harmless ", 30)}THE-END\\nIt runs as a local process.\",\"exact\":true,\"more\":true,\"options\":[{\"id\":\"\",\"label\":\"Cancel\"},{\"id\":\"add\",\"label\":\"Add and connect\"}]}")
+    let g = terminal.new_grid(40, rows)
+    app.draw(mut g, 0)
+    (app, g)
+}
+
+test "a command is agreed to only after all of it was on screen" {
+    let acts: Vec<Act> = []
+    let (app, g) = exact_ask(10)
+    // Both choices are in sight, and how much there is to read.
+    assert on_screen(g).contains("Cancel") && on_screen(g).contains("Add and connect") && on_screen(g).contains("pgdn 1–") && !on_screen(g).contains("THE-END")
+    app.key(terminal.KEY_DOWN, 0, 0, mut acts)
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert app.post.len() == 0
+    app.click_asked(1)
+    assert app.post.len() == 0
+    app.draw(mut g, 0)
+    assert on_screen(g).contains("Read to the end first") && on_screen(g).contains("Add and connect")
+    let read = false
+    for _ in 0..20 {
+        app.key(terminal.KEY_PAGE_DOWN, 0, 0, mut acts)
+        app.draw(mut g, 0)
+        if on_screen(g).contains("THE-END") { read = true }
+    }
+    assert read && on_screen(g).contains("local process.")
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert app.post.len() == 1 && app.post[0].1 == ",\"id\":4,\"value\":\"add\""
+    // The way out is always open.
+    let (away, _) = exact_ask(10)
+    away.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert away.post[0].1 == ",\"id\":4,\"value\":\"\""
+}
+
+test "a command is not agreed to where there is no room for it, or before it was drawn" {
+    let acts: Vec<Act> = []
+    let (small, g) = exact_ask(4)
+    for _ in 0..20 { small.key(terminal.KEY_PAGE_DOWN, 0, 0, mut acts); small.draw(mut g, 0) }
+    small.key(terminal.KEY_DOWN, 0, 0, mut acts)
+    small.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert small.post.len() == 0
+    let early = ask_of("{\"id\":4,\"text\":\"Command: x\",\"exact\":true,\"options\":[{\"id\":\"\",\"label\":\"Cancel\"},{\"id\":\"add\",\"label\":\"Add\"}]}")
+    early.key(terminal.KEY_DOWN, 0, 0, mut acts)
+    early.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert early.post.len() == 0
+    // At another width the rows are others, so reading starts again.
+    let (app, _) = exact_ask(40)
+    let narrow = terminal.new_grid(30, 10)
+    app.draw(mut narrow, 0)
+    app.key(terminal.KEY_DOWN, 0, 0, mut acts)
+    app.key(terminal.KEY_ENTER, 0, 0, mut acts)
+    assert app.post.len() == 0
+}

@@ -41,6 +41,15 @@ pub struct Asked {
     waits: bool
     since: u64
     held: str
+    /// What it says has to be read to its end before anything but the way out can be chosen.
+    exact: bool
+    /// The first row of the text on screen, how many are, and how many there are.
+    top: u64
+    page: u64
+    total: u64
+    /// Rows from the first that were on screen at `width`.
+    seen: u64
+    width: u64
 }
 
 /// The most text a line takes, as in dshrs.
@@ -81,8 +90,24 @@ pub fn App.asked_for(mut app: App, params: std.json.Cursor) fails { std.json.Bad
         hint: params.str_or("hint", "")?, typed: params.bool_or("typed", false)?, secret: params.bool_or("secret", false)?, rows: move rows,
         form: params.bool_or("form", false)?, many: params.bool_or("many", false)?, at, input: "", notice: params.str_or("notice", "")?,
         more: params.bool_or("more", false)?, sign_in: params.bool_or("signIn", false)?, waits: false, since: 0, held: "",
+        exact: params.bool_or("exact", false)?, top: 0, page: 0, total: 0, seen: 0, width: 0,
     })
     if held.len() > 0 { app.asked_paste(held) }
+}
+
+/// Whether choosing `id` has to wait until all of the text was on screen.
+priv fn Asked.unread(mut q: Asked, id: str) -> bool {
+    if !q.exact || id.len() == 0 || (q.width > 0 && q.seen >= q.total) { return false }
+    q.notice = "Read to the end first · pgdn"
+    true
+}
+
+/// Moves through a text too long for the dialog, a row less than a page so that none is missed. False if it all fits.
+priv fn Asked.scroll(mut q: Asked, down: bool, rows: u64) -> bool {
+    if q.total <= q.page { return false }
+    if q.exact { q.notice = "" }
+    q.top = if down { std.num.min<u64>(q.top + rows, q.total - q.page) } else { less(q.top, rows) }
+    true
 }
 
 /// Adds to a line, unless that makes it too long.
@@ -190,7 +215,12 @@ pub fn App.asked_key(mut app: App, code: u32, mods: u8, mut acts: Vec<Act>) {
         for i in shown { q.rows[i].on = !all }
     }
     else if code == terminal.KEY_ENTER {
-        if q.rows.len() > 0 { if shown.len() > 0 { done = .Some(q.rows[shown[std.num.min<u64>(q.at, shown.len() - 1)]].id.clone()) } }
+        if q.rows.len() > 0 {
+            if shown.len() > 0 {
+                let id = q.rows[shown[std.num.min<u64>(q.at, shown.len() - 1)]].id.clone()
+                if !q.unread(id) { done = .Some(move id) }
+            }
+        }
         else if q.typed { let text = q.input.trim().clone(); if text.len() > 0 { done = .Some(text) } else { opens = true } }
         else { opens = true }
     }
@@ -198,8 +228,11 @@ pub fn App.asked_key(mut app: App, code: u32, mods: u8, mut acts: Vec<Act>) {
     else if ctrl && code == 'u' { q.input = "" }
     else if code == terminal.KEY_UP { q.at = less(q.at, 1) }
     else if code == terminal.KEY_DOWN { q.at = std.num.min<u64>(q.at + 1, less(shown.len(), 1)) }
-    else if code == terminal.KEY_PAGE_UP { q.at = less(q.at, 10) }
-    else if code == terminal.KEY_PAGE_DOWN { q.at = std.num.min<u64>(q.at + 10, less(shown.len(), 1)) }
+    else if code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN {
+        let down = code == terminal.KEY_PAGE_DOWN
+        let step = std.num.max<u64>(q.page, 2) - 1
+        if !q.scroll(down, step) { q.at = if down { std.num.min<u64>(q.at + 10, less(shown.len(), 1)) } else { less(q.at, 10) } }
+    }
     else if code == terminal.KEY_BACKSPACE { if q.input.len() > 0 { let _ = cut_last(mut q.input); q.at = 0 } }
     else if !ctrl && typed(code) is .Some(piece) { q.write(piece) }
     if opens && q.url.len() > 0 { acts.push(.Browse(q.url.clone())) }
@@ -223,7 +256,7 @@ pub fn App.click_asked(mut app: App, i: u64) {
     if !q.waits && i < q.rows.len() {
         if q.many { q.rows[i].on = !q.rows[i].on }
         else if q.form { q.at = i; if !q.rows[i].field { picked = .Some(q.filled(q.rows[i].id)) } }
-        else { picked = .Some(q.rows[i].id.clone()) }
+        else { let id = q.rows[i].id.clone(); if !q.unread(id) { picked = .Some(move id) } }
     }
     app.asked = .Some(move q)
     if picked.is_some() { app.reply_asked(picked) }
@@ -232,7 +265,7 @@ pub fn App.click_asked(mut app: App, i: u64) {
 pub fn App.wheel_asked(mut app: App, down: bool) {
     let .Some(open) = std.mem.take(mut app.asked) else { return }
     let q = move open
-    q.at = if down { std.num.min<u64>(q.at + 1, less(q.shown().len(), 1)) } else { less(q.at, 1) }
+    if !q.scroll(down, 1) { q.at = if down { std.num.min<u64>(q.at + 1, less(q.shown().len(), 1)) } else { less(q.at, 1) } }
     app.asked = .Some(move q)
 }
 
@@ -269,33 +302,56 @@ priv fn Asked.line(q: Asked, i: u64, here: bool, room: u64) -> (Ink, Option<u64>
     (ink, if here { .Some(end) } else { .None })
 }
 
-pub fn App.draw_asked(app: App, mut g: terminal.Grid, mut spots: Spots, now: u64) {
-    let .Some(q) = app.asked else { return }
+pub fn App.draw_asked(mut app: App, mut g: terminal.Grid, mut spots: Spots, now: u64) {
+    let .Some(open) = std.mem.take(mut app.asked) else { return }
+    let q = move open
+    q.draw(mut g, mut spots, now)
+    app.asked = .Some(move q)
+}
+
+priv fn Asked.draw(mut q: Asked, mut g: terminal.Grid, mut spots: Spots, now: u64) {
     terminal.hide_cursor(mut g)
     veil(mut g)
     let w = std.num.min<u64>(g.cols - 2, 84)
     let room = w - 4
     let none = Ink.new()
     let top = Block.new()
-    for line in q.text.split("\n") { if line.len() > 0 { let _ = wrap(mut top, Ink.of(line, fg(TEXT)), room, none, none) } }
+    for line in q.text.split("\n") { if line.len() > 0 { let _ = wrap(mut top, Ink.of(if q.exact { plainly(line) } else { line.clone() }, fg(TEXT)), room, none, none) } }
     if q.code.len() > 0 { top.put("Code: ", fg(MUTED)); top.put(truncate(q.code, less(room, 6)), bold(fg(ACCENT))); top.end_row() }
     if q.url.len() > 0 { let _ = wrap(mut top, Ink.of(q.url, fg(ACCENT)), room, none, none) }
-    if top.height() > 0 { top.end_row() }
+    let entry = Block.new()
     let cursor: Option<(u64, u64)> = .None
     if q.typed {
         let shown = tail_of(q.input, q.secret, less(room, 4))
-        cursor = .Some((2 + std.text.str_width(shown), top.height()))
-        top.put(if q.rows.len() > 0 { "⌕ " } else { "› " }, fg(ACCENT))
-        if shown.len() > 0 { top.put(shown, fg(TEXT)) } else { top.put(truncate(q.hint, less(room, 4)), fg(MUTED)) }
-        top.end_row()
+        cursor = .Some((2 + std.text.str_width(shown), 0u64))
+        entry.put(if q.rows.len() > 0 { "⌕ " } else { "› " }, fg(ACCENT))
+        if shown.len() > 0 { entry.put(shown, fg(TEXT)) } else { entry.put(truncate(q.hint, less(room, 4)), fg(MUTED)) }
+        entry.end_row()
     }
     let tail = Block.new()
     if q.notice.len() > 0 { tail.end_row(); let _ = wrap(mut tail, Ink.of(q.notice, fg(WARN)), room, none, none) }
-    // The list gives way first, and keeps the selected row in view.
+    // The list gives way first, and keeps the selected row in view. Then the text does, which can be scrolled.
     let shown = q.shown()
     let count = if q.typed && q.rows.len() > 0 { std.num.max<u64>(shown.len(), 1) } else { shown.len() }
-    let inner = std.num.min<u64>(top.height() + count + tail.height(), g.rows - 2)
-    let page = std.num.min<u64>(less(inner, top.height() + tail.height()), count)
+    let most = less(g.rows, 2)
+    let total = top.height()
+    let gap: u64 = if total > 0 { 1 } else { 0 }
+    let least = std.num.min<u64>(count, if q.typed || q.form || q.many { 3 } else { 4 })
+    let below = if entry.height() + least + tail.height() + gap <= most { tail.height() } else { 0 }
+    let fixed = entry.height() + below
+    let page = std.num.min<u64>(less(most, total + gap + fixed), count)
+    let text = total
+    if page < least {
+        page = std.num.min<u64>(least, less(most, fixed))
+        text = std.num.min<u64>(less(most, fixed + page), total)
+        gap = std.num.min<u64>(gap, less(most, fixed + page + text))
+    }
+    let inner = std.num.min<u64>(text + gap + fixed + page, most)
+    if q.width != room { q.width = room; q.top = 0; q.seen = 0 }
+    q.total = total
+    q.page = text
+    q.top = std.num.min<u64>(q.top, total - text)
+    if text > 0 && q.top <= q.seen { q.seen = std.num.max<u64>(q.seen, q.top + text) }
     let at = std.num.min<u64>(q.at, less(shown.len(), 1))
     let from = std.num.min<u64>(less(at + 1, std.num.max<u64>(page, 1)), less(shown.len(), page))
     let (x, y) = ((g.cols - w) / 2, (g.rows - inner - 2) / 3)
@@ -307,10 +363,15 @@ pub fn App.draw_asked(app: App, mut g: terminal.Grid, mut spots: Spots, now: u64
     else if q.rows.len() > 0 { keys.push(("enter", " choose")) }
     else if q.typed { keys.push(("enter", if q.secret { " save" } else { " send" })) }
     if q.url.len() > 0 && !slow { keys.push((if q.typed || q.rows.len() > 0 { "ctrl+o" } else { "enter" }, " open link")); keys.push(("ctrl+y", " copy it")) }
+    // The last keys are the ones a narrow frame keeps.
+    if total > text && !slow { keys.push((if q.top + text < total { "pgdn" } else { "pgup" }, if text > 0 { " ${q.top + 1}–${q.top + text} of $total" } else { " too small to show" })) }
     if !slow { keys.push(("esc", if q.form { " close" } else { " cancel" })) }
     draw_frame(mut g, mut spots, area_of(x, y, w, inner + 2), q.title, if slow { "working…" } else if shown.len() > page && page > 0 { "${at + 1}/${shown.len()}" } else { "" }, keys)
     let row = y + 1
-    for k in 0..std.num.min<u64>(top.height(), inner) { top.draw_in(mut g, mut spots, k, Window { x: x + 2, y: row, cols: room, page: 1, top: 0, total: 1 }); row += 1 }
+    for k in 0..text { top.draw_in(mut g, mut spots, q.top + k, Window { x: x + 2, y: row + k, cols: room, page: 1, top: 0, total: 1 }) }
+    row += text + gap
+    if cursor is .Some((c, _)) { cursor = .Some((c, text + gap)) }
+    for k in 0..std.num.min<u64>(entry.height(), less(y + 1 + inner, row)) { entry.draw_in(mut g, mut spots, k, Window { x: x + 2, y: row, cols: room, page: 1, top: 0, total: 1 }); row += 1 }
     if shown.len() == 0 && page > 0 { let _ = terminal.put_str(mut g, x + 2, row, "Nothing matches.", fg(MUTED)) }
     for k in 0..std.num.min<u64>(page, shown.len()) {
         let i = shown[from + k]
@@ -320,7 +381,7 @@ pub fn App.draw_asked(app: App, mut g: terminal.Grid, mut spots: Spots, now: u64
         if column is .Some(c) { cursor = .Some((c, row + k - y - 1)) }
     }
     row += page
-    for k in 0..std.num.min<u64>(tail.height(), less(y + 1 + inner, row)) { tail.draw_in(mut g, mut spots, k, Window { x: x + 2, y: row, cols: room, page: 1, top: 0, total: 1 }); row += 1 }
+    for k in 0..std.num.min<u64>(below, less(y + 1 + inner, row)) { tail.draw_in(mut g, mut spots, k, Window { x: x + 2, y: row, cols: room, page: 1, top: 0, total: 1 }); row += 1 }
     if cursor is .Some((c, r)) && !q.waits { terminal.set_cursor(mut g, x + 2 + c, y + 1 + r, true) }
 }
 

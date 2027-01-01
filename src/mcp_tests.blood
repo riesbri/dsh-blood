@@ -1,0 +1,285 @@
+/// `/mcp`: its rows, its keys and what is asked of the plugin.
+namespace dshblood
+
+priv const MCP_ROWS: str = "{\"name\":\"demo\",\"state\":\"connected\",\"status\":\"connected\",\"tools\":2,\"canToggle\":true,\"canRemove\":true},{\"name\":\"off\",\"state\":\"disabled\",\"status\":\"off\",\"canToggle\":true,\"canRemove\":true},{\"name\":\"bad\",\"state\":\"reconnecting\",\"status\":\"reconnecting 1/10\",\"error\":\"mcp-client(bad): startup: Error: spawn /no/such ENOENT\",\"canToggle\":true,\"canRemove\":true},{\"name\":\"oauth\",\"state\":\"waiting-authorization\",\"status\":\"needs browser sign-in\",\"error\":\"MCP OAuth requires authorization: missing\",\"hint\":\"Browser sign-in is not available from the sdk profile · authorize in Desktop with the same home or use a header credential.\",\"canToggle\":true,\"canRemove\":true},{\"name\":\"plugin\",\"state\":\"connected\",\"status\":\"connected\",\"tools\":1,\"canToggle\":false,\"canRemove\":false,\"why\":\"Registered by a plugin; test or restart it here.\"},{\"name\":\"inherited\",\"state\":\"connected\",\"status\":\"connected\",\"tools\":1,\"canToggle\":true,\"canRemove\":false,\"why\":\"Declared by an inherited configuration layer; switch it off instead.\"}"
+
+fn mcp_heard(mut app: App, rows: str) fails { std.json.Bad } {
+    app.read_mcp(std.json.Cursor.new(std.bytes.of_str("{\"rows\":[$rows]}")))?
+}
+
+fn mcp_opened(cols: u64) -> (App, terminal.Grid) fails { std.json.Bad } {
+    let app = App.new("~")
+    app.open_mcp()
+    mcp_heard(mut app, MCP_ROWS)?
+    app.post = []
+    let g = terminal.new_grid(cols, 24)
+    app.draw(mut g, 0)
+    (app, g)
+}
+
+fn mcp_screen(g: terminal.Grid) -> str {
+    let out: Vec<str> = []
+    for y in 0..g.rows {
+        let row = ""
+        for x in 0..g.cols {
+            let cell = terminal.cell_text(g, x, y)
+            row.push(if cell.len() > 0 { cell } else { " " })
+        }
+        out.push(row)
+    }
+    std.text.join(out, "\n")
+}
+
+fn mcp_tap(mut app: App, code: u32) -> str {
+    let acts: Vec<Act> = []
+    app.post = []
+    app.key(code, 0, 0, mut acts)
+    let out: Vec<str> = []
+    for (method, more) in app.post { out.push("$method$more") }
+    std.text.join(out, "|")
+}
+
+test "mcp rows show status, tool counts, errors and hints" {
+    let (_, g) = mcp_opened(120)?
+    let seen = mcp_screen(g)
+    assert seen.contains("╭ MCP servers")
+    assert seen.contains("6 servers")
+    assert seen.contains("▌ demo")
+    assert seen.contains("connected")
+    assert seen.contains("2 tools")
+    assert seen.contains("off")
+    assert seen.contains("reconnecting 1/10")
+    assert seen.contains("last error:")
+    assert seen.contains("ENOENT")
+    assert seen.contains("needs browser sign-in")
+    assert seen.contains("Browser sign-in is not available")
+    assert seen.contains("space on/off")
+    assert seen.contains("t test")
+    assert seen.contains("r restart")
+    assert seen.contains("x remove")
+    assert seen.contains("esc close")
+    // The selected server's full error and hint are repeated below the list.
+    let (app, g) = mcp_opened(100)?
+    app.click_mcp(2)
+    app.draw(mut g, 0)
+    assert mcp_screen(g).contains("Last error: mcp-client(bad): startup:")
+}
+
+test "mcp keys ask for toggle, test, restart and remove, and esc closes" {
+    let (app, _) = mcp_opened(100)?
+    assert mcp_tap(mut app, terminal.KEY_ENTER) == "mcp,\"act\":\"toggle\",\"name\":\"demo\""
+    assert app.mcp.asked
+    // Until answered, another action is not sent.
+    assert mcp_tap(mut app, 't') == "" && app.mcp.notice.is_some()
+    app.read_mcp(std.json.Cursor.new(std.bytes.of_str("{\"done\":true,\"rows\":[${MCP_ROWS}],\"notice\":\"demo: off\"}")))?
+    assert !app.mcp.asked && app.mcp.notice is .Some(t) && t.0 == "demo: off"
+    assert mcp_tap(mut app, 't') == "mcp,\"act\":\"test\",\"name\":\"demo\""
+    app.read_mcp(std.json.Cursor.new(std.bytes.of_str("{\"done\":true,\"rows\":[${MCP_ROWS}]}")))?
+    assert mcp_tap(mut app, 'r') == "mcp,\"act\":\"restart\",\"name\":\"demo\""
+    app.read_mcp(std.json.Cursor.new(std.bytes.of_str("{\"done\":true,\"rows\":[${MCP_ROWS}]}")))?
+    assert mcp_tap(mut app, 'x') == "mcp,\"act\":\"remove\",\"name\":\"demo\""
+    app.read_mcp(std.json.Cursor.new(std.bytes.of_str("{\"done\":true,\"rows\":[${MCP_ROWS}]}")))?
+    assert mcp_tap(mut app, terminal.KEY_DOWN) == "" && app.mcp.at == "off"
+    assert mcp_tap(mut app, ' ') == "mcp,\"act\":\"toggle\",\"name\":\"off\""
+    app.read_mcp(std.json.Cursor.new(std.bytes.of_str("{\"done\":true,\"rows\":[${MCP_ROWS}]}")))?
+    assert mcp_tap(mut app, terminal.KEY_ESCAPE) == "mcp,\"open\":false" && !app.mcp.up
+}
+
+test "mcp actions that cannot be done here say why and ask nothing" {
+    let (app, _) = mcp_opened(100)?
+    app.click_mcp(4)
+    assert mcp_tap(mut app, terminal.KEY_ENTER) == "" && app.mcp.notice is .Some((text, _)) && text.contains("Registered by a plugin")
+    assert mcp_tap(mut app, 'x') == "" && app.mcp.notice is .Some((text, _)) && text.contains("Registered by a plugin")
+    app.click_mcp(5)
+    assert mcp_tap(mut app, ' ') == "mcp,\"act\":\"toggle\",\"name\":\"inherited\""
+    app.read_mcp(std.json.Cursor.new(std.bytes.of_str("{\"done\":true,\"rows\":[${MCP_ROWS}]}")))?
+    assert mcp_tap(mut app, 'x') == "" && app.mcp.notice is .Some((text, _)) && text.contains("inherited configuration layer")
+    // A removed server cannot be tested or restarted.
+    let rows = "{\"name\":\"gone\",\"state\":\"removed\",\"status\":\"removed · cleanup failed\",\"error\":\"still open\",\"canToggle\":false,\"canRemove\":false,\"why\":\"Harness is still cleaning up this removed server.\"}"
+    let (app, _) = mcp_opened(100)?
+    mcp_heard(mut app, rows)?
+    assert mcp_tap(mut app, 't') == "" && mcp_tap(mut app, 'r') == "" && mcp_tap(mut app, 'x') == ""
+}
+
+test "a row that goes away keeps the selection on its place or on the last one" {
+    let (app, _) = mcp_opened(100)?
+    app.click_mcp(1)
+    let fewer = "{\"name\":\"demo\",\"state\":\"connected\",\"status\":\"connected\",\"tools\":2,\"canToggle\":true,\"canRemove\":true},{\"name\":\"bad\",\"state\":\"reconnecting\",\"status\":\"reconnecting 1/10\",\"canToggle\":true,\"canRemove\":true}"
+    mcp_heard(mut app, fewer)?
+    assert app.mcp.at == "bad"
+    let one = "{\"name\":\"demo\",\"state\":\"connected\",\"status\":\"connected\",\"tools\":2,\"canToggle\":true,\"canRemove\":true}"
+    mcp_heard(mut app, one)?
+    assert app.mcp.at == "demo"
+    mcp_heard(mut app, "")?
+    assert app.mcp.at == "" && app.mcp.rows.len() == 0
+    assert mcp_tap(mut app, terminal.KEY_ENTER) == ""
+}
+
+test "mcp loading, empty, trouble and narrow screens draw" {
+    let app = App.new("~")
+    app.open_mcp()
+    let g = terminal.new_grid(100, 24)
+    app.draw(mut g, 0)
+    assert mcp_screen(g).contains("Reading MCP servers from Harness…")
+    app.read_mcp(std.json.Cursor.new(std.bytes.of_str("{\"rows\":[]}")))?
+    app.draw(mut g, 10)
+    let empty = mcp_screen(g)
+    assert empty.contains("No MCP servers configured.") && empty.contains("/mcp add") && empty.contains(".mcp.json")
+    app.read_mcp(std.json.Cursor.new(std.bytes.of_str("{\"rows\":[],\"trouble\":\"This Harness profile has no MCP manager.\"}")))?
+    app.draw(mut g, 20)
+    assert mcp_screen(g).contains("MCP unavailable: This Harness profile has no MCP manager.")
+    let (app, _) = mcp_opened(100)?
+    for cols in 12..100 {
+        for rows in 6..14 {
+            let grid = terminal.new_grid(cols, rows)
+            app.draw(mut grid, 0)
+            assert app.mcp.up
+        }
+    }
+}
+
+test "mcp server text never reaches the terminal as escapes or invisible characters" {
+    let rows = "{\"name\":\"bad\",\"state\":\"failed\",\"status\":\"failed \\u001b]52;c;x\\u0007\",\"error\":\"red \\u001b[31mtext\\u0007\\u200b\",\"canToggle\":false,\"canRemove\":false}"
+    let app = App.new("~")
+    app.open_mcp()
+    mcp_heard(mut app, rows)?
+    assert !app.mcp.rows[0].error.contains("\u{1b}") && !app.mcp.rows[0].error.contains("\u{7}")
+    assert !app.mcp.rows[0].status.contains("\u{1b}")
+    let g = terminal.new_grid(100, 24)
+    app.draw(mut g, 0)
+    let seen = mcp_screen(g)
+    assert !seen.contains("\u{1b}") && !seen.contains("\u{7}") && seen.contains("red")
+}
+
+test "live/mcp updates the panel, and its errors are kept there" {
+    let app = App.new("~")
+    app.open_mcp()
+    let s = Session.new("s", "mock/big", Folders { cwd: "/w", home: "/h" })
+    let rows = "{\"name\":\"one\",\"state\":\"connected\",\"status\":\"connected\",\"tools\":3,\"canToggle\":true,\"canRemove\":true}"
+    s.line(mut app, std.bytes.of_str("{\"method\":\"live/mcp\",\"params\":{\"rows\":[$rows]}}")) ?? ()
+    assert app.mcp.rows.len() == 1 && app.mcp.rows[0].name == "one" && app.mcp.rows[0].tools == .Some(3)
+    app.mcp.asked = true
+    s.line(mut app, std.bytes.of_str("{\"method\":\"live/error\",\"params\":{\"about\":\"live/mcp\",\"message\":\"Harness refused\"}}")) ?? ()
+    assert !app.mcp.asked && app.mcp.notice is .Some((text, _)) && text.contains("Harness refused")
+}
+
+test "the /mcp command opens the panel or sends add to the plugin" {
+    let app = App.new("~")
+    app.commands = menu([])
+    app.commands_known = true
+    let s = Session.new("s", "mock/big", Folders { cwd: "/w", home: "/h" })
+    let _ = s.submit(mut app, "/mcp")
+    assert app.mcp.up && app.post[0].0 == "mcp" && app.post[0].1.contains("\"open\":true")
+    s.post(mut app)
+    assert s.out[0].contains("\"method\":\"live/mcp\"") && s.out[0].contains("\"open\":true")
+    app.mcp = Mcp.new()
+    s.out = []
+    let _ = s.submit(mut app, "/mcp add bloodline -- /path/Bloodline mcp")
+    assert !app.mcp.up && s.out[0].contains("\"method\":\"live/mcp\"") && s.out[0].contains("\"add\":\"bloodline -- /path/Bloodline mcp\"")
+    let _ = s.submit(mut app, "/mcp list")
+    assert app.mcp.up
+    app.mcp = Mcp.new()
+    s.out = []
+    let _ = s.submit(mut app, "/mcp dance")
+    assert app.toast is .Some(t) && t.text.contains("Usage: /mcp")
+    assert s.out.len() == 0
+}
+
+test "t before the list arrives waits for it, then tests the selected server" {
+    let app = App.new("~")
+    app.open_mcp()
+    app.post = []
+    let acts: Vec<Act> = []
+    app.key('t', 0, 0, mut acts)
+    assert app.mcp.pending == "test" && app.post.len() == 0
+    assert app.mcp.notice is .Some((text, _)) && text.contains("Waiting for MCP servers")
+    mcp_heard(mut app, MCP_ROWS)?
+    assert app.mcp.pending.len() == 0 && app.post.len() == 1
+    assert app.post[0].0 == "mcp" && app.post[0].1 == ",\"act\":\"test\",\"name\":\"demo\""
+    assert app.mcp.asked && app.mcp.notice is .Some((text, _)) && text.contains("Testing demo")
+    // Switching, restarting or removing a server that is not on screen yet does nothing.
+    let changes: Vec<u32> = [' ', 'x', 'r']
+    for key in changes {
+        let early = App.new("~")
+        early.open_mcp()
+        early.post = []
+        early.key(key, 0, 0, mut acts)
+        mcp_heard(mut early, MCP_ROWS)?
+        assert early.mcp.pending.len() == 0 && early.post.len() == 0 && !early.mcp.asked
+    }
+    // An empty list says why the action cannot run.
+    let empty = App.new("~")
+    empty.open_mcp()
+    empty.post = []
+    empty.key('t', 0, 0, mut acts)
+    empty.read_mcp(std.json.Cursor.new(std.bytes.of_str("{\"rows\":[]}"))) ?? ()
+    assert empty.mcp.pending.len() == 0 && empty.post.len() == 0
+    assert empty.mcp.notice is .Some((text, _)) && text.contains("No MCP servers are configured")
+}
+
+test "mcp command history masks inline env and header values" {
+    assert mcp_history_text("/mcp add x -e API_KEY=secret -- node srv") == "/mcp add x -e \"API_KEY=••••\" -- node srv"
+    assert mcp_history_text("/mcp add x --env API_KEY=secret -- node srv") == "/mcp add x --env \"API_KEY=••••\" -- node srv"
+    assert mcp_history_text("/mcp add x --env=API_KEY=secret -- node srv") == "/mcp add x --env=\"API_KEY=••••\" -- node srv"
+    assert mcp_history_text("/mcp add x --header \"Authorization: Bearer secret\" https://example.com/mcp") == "/mcp add x --header \"Authorization: ••••\" https://example.com/mcp"
+    assert mcp_history_text("/mcp add x -H \"X-Key: secret\" https://example.com/mcp") == "/mcp add x -H \"X-Key: ••••\" https://example.com/mcp"
+    assert mcp_history_text("/mcp add x --header=X-Key:secret https://example.com/mcp") == "/mcp add x --header=\"X-Key: ••••\" https://example.com/mcp"
+    // Forms the command refuses are kept too, so they are masked as well.
+    for typed in [
+        "/mcp claude mcp add x -e API_KEY=secret -- node srv", "/mcp add x -eAPI_KEY=secret -- node srv", "/mcp add x -e A=secret B=secret -- node srv",
+        "/mcp add x \"-HX-Key: secret\" https://example.com/mcp", "/mcp add x -e \"API_KEY=secret", "/mcp -e API_KEY=secret",
+        "/mcp add x --env=A=secret B=secret -- node srv", "/mcp add x -eA=secret B=secret -- node srv", "/mcp add x --env= B=secret -- node srv",
+        "/mcp add x B=secret -- node srv", "/mcp add x -eA=secret B=secret C=secret https://example.com/mcp",
+    ] { assert !mcp_history_text(typed).contains("secret") && mcp_history_text(typed).contains("••••") }
+    assert mcp_history_text("/mcp add x -e A=1 node") == "/mcp add x -e \"A=••••\" node"
+    // A reference to a stored credential is no secret.
+    for typed in ["/mcp add x -e A=$${credential:TOKEN} -- node", "/mcp add x -H \"Authorization: Bearer $${credential:TOKEN}\" https://example.com/mcp"] { assert mcp_history_text(typed) == typed }
+    // Options after -- belong to the server command, and other commands keep their text.
+    let untouched = "/mcp add x -- node -e API_KEY=keep"
+    assert mcp_history_text(untouched) == untouched
+    let provider = "/providers groq setkey API_KEY=secret"
+    assert mcp_history_text(provider) == provider
+    // The text sent to Harness keeps the key; the history entry written to disk does not.
+    let app = App.new("~")
+    app.commands = menu([])
+    app.commands_known = true
+    let s = Session.new("s", "mock/big", Folders { cwd: "/w", home: "/h" })
+    let text = "/mcp add x -e API_KEY=top-secret -- node srv"
+    app.send_command(text)
+    let _ = s.submit(mut app, text)
+    assert s.out[0].contains("\"add\":\"x -e API_KEY=top-secret -- node srv\"")
+    let kept = app.history.all[app.history.all.len() - 1].text
+    assert kept == "/mcp add x -e \"API_KEY=••••\" -- node srv"
+    assert !kept.contains("top-secret")
+    assert app.history.unsaved[app.history.unsaved.len() - 1].contains("API_KEY=••••")
+    assert !app.history.unsaved[app.history.unsaved.len() - 1].contains("top-secret")
+}
+
+test "no value of a joined option reaches the history file" {
+    for typed in ["/mcp add demo --env=A=first-secret B=second-secret -- node srv", "/mcp add demo -eA=first-secret B=second-secret -- node srv"] {
+        let app = App.new("~")
+        app.send_command(typed)
+        assert app.history.unsaved.len() == 1
+        let line = app.history.unsaved[0].clone()
+        assert !line.contains("first-secret") && !line.contains("second-secret") && line.contains("A=••••") && line.contains("B=••••") && line.contains("node srv")
+    }
+}
+
+test "all of a long error can be read below a full list" {
+    let app = App.new("~")
+    app.open_mcp()
+    let rows: Vec<str> = []
+    for i in 0..12 { rows.push("{\"name\":\"s$i\",\"state\":\"failed\",\"status\":\"failed\",\"error\":\"starts here ${repeat("and goes on ", 20)}ENDS\",\"canToggle\":true}") }
+    mcp_heard(mut app, std.text.join(rows, ","))?
+    let g = terminal.new_grid(60, 16)
+    app.draw(mut g, 0)
+    assert mcp_screen(g).contains("Last error: starts here") && mcp_screen(g).contains("pgdn 1–") && !mcp_screen(g).contains("ENDS")
+    let _ = mcp_tap(mut app, terminal.KEY_PAGE_DOWN)
+    for _ in 0..12 { app.draw(mut g, 0); let _ = mcp_tap(mut app, terminal.KEY_PAGE_DOWN) }
+    app.draw(mut g, 0)
+    assert mcp_screen(g).contains("ENDS") && app.mcp.at == "s0"
+    // Another server's starts at its beginning.
+    let _ = mcp_tap(mut app, terminal.KEY_DOWN)
+    app.draw(mut g, 0)
+    assert app.mcp.at == "s1" && mcp_screen(g).contains("Last error: starts here")
+}

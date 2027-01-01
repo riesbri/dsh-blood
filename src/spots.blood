@@ -163,6 +163,7 @@ pub fn App.activate(mut app: App, spot: Spot, now: u64, mut acts: Vec<Act>) {
         .Row(i) => {
             if app.surface() == .Work { app.click_board(i, mut acts); return }
             if app.surface() == .Setup { app.click_setup(i); return }
+            if app.surface() == .Mcp { app.click_mcp(i); return }
             if app.surface() == .Review { app.click_review(i, mut acts); return }
             if app.surface() == .Ask { app.click_asked(i); return }
             let code = terminal.KEY_ENTER
