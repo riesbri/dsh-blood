@@ -411,7 +411,9 @@ function serve(ctx, ownFolder) {
     crews.set(root, text)
     send('live/crew', { sessionId: root, rows })
   }
+  let over = false              // the plugin is unloaded
   const changed = id => {
+    if (over) return
     const root = rootOf(id)
     if (!timers.has(root)) timers.set(root, setTimeout(() => { try { tellCrew(root, false) } catch {} }, CREW_MS))
   }
@@ -423,6 +425,7 @@ function serve(ctx, ownFolder) {
   // runs asks for another lookup afterwards, so no name is missed.
   const lookups = new Map()
   const name = id => {
+    if (over) return
     const root = rootOf(id)
     let state = lookups.get(root)
     if (state === undefined) {
@@ -454,10 +457,10 @@ function serve(ctx, ownFolder) {
             }
             if (touched) changed(root)
           } catch {
-            // Another event already asked for a lookup, which runs after the delay below.
+            // The names stay as they are until another event asks for a lookup.
           } finally {
             state.running = false
-            if (state.wanted) schedule()
+            if (state.wanted && !over) schedule()
             else lookups.delete(root)
           }
         })()
@@ -2766,6 +2769,9 @@ function serve(ctx, ownFolder) {
     recorder?.kill()
     for (const stop of reads.values()) stop.abort()
     clearInterval(looking)
+    over = true
+    for (const timer of timers.values()) clearTimeout(timer)
+    for (const { timer } of lookups.values()) clearTimeout(timer)
     socket.destroySoon()
     rmSync(ownFolder, { recursive: true, force: true })
   }, 'dsh-blood-link.socket')

@@ -267,12 +267,29 @@ pub fn App.open_kid(mut app: App, id: str, name: str) {
     app.turn_page(true)
 }
 
+/// The conversation on screen may have been opened before the plugin knew what its subagent is called.
+pub fn App.rename_kid(mut app: App) {
+    let .Some(open) = std.mem.take(mut app.kid) else { return }
+    let k = move open
+    if app.crew.index(k.id) is .Some(i) {
+        let name = app.crew.kids[i].name.clone()
+        // One that is started again is unnamed at first, which must not undo the name it had.
+        if name != k.name && name != UNNAMED {
+            k.name = name.clone()
+            if k.inside { app.log.rename_agent(name) } else { k.page.log.rename_agent(name) }
+        }
+    }
+    app.kid = .Some(move k)
+}
+
 priv fn Crew.index(c: Crew, id: str) -> Option<u64> {
     for i in 0..c.kids.len() { if c.kids[i].id == id { return .Some(i) } }
     .None
 }
 
 pub const OTHER_AGENT: str = "another agent"
+/// What the plugin calls a subagent until it has looked up its name.
+priv const UNNAMED: str = "subagent"
 
 /// What the main agent or a subagent is called.
 pub fn App.crew_name(app: App, main: str, id: str) -> str {

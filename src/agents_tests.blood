@@ -113,6 +113,31 @@ priv fn beside(mut app: App) -> Session {
     s
 }
 
+test "a conversation opened before its name was known takes the name, in front or not" {
+    for front in [true, false] {
+        let app = App.new("~")
+        let s = ready(mut app)
+        let crew = "{\"method\":\"live/crew\",\"params\":{\"sessionId\":\"s\",${FEW[1..FEW.len()]}}"
+        hear(mut s, mut app, crew.replace("scout", "subagent"))
+        app.crew.sync("", std.perf.now_ns())
+        let acts: Vec<Act> = []
+        assert app.enter_crew()
+        app.key(terminal.KEY_ENTER, 0, AT, mut acts)
+        let g = terminal.new_grid(80, 24)
+        app.draw(mut g, AT)
+        assert on_screen(g).contains("Subagent subagent") && app.kid_label(40) == "subagent"
+        if !front { app.turn_page(false) }
+        hear(mut s, mut app, crew)
+        // Started again, it has no name for a moment.
+        hear(mut s, mut app, crew.replace("scout", "subagent"))
+        app.turn_page(true)
+        app.draw(mut g, AT)
+        assert on_screen(g).contains("Subagent scout") && !on_screen(g).contains("Subagent subagent")
+        hear(mut s, mut app, crew)
+        assert app.kid_label(40) == "scout"
+    }
+}
+
 test "an answer for the page in front does not turn what follows to it" {
     let app = App.new("~")
     let s = beside(mut app)

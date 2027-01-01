@@ -70,10 +70,11 @@ const start = ({ inherited, providers = inherited ? undefined : {}, keys = {}, s
     },
     ...services,
   }
+  const undoing = []
   process.dshBloodLink = socket
   apply({
     agents, get: name => all[name], on: (name, does) => events.on(name, does),
-    effect(execute) { return execute() },
+    effect(execute) { const undo = execute(); undoing.push(undo); return undo },
     inject(names, does) { if (names.every(one => one === 'agents' || one in all)) does(this) },
   }, '/nonexistent/dsh-blood-test')
   const tell = (method, params) => socket.emit('data', Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', method: `live/${method}`, params: { sessionId: 's', ...params } })}\n`))
@@ -87,7 +88,8 @@ const start = ({ inherited, providers = inherited ? undefined : {}, keys = {}, s
   }
   const question = () => next('ask', one => !one.gone)
   const form = (id, act, fields = {}) => tell('answer', { id, value: JSON.stringify({ act, fields }) })
-  return { socket, events, world, tell, next, question, form }
+  const unload = () => { for (const undo of undoing.splice(0).reverse()) undo?.() }
+  return { socket, events, world, tell, next, question, form, unload }
 }
 const gate = more => ({ gate: { api: 'openai-completions', baseURL: 'https://old.example', models: [{ id: 'big' }], ...more } })
 
@@ -518,6 +520,38 @@ test('a start during a name lookup asks for another lookup afterwards', async ()
   const { rows } = await next('crew', params => params.rows.length === 2 && params.rows.every(row => row.name.startsWith('agent-')))
   assert.equal(calls, 2)
   assert.deepEqual(rows.map(row => row.name).sort(), all.map(row => row.label).sort())
+})
+
+test('unloading the plugin gives up the name lookups and reports that wait', async () => {
+  let calls = 0
+  let release
+  const gate = new Promise(done => { release = done })
+  const named = [{ id: 'kid', label: 'scout', mode: 'continuable' }]
+  const launch = () => {
+    const world = start({ services: { subagents: { listDescendants: async () => { calls += 1; await gate; return named }, capacityOf: () => ({ running: 0, limit: 8 }) } } })
+    world.socket.destroySoon = () => { world.socket.destroyed = true }
+    return world
+  }
+  const begin = ({ events }, id) => events.emit('subagent/start', { runId: id, id, parentSessionId: 's', local: true })
+  const crews = ({ socket }) => socket.said.filter(one => one.method === 'live/crew').length
+
+  // One that waits for its turn.
+  const waiting = launch()
+  begin(waiting, 'kid')
+  waiting.unload()
+  await new Promise(done => setTimeout(done, 250))
+  assert.deepEqual([calls, crews(waiting)], [0, 0])
+
+  // One that runs, and was asked for again meanwhile.
+  const running = launch()
+  begin(running, 'kid')
+  while (calls < 1) await new Promise(done => setTimeout(done, 5))
+  begin(running, 'other')
+  running.unload()
+  const before = crews(running)
+  release()
+  await new Promise(done => setTimeout(done, 250))
+  assert.deepEqual([calls, crews(running)], [1, before])
 })
 
 test('a subagent shows what it writes, and the first byte of a job is kept', async () => {
