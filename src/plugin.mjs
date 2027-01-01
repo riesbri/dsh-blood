@@ -418,48 +418,52 @@ function serve(ctx, ownFolder) {
 
   const textOf = content => (content ?? []).filter(({ type }) => type === 'text').map(({ text }) => text).join('\n').trim()
 
-  // Only the catalog knows how a subagent was called. One lookup at a time per root: a burst of
-  // starts or catalog events shares it, and an event that arrives while it runs asks for another
-  // lookup after it, so no name is missed.
+  // Only the catalog knows how a subagent was called. Each root waits CREW_MS before a lookup so
+  // starts close together share one; one lookup runs at a time, and an event that arrives while it
+  // runs asks for another lookup afterwards, so no name is missed.
   const lookups = new Map()
   const name = id => {
     const root = rootOf(id)
     let state = lookups.get(root)
     if (state === undefined) {
-      state = { wanted: false, running: false }
+      state = { timer: undefined, wanted: false, running: false }
       lookups.set(root, state)
     }
     state.wanted = true
-    if (state.running) return
-    state.running = true
-    void (async () => {
-      try {
-        while (state.wanted) {
-          state.wanted = false
-          let found
-          try {
-            found = await ctx.get('subagents')?.listDescendants(root) ?? []
-          } catch {
-            // Retry only when another event asked for a lookup while this one failed.
-            if (state.wanted) continue
-            break
-          }
-          let touched = false
-          for (const { id: child, label, name: short, mode } of found) {
-            const kid = kids.get(child)
-            if (!kid) continue
-            const called = label || short
-            if (kid.mode !== mode || (called && kid.name !== called)) touched = true
-            kid.mode = mode
-            if (called) kid.name = called
-          }
-          if (touched) changed(root)
+    if (state.running || state.timer !== undefined) return
+    const schedule = () => {
+      state.timer = setTimeout(() => {
+        state.timer = undefined
+        if (!state.wanted) {
+          lookups.delete(root)
+          return
         }
-      } finally {
-        state.running = false
-        if (!state.wanted) lookups.delete(root)
-      }
-    })()
+        state.wanted = false
+        state.running = true
+        void (async () => {
+          try {
+            const found = await ctx.get('subagents')?.listDescendants(root) ?? []
+            let touched = false
+            for (const { id: child, label, name: short, mode } of found) {
+              const kid = kids.get(child)
+              if (!kid) continue
+              const called = label || short
+              if (kid.mode !== mode || (called && kid.name !== called)) touched = true
+              kid.mode = mode
+              if (called) kid.name = called
+            }
+            if (touched) changed(root)
+          } catch {
+            // Another event already asked for a lookup, which runs after the delay below.
+          } finally {
+            state.running = false
+            if (state.wanted) schedule()
+            else lookups.delete(root)
+          }
+        })()
+      }, CREW_MS)
+    }
+    schedule()
   }
   ctx.on('subagent/start', ({ runId, id, parentSessionId, local }) => {
     const child = String(id)
